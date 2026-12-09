@@ -18,7 +18,7 @@ pub const Row = struct {
 };
 
 pub const Snapshot = struct {
-    rows: std.ArrayListUnmanaged(Row) = .empty,
+    rows: std.ArrayList(Row) = .empty,
     times: ?model.SystemTime = null,
     cpu: ?u16 = null,
     memory: ?c.MEMORYSTATUSEX = null,

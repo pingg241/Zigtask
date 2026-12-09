@@ -1,10 +1,10 @@
 $ErrorActionPreference = 'Stop'
-$version = '0.14.1'
+$version = '0.17.1'
 $archive = Join-Path $env:RUNNER_TEMP 'zigtask-compiler.zip'
 $name = "zig-x86_64-windows-$version"
-$checksum = '554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c'
+$checksum = 'b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e'
 $ready = $false
-foreach ($base in @("https://ziglang.org/download/$version", 'https://zigtools-releases.nyc3.digitaloceanspaces.com/zig')) {
+foreach ($base in @("https://ziglang.org/download/$version", 'https://zigmirror.com')) {
     try {
         Invoke-WebRequest "$base/$name.zip" -OutFile $archive -MaximumRetryCount 2
         if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $checksum) { throw 'Compiler checksum mismatch' }

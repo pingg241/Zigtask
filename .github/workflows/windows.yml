@@ -1,5 +1,10 @@
 name: Windows milestone
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
 permissions:
   contents: read
 defaults:
@@ -12,17 +17,23 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install pinned compiler
         run: ./ci/zig.ps1
       - name: Build native x64 executable
         run: zig build -Doptimize=ReleaseSmall
-      - name: Run the shipping window and sample live processes
-        if: always()
-        run: ./ci/smoke.ps1
+      - name: Package the portable executable
+        run: ./ci/package.ps1
+      - name: Run the executable extracted from the release ZIP
+        if: ${{ !cancelled() }}
+        run: ./ci/smoke.ps1 dist/smoke/Zigtask.exe
       - uses: actions/upload-artifact@v4
         with:
           name: Zigtask-windows-x64-${{ github.sha }}
-          path: zig-out/bin/Zigtask.exe
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
   suite:
@@ -31,10 +42,36 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [model, view]
+        suite: [model, view, history]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install pinned compiler
         run: ./ci/zig.ps1
       - name: Run every case independently
         run: ./ci/suite.ps1 ${{ matrix.suite }}
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [executable, suite]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: zigtask-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-x64-${{ github.sha }}
+          path: dist
+      - name: Publish the tested version if not already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: bash ci/publish.sh

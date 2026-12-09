@@ -5,11 +5,17 @@ const w = win.wide;
 const sampler = @import("sample.zig");
 const model = @import("model.zig");
 const view = @import("view.zig");
+const series = @import("history.zig");
+const performance = @import("performance.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const list_id = 101;
 const search_id = 102;
 const detail_id = 103;
+const processes_id = 104;
+const performance_id = 105;
+const Page = enum { processes, performance };
+const graph_class = w("ZigtaskPerformance");
 
 const App = struct {
     window: c.HWND = null,
@@ -18,13 +24,21 @@ const App = struct {
     label: c.HWND = null,
     summary: c.HWND = null,
     detail: c.HWND = null,
+    processes_tab: c.HWND = null,
+    performance_tab: c.HWND = null,
+    graph: c.HWND = null,
+    system: c.HWND = null,
+    page: Page = .processes,
+    history: series.History = .{},
+    cpu_count: u32 = 0,
+    graph_painted: bool = false,
     font: c.HFONT = null,
     dpi: u32 = 96,
     snapshots: [2]sampler.Snapshot = .{ .{}, .{} },
     front: u1 = 0,
-    order: std.ArrayListUnmanaged(u16) = .empty,
+    order: std.ArrayList(u16) = .empty,
     sort: view.Sort = .{},
-    wake: std.Thread.Semaphore = .{},
+    wake: c.HANDLE = null,
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     busy: bool = false,
@@ -40,7 +54,7 @@ fn snapshot() *sampler.Snapshot {
 
 fn worker() void {
     while (true) {
-        app.wake.wait();
+        if (c.WaitForSingleObject(app.wake, c.INFINITE) != c.WAIT_OBJECT_0) return;
         if (app.stopping.load(.acquire)) return;
         const back = &app.snapshots[app.front ^ 1];
         const ok = if (back.collect(snapshot(), alloc)) |_| true else |_| false;
@@ -52,7 +66,7 @@ fn worker() void {
 fn request() void {
     if (!app.busy) {
         app.busy = true;
-        app.wake.post();
+        _ = c.SetEvent(app.wake);
     }
 }
 
@@ -71,21 +85,29 @@ fn layout() void {
     const width = r.right;
     const gap = px(12);
     _ = c.MoveWindow(app.summary, gap, gap, @max(1, width - 2 * gap), px(25), 1);
-    _ = c.MoveWindow(app.label, gap, px(49), px(54), px(24), 1);
-    _ = c.MoveWindow(app.edit, px(68), px(44), @max(1, width - px(188)), px(28), 1);
-    _ = c.MoveWindow(app.detail, width - px(108), px(43), px(96), px(30), 1);
-    _ = c.MoveWindow(app.list, gap, px(84), @max(1, width - 2 * gap), @max(1, r.bottom - px(96)), 1);
+    _ = c.MoveWindow(app.processes_tab, gap, px(42), px(96), px(29), 1);
+    _ = c.MoveWindow(app.performance_tab, px(116), px(42), px(110), px(29), 1);
+    _ = c.MoveWindow(app.label, gap, px(86), px(54), px(24), 1);
+    _ = c.MoveWindow(app.edit, px(68), px(81), @max(1, width - px(188)), px(28), 1);
+    _ = c.MoveWindow(app.detail, width - px(108), px(80), px(96), px(30), 1);
+    _ = c.MoveWindow(app.list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
+    _ = c.MoveWindow(app.system, gap, px(84), @max(1, width - 2 * gap), px(28), 1);
+    _ = c.MoveWindow(app.graph, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
 }
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail, app.processes_tab, app.performance_tab, app.system }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
 
 fn controls() !void {
     app.summary = try child(w("STATIC"), w("Sampling processes..."), c.SS_NOPREFIX, 0);
+    app.processes_tab = try child(w("BUTTON"), w("Processes"), c.WS_TABSTOP, processes_id);
+    app.performance_tab = try child(w("BUTTON"), w("Performance"), c.WS_TABSTOP, performance_id);
+    app.system = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.graph = try child(graph_class, w("CPU and memory history"), 0, 0);
     app.label = try child(w("STATIC"), w("Search"), 0, 0);
     app.edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, search_id);
     _ = c.SendMessageW(app.edit, c.EM_LIMITTEXT, 255, 0);
@@ -98,6 +120,38 @@ fn controls() !void {
     }
     fonts();
     layout();
+    switchPage(.processes);
+}
+
+fn switchPage(page: Page) void {
+    app.page = page;
+    const process_mode = page == .processes;
+    for ([_]c.HWND{ app.label, app.edit, app.list, app.detail }) |h|
+        _ = c.ShowWindow(h, if (process_mode) c.SW_SHOWNA else c.SW_HIDE);
+    for ([_]c.HWND{ app.system, app.graph }) |h|
+        _ = c.ShowWindow(h, if (process_mode) c.SW_HIDE else c.SW_SHOWNA);
+    _ = c.SetFocus(if (process_mode) app.list else app.performance_tab);
+    if (!process_mode) updatePerformance();
+}
+
+fn updatePerformance() void {
+    const uptime = c.GetTickCount64() / 1000;
+    var buf: [160]u16 = undefined;
+    _ = c.SetWindowTextW(app.system, win.decimal("Logical processors  {d}     Uptime  {d}d {d}h {d}m", .{ app.cpu_count, uptime / 86400, uptime / 3600 % 24, uptime / 60 % 60 }, &buf).ptr);
+    _ = c.InvalidateRect(app.graph, null, 1);
+}
+
+fn graphProc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.LRESULT {
+    if (msg != c.WM_PAINT) return c.DefWindowProcW(h, msg, wp, lp);
+    var paint: c.PAINTSTRUCT = undefined;
+    const dc = c.BeginPaint(h, &paint);
+    defer _ = c.EndPaint(h, &paint);
+    var r: c.RECT = undefined;
+    if (c.GetClientRect(h, &r) != 0 and dc != null) {
+        performance.draw(dc, r, &app.history, app.dpi, app.font);
+        app.graph_painted = true;
+    }
+    return 0;
 }
 
 fn name(row: *const sampler.Row) []const u16 {
@@ -206,8 +260,8 @@ fn updateSummary() void {
     const s = snapshot();
     var cpu: [48]u8 = undefined;
     var ram: [80]u8 = undefined;
-    const usage = if (s.cpu) |v| std.fmt.bufPrint(&cpu, "{d}.{d}%", .{ v / 10, v % 10 }) catch "?" else "--";
-    const memory = if (s.memory) |m| std.fmt.bufPrint(&ram, "{d} / {d} MiB", .{ (m.ullTotalPhys - m.ullAvailPhys) / 1048576, m.ullTotalPhys / 1048576 }) catch "?" else "--";
+    const usage = if (s.cpu) |v| std.mem.print(&cpu, "{d}.{d}%", .{ v / 10, v % 10 }) catch "?" else "--";
+    const memory = if (s.memory) |m| std.mem.print(&ram, "{d} / {d} MiB", .{ (m.ullTotalPhys - m.ullAvailPhys) / 1048576, m.ullTotalPhys / 1048576 }) catch "?" else "--";
     var title: [256]u16 = undefined;
     _ = c.SetWindowTextW(app.summary, win.decimal("CPU  {s}     Memory  {s}     Processes  {d}{s}", .{ usage, memory, s.rows.items.len, if (s.truncated) "+" else "" }, &title).ptr);
 }
@@ -226,6 +280,16 @@ fn smokeCheck() void {
     if (!found_self) return;
     _ = c.SetWindowTextW(app.edit, w(""));
     if (c.SendMessageW(app.list, c.LVM_GETITEMCOUNT, 0, 0) != snapshot().rows.items.len) return;
+    app.graph_painted = false;
+    _ = c.SendMessageW(app.performance_tab, c.BM_CLICK, 0, 0);
+    if (app.page != .performance or c.IsWindowVisible(app.graph) == 0 or c.IsWindowVisible(app.list) != 0) return;
+    if (app.history.count < 2) return;
+    const last = app.history.at(app.history.count - 1);
+    if (last.cpu == null or last.ram == null or app.cpu_count == 0) return;
+    _ = c.UpdateWindow(app.graph);
+    if (!app.graph_painted) return;
+    _ = c.SendMessageW(app.processes_tab, c.BM_CLICK, 0, 0);
+    if (c.IsWindowVisible(app.list) == 0 or c.IsWindowVisible(app.graph) != 0) return;
     app.passed = true;
     _ = c.PostMessageW(app.window, c.WM_CLOSE, 0, 0);
 }
@@ -247,7 +311,7 @@ fn notify(lp: c.LPARAM) void {
         c.ZT_COLUMN => {
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
             if (info.iSubItem >= 0 and info.iSubItem <= 4) {
-                app.sort.click(@enumFromInt(info.iSubItem));
+                app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
                 refreshView();
             }
         },
@@ -276,6 +340,8 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             const id = wp & 0xffff;
             if (id == search_id and wp >> 16 == c.EN_CHANGE and app.list != null) refreshView();
             if (id == detail_id and wp >> 16 == c.BN_CLICKED) showDetails();
+            if (id == processes_id and wp >> 16 == c.BN_CLICKED) switchPage(.processes);
+            if (id == performance_id and wp >> 16 == c.BN_CLICKED) switchPage(.performance);
         },
         c.WM_NOTIFY => notify(lp),
         ready => {
@@ -289,6 +355,12 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                     _ = c.InvalidateRect(app.list, null, 0);
                 } else rebuild(keep);
                 updateSummary();
+                const s = snapshot();
+                app.history.push(.{
+                    .cpu = s.cpu,
+                    .ram = if (s.memory) |m| model.percent(m.ullTotalPhys -| m.ullAvailPhys, m.ullTotalPhys) else null,
+                });
+                if (app.page == .performance) updatePerformance();
                 app.observations += 1;
                 if (app.smoke and app.observations >= 2) smokeCheck();
             } else _ = c.SetWindowTextW(app.summary, w("Process sampling failed. Retrying..."));
@@ -302,12 +374,18 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
 fn shortcut(msg: *const c.MSG) bool {
     if (msg.message != c.WM_KEYDOWN) return false;
     switch (msg.wParam) {
+        '1', '2' => {
+            if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
+            switchPage(if (msg.wParam == '1') .processes else .performance);
+        },
         'F' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
+            if (app.page != .processes) switchPage(.processes);
             _ = c.SetFocus(app.edit);
             _ = c.SendMessageW(app.edit, c.EM_SETSEL, 0, -1);
         },
         c.VK_ESCAPE => {
+            if (app.page != .processes) return false;
             _ = c.SetWindowTextW(app.edit, w(""));
             _ = c.SetFocus(app.list);
         },
@@ -318,11 +396,19 @@ fn shortcut(msg: *const c.MSG) bool {
     return true;
 }
 
-pub fn main() !void {
-    var args = try std.process.argsWithAllocator(alloc);
-    defer args.deinit();
-    _ = args.next();
-    if (args.next()) |flag| app.smoke = std.mem.eql(u8, flag, "--smoke");
+pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, command: [*:0]u16, _: c_int) c_int {
+    app.smoke = std.mem.eql(u16, std.mem.trim(u16, std.mem.span(command), &.{ ' ', '\t' }), w("--smoke"));
+    run() catch |err| {
+        if (!app.smoke) {
+            var text: [160]u16 = undefined;
+            _ = c.MessageBoxW(null, win.decimal("Could not start Zigtask: {s}", .{@errorName(err)}, &text).ptr, w("Zigtask"), c.MB_OK | c.MB_ICONERROR);
+        }
+        return 1;
+    };
+    return 0;
+}
+
+fn run() !void {
     var icc: c.INITCOMMONCONTROLSEX = .{ .dwSize = @sizeOf(c.INITCOMMONCONTROLSEX), .dwICC = c.ICC_LISTVIEW_CLASSES };
     if (c.InitCommonControlsEx(&icc) == 0) return error.ControlsUnavailable;
     const instance = c.GetModuleHandleW(null);
@@ -334,6 +420,11 @@ pub fn main() !void {
         .lpszClassName = w("ZigtaskWindow"),
     };
     if (c.RegisterClassW(&wc) == 0) return error.RegisterWindow;
+    var graph_wc = wc;
+    graph_wc.lpfnWndProc = graphProc;
+    graph_wc.lpszClassName = graph_class;
+    if (c.RegisterClassW(&graph_wc) == 0) return error.RegisterGraph;
+    app.cpu_count = c.GetActiveProcessorCount(c.ALL_PROCESSOR_GROUPS);
     app.window = c.CreateWindowExW(0, wc.lpszClassName, w("Zigtask"), c.WS_OVERLAPPEDWINDOW, c.CW_USEDEFAULT, c.CW_USEDEFAULT, 900, 600, null, null, instance, null) orelse return error.CreateWindow;
     defer if (c.IsWindow(app.window) != 0) {
         _ = c.DestroyWindow(app.window);
@@ -346,10 +437,12 @@ pub fn main() !void {
     try app.order.ensureTotalCapacity(alloc, sampler.limit);
     defer app.order.deinit(alloc);
     defer for (&app.snapshots) |*s| s.deinit(alloc);
+    app.wake = c.CreateEventW(null, 0, 0, null) orelse return error.WakeEvent;
+    defer _ = c.CloseHandle(app.wake);
     const thread = try std.Thread.spawn(.{}, worker, .{});
     defer {
         app.stopping.store(true, .release);
-        app.wake.post();
+        _ = c.SetEvent(app.wake);
         thread.join();
     }
     if (c.SetTimer(app.window, 1, 1000, null) == 0) return error.TimerFailed;
