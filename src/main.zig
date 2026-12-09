@@ -6,6 +6,7 @@ const sampler = @import("sample.zig");
 const model = @import("model.zig");
 const view = @import("view.zig");
 const series = @import("history.zig");
+const launch = @import("launch.zig");
 const performance = @import("performance.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
@@ -261,36 +262,66 @@ fn updateSummary() void {
     var cpu: [48]u8 = undefined;
     var ram: [80]u8 = undefined;
     const usage = if (s.cpu) |v| std.mem.print(&cpu, "{d}.{d}%", .{ v / 10, v % 10 }) catch "?" else "--";
-    const memory = if (s.memory) |m| std.mem.print(&ram, "{d} / {d} MiB", .{ (m.ullTotalPhys - m.ullAvailPhys) / 1048576, m.ullTotalPhys / 1048576 }) catch "?" else "--";
+    const memory = if (s.memory) |m| std.mem.print(&ram, "{d} / {d} MiB", .{ (m.ullTotalPhys -| m.ullAvailPhys) / 1048576, m.ullTotalPhys / 1048576 }) catch "?" else "--";
     var title: [256]u16 = undefined;
     _ = c.SetWindowTextW(app.summary, win.decimal("CPU  {s}     Memory  {s}     Processes  {d}{s}", .{ usage, memory, s.rows.items.len, if (s.truncated) "+" else "" }, &title).ptr);
 }
 
+fn smokeLog(text: []const u8) void {
+    const out = c.GetStdHandle(c.STD_OUTPUT_HANDLE);
+    if (out == null or out == c.INVALID_HANDLE_VALUE) return;
+    var written: c.DWORD = 0;
+    _ = c.WriteFile(out, text.ptr, @intCast(text.len), &written, null);
+}
+
+fn smokeExpect(ok: bool, comptime failure: []const u8) void {
+    if (ok) return;
+    app.passed = false;
+    smokeLog("FAIL: " ++ failure ++ "\r\n");
+}
+
+fn smokePage(id: usize, control: c.HWND) void {
+    // Exercise the window command handler without requiring a foreground desktop.
+    _ = c.SendMessageW(app.window, c.WM_COMMAND, id | (c.BN_CLICKED << 16), @bitCast(@intFromPtr(control)));
+}
+
 fn smokeCheck() void {
-    const row = snapshot().lookup(c.GetCurrentProcessId()) orelse return;
-    if (row.counters.id.born == 0 or row.cpu == null or row.memory == null or snapshot().memory == null or snapshot().cpu == null) return;
-    var path: [32768]u16 = undefined;
-    if (sampler.pathFor(row.counters.id, &path) == null) return;
-    _ = c.SetWindowTextW(app.edit, w("Zigtask"));
-    if (app.order.items.len == 0 or app.order.items.len >= snapshot().rows.items.len) return;
-    var found_self = false;
-    for (app.order.items) |idx| {
-        if (snapshot().rows.items[idx].counters.id.same(row.counters.id)) found_self = true;
-    }
-    if (!found_self) return;
-    _ = c.SetWindowTextW(app.edit, w(""));
-    if (c.SendMessageW(app.list, c.LVM_GETITEMCOUNT, 0, 0) != snapshot().rows.items.len) return;
-    app.graph_painted = false;
-    _ = c.SendMessageW(app.performance_tab, c.BM_CLICK, 0, 0);
-    if (app.page != .performance or c.IsWindowVisible(app.graph) == 0 or c.IsWindowVisible(app.list) != 0) return;
-    if (app.history.count < 2) return;
-    const last = app.history.at(app.history.count - 1);
-    if (last.cpu == null or last.ram == null or app.cpu_count == 0) return;
-    _ = c.UpdateWindow(app.graph);
-    if (!app.graph_painted) return;
-    _ = c.SendMessageW(app.processes_tab, c.BM_CLICK, 0, 0);
-    if (c.IsWindowVisible(app.list) == 0 or c.IsWindowVisible(app.graph) != 0) return;
+    const row = snapshot().lookup(c.GetCurrentProcessId());
+    const metrics = if (row) |self| self.counters.id.born != 0 and self.cpu != null and self.memory != null else false;
+    const current = snapshot().memory != null and snapshot().cpu != null;
+    if ((!metrics or !current) and app.observations < 5) return;
+
     app.passed = true;
+    smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
+    smokeExpect(metrics, "current process identity, CPU or working set missing");
+    smokeExpect(current, "system CPU or memory missing");
+    if (row) |self| {
+        var path: [32768]u16 = undefined;
+        smokeExpect(sampler.pathFor(self.counters.id, &path) != null, "current process path missing");
+        _ = c.SetWindowTextW(app.edit, w("Zigtask"));
+        var found_self = false;
+        for (app.order.items) |idx| {
+            if (snapshot().rows.items[idx].counters.id.same(self.counters.id)) found_self = true;
+        }
+        smokeExpect(found_self and app.order.items.len < snapshot().rows.items.len, "process filter did not select self and exclude other processes");
+    }
+    _ = c.SetWindowTextW(app.edit, w(""));
+    smokeExpect(c.SendMessageW(app.list, c.LVM_GETITEMCOUNT, 0, 0) == snapshot().rows.items.len, "unfiltered list count");
+
+    app.graph_painted = false;
+    smokePage(performance_id, app.performance_tab);
+    smokeExpect(app.page == .performance and c.IsWindowVisible(app.graph) != 0 and c.IsWindowVisible(app.list) == 0, "switch to performance and toggle controls");
+    smokeExpect(app.history.count >= 2, "less than two history samples");
+    if (app.history.count > 0) {
+        const last = app.history.at(app.history.count - 1);
+        smokeExpect(last.cpu != null and last.ram != null and app.cpu_count > 0, "current CPU, RAM or logical processor data missing");
+    }
+    _ = c.RedrawWindow(app.graph, null, null, c.RDW_INVALIDATE | c.RDW_UPDATENOW);
+    smokeExpect(app.graph_painted, "performance graph did not receive WM_PAINT");
+    smokePage(processes_id, app.processes_tab);
+    smokeExpect(app.page == .processes and c.IsWindowVisible(app.list) != 0 and c.IsWindowVisible(app.graph) == 0, "switch back to processes");
+
+    if (app.passed) smokeLog("PASS: live process samples, filter, list and painted performance history\r\n");
     _ = c.PostMessageW(app.window, c.WM_CLOSE, 0, 0);
 }
 
@@ -363,7 +394,10 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 if (app.page == .performance) updatePerformance();
                 app.observations += 1;
                 if (app.smoke and app.observations >= 2) smokeCheck();
-            } else _ = c.SetWindowTextW(app.summary, w("Process sampling failed. Retrying..."));
+            } else {
+                _ = c.SetWindowTextW(app.summary, w("Process sampling failed. Retrying..."));
+                if (app.smoke) smokeLog("Sample failed; waiting for another attempt\r\n");
+            }
         },
         c.WM_DESTROY => c.PostQuitMessage(0),
         else => return c.DefWindowProcW(h, msg, wp, lp),
@@ -397,9 +431,13 @@ fn shortcut(msg: *const c.MSG) bool {
 }
 
 pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, command: [*:0]u16, _: c_int) c_int {
-    app.smoke = std.mem.eql(u16, std.mem.trim(u16, std.mem.span(command), &.{ ' ', '\t' }), w("--smoke"));
+    app.smoke = launch.smokeMode(alloc, std.mem.span(command)) catch return 1;
+    if (app.smoke) smokeLog("Smoke started\r\n");
     run() catch |err| {
-        if (!app.smoke) {
+        if (app.smoke) {
+            smokeLog(@errorName(err));
+            smokeLog("\r\n");
+        } else {
             var text: [160]u16 = undefined;
             _ = c.MessageBoxW(null, win.decimal("Could not start Zigtask: {s}", .{@errorName(err)}, &text).ptr, w("Zigtask"), c.MB_OK | c.MB_ICONERROR);
         }
@@ -448,6 +486,7 @@ fn run() !void {
     if (c.SetTimer(app.window, 1, 1000, null) == 0) return error.TimerFailed;
     _ = c.ShowWindow(app.window, c.SW_SHOW);
     _ = c.UpdateWindow(app.window);
+    if (app.smoke) smokeLog("Window opened; waiting for live samples\r\n");
     _ = c.SetFocus(app.list);
     request();
     var msg: c.MSG = undefined;
