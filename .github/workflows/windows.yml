@@ -1,0 +1,40 @@
+name: Windows milestone
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  executable:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned compiler
+        run: ./ci/zig.ps1
+      - name: Build native x64 executable
+        run: zig build -Doptimize=ReleaseSmall
+      - name: Run the shipping window and sample live processes
+        if: always()
+        run: ./ci/smoke.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zigtask-windows-x64-${{ github.sha }}
+          path: zig-out/bin/Zigtask.exe
+          if-no-files-found: error
+
+  suite:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [model, view]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned compiler
+        run: ./ci/zig.ps1
+      - name: Run every case independently
+        run: ./ci/suite.ps1 ${{ matrix.suite }}

@@ -1,3 +1,33 @@
 # Zigtask
 
-用 Zig 编写的原生 Windows 任务管理器。
+用 Zig 编写的便携式 Windows x64 任务管理器。当前里程碑提供原生 Win32 进程列表和系统概览。每秒采样一次，直接启动 Zigtask.exe 即可，无需管理员权限。
+
+| 操作 | 使用方式 |
+| --- | --- |
+| 查找进程 | Ctrl+F，输入名称的一部分或完整 PID。Esc 清空。 |
+| 调整视图 | 单击表头排序，再次单击反转。拖动列边界调整宽度，拖动表头调整顺序。 |
+| 查看详情 | 选择一行后按 Enter、双击或按 Details。显示采样到的父 PID、线程数和重新验证身份后的映像路径。 |
+| 刷新与导航 | F5 请求采样。Tab 切换控件，方向键在表中移动。 |
+
+CPU 表示进程占整机处理器时间的比例。首个样本、权限受限、进程身份变化以及多处理器组机器的 CPU 用量显示为破折号。工作集是当前驻留物理内存，单位为 MiB。短命进程可能在两次采样之间退出，父 PID 也是快照值。超过 16,384 行时进程计数用加号标出截断。
+
+## 下载、构建与验证
+
+打开 [Windows milestone](https://github.com/pingg241/Zigtask/actions/workflows/windows.yml)，从目标提交的成功运行下载带该 SHA 的 Zigtask-windows-x64 压缩包并解压。GitHub 下载 Actions 构件可能要求登录。
+
+使用 [Zig 0.14.1](https://ziglang.org/download/#release-0.14.1)，在仓库根目录执行：
+
+```powershell
+zig build -Doptimize=ReleaseSmall
+.\zig-out\bin\Zigtask.exe
+```
+
+里程碑完成后统一运行 `./ci/suite.ps1 model`、`./ci/suite.ps1 view` 及 `./ci/smoke.ps1`。前两组按测试名称隔离执行并汇总失败。冒烟测试从实际 EXE 打开窗口，等待两次采样并检查自身的身份、CPU、工作集、路径、搜索和列表行数。标准 Windows Server runner 的结果和桌面 Windows 10/11 的人工验收单独记录。
+
+## 实现
+
+- `sample.zig` 以有限查询权限打开进程句柄，作用域结束时关闭。两个快照交替复用容量，根据 PID 查找上一条记录，再核对创建时间。工作线程完成后通知窗口；慢速采样时只保留一个请求。
+- `model.zig` 处理计数器和身份，`view.zig` 处理排序、缺失值和 PID 搜索。两者均可脱离 Windows 测试。
+- `main.zig` 使用 Windows 的虚拟列表。筛选和排序操作移动 16 位行索引，文本按可见单元格生成。进程行保留 UTF-16 名称，刷新时不逐行分配字符串。图片路径仅在打开详情时读取。
+
+[兼容性、功能路线图与性能验收](docs/ROADMAP.md)
