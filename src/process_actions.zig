@@ -3,12 +3,26 @@ const c = win.c;
 const identity = @import("model.zig").Identity;
 const policy = @import("action_policy.zig");
 
-pub const Result = enum { denied, stale, unavailable, already_exited, request_sent };
+pub const Result = enum { denied, stale, unavailable, already_exited, request_sent, priority_set };
+pub const Priority = enum { below, normal, above };
+const Operation = union(enum) { terminate, priority: Priority };
 
 pub fn endSelected(expected: identity, enabled: bool) Result {
+    return execute(expected, enabled, .terminate);
+}
+
+pub fn setSelectedPriority(expected: identity, enabled: bool, priority: Priority) Result {
+    return execute(expected, enabled, .{ .priority = priority });
+}
+
+fn execute(expected: identity, enabled: bool, operation: Operation) Result {
     const own = c.GetCurrentProcessId();
     if (!enabled or expected.pid <= 4 or expected.pid == own or expected.born == 0) return .denied;
-    const access = c.PROCESS_QUERY_LIMITED_INFORMATION | c.PROCESS_TERMINATE | c.SYNCHRONIZE;
+    const change: u32 = switch (operation) {
+        .terminate => c.PROCESS_TERMINATE,
+        .priority => c.PROCESS_SET_INFORMATION,
+    };
+    const access = @as(u32, c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE) | change;
     const handle = c.OpenProcess(access, 0, expected.pid) orelse return .unavailable;
     defer _ = c.CloseHandle(handle);
 
@@ -38,7 +52,17 @@ pub fn endSelected(expected: identity, enabled: bool) Result {
         else => return .unavailable,
     }
     // This is asynchronous. Report the request, not a claim that it has exited.
-    return if (c.TerminateProcess(handle, 1) != 0) .request_sent else .unavailable;
+    return switch (operation) {
+        .terminate => if (c.TerminateProcess(handle, 1) != 0) .request_sent else .unavailable,
+        .priority => |level| blk: {
+            const value: u32 = switch (level) {
+                .below => c.BELOW_NORMAL_PRIORITY_CLASS,
+                .normal => c.NORMAL_PRIORITY_CLASS,
+                .above => c.ABOVE_NORMAL_PRIORITY_CLASS,
+            };
+            break :blk if (c.SetPriorityClass(handle, value) != 0 and c.GetPriorityClass(handle) == value) .priority_set else .unavailable;
+        },
+    };
 }
 
 fn session(pid: u32) ?u32 {
