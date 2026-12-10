@@ -13,7 +13,8 @@ pub const State = enum {
 };
 
 pub const Row = struct {
-    key: Text(128) = .{},
+    key: Text(256) = .{},
+    key_complete: bool,
     display: Text(160) = .{},
     state: State,
     pid: ?u32,
@@ -38,7 +39,7 @@ pub const Table = struct {
             .stopped, .start_pending, .stop_pending, .unknown => false,
             else => pid != 0,
         };
-        row.* = .{ .state = state, .pid = if (owns_process) pid else null };
+        row.* = .{ .key_complete = key.len <= 256, .state = state, .pid = if (owns_process) pid else null };
         row.key.set(key);
         row.display.set(display);
         return true;
@@ -85,4 +86,22 @@ test "service snapshot copy preserves failure and truncation without leaking old
     table.copy(&empty);
     try std.testing.expect(table.queried and table.unavailable and table.truncated);
     try std.testing.expectEqual(@as(usize, 0), table.items().len);
+}
+
+pub const StartMode = enum { boot, system, automatic, delayed, manual, disabled, unknown };
+
+pub const Details = struct {
+    mode: StartMode = .unknown,
+    image: Text(1024) = .{},
+    description: Text(512) = .{},
+    account: Text(128) = .{},
+};
+
+test "oversized service keys remain visible but cannot identify a service for details" {
+    var key: [257]u16 = undefined;
+    @memset(&key, 'x');
+    var table: Table = .{};
+    try std.testing.expect(table.append(&key, &.{}, .running, 27));
+    try std.testing.expect(!table.items()[0].key_complete);
+    try std.testing.expectEqual(@as(usize, 256), table.items()[0].key.get().len);
 }
