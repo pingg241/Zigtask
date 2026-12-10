@@ -262,8 +262,9 @@ pub const History = struct {
     count: usize = 0,
 
     pub const Totals = struct { work: ?u64 = null, peak_memory: ?u64 = null };
-    const Entry = struct {
+    pub const Entry = struct {
         id: Identity,
+        name: Text(128) = .{},
         last_seen: u64,
         totals: Totals = .{},
     };
@@ -279,6 +280,10 @@ pub const History = struct {
     }
 
     pub fn record(self: *History, id: Identity, now: u64, previous_sample: ?u64, work: ?u64, memory: ?u64) Totals {
+        return self.recordNamed(id, &.{}, now, previous_sample, work, memory);
+    }
+
+    pub fn recordNamed(self: *History, id: Identity, name: []const u16, now: u64, previous_sample: ?u64, work: ?u64, memory: ?u64) Totals {
         if (id.born == 0) return .{};
         for (self.rows[0..self.count]) |*entry| {
             if (id.same(entry.id)) {
@@ -288,6 +293,7 @@ pub const History = struct {
                         if (work) |v| entry.totals.work = (entry.totals.work orelse 0) +| v;
                     }
                     entry.last_seen = now;
+                    if (name.len != 0 and entry.name.get().len == 0) entry.name.set(name);
                     if (memory) |v| entry.totals.peak_memory = @max(entry.totals.peak_memory orelse 0, v);
                 }
                 return entry.totals;
@@ -296,10 +302,43 @@ pub const History = struct {
         if (self.count == self.rows.len) return .{};
         // Do not charge work from before the group's first observation.
         self.rows[self.count] = .{ .id = id, .last_seen = now, .totals = .{ .peak_memory = memory } };
+        self.rows[self.count].name.set(name);
         self.count += 1;
         return self.rows[self.count - 1].totals;
     }
+
+    pub fn recent(self: *const History, now: u64, dest: *[Table.limit]u16) []const u16 {
+        var count: usize = 0;
+        for (self.rows[0..self.count], 0..) |*entry, i| {
+            if (entry.last_seen > now or now - entry.last_seen > keep_ms) continue;
+            dest[count] = @intCast(i);
+            count += 1;
+        }
+        std.sort.pdq(u16, dest[0..count], self, struct {
+            fn less(history: *const History, i: u16, j: u16) bool {
+                const a, const b = .{ &history.rows[i], &history.rows[j] };
+                if (a.last_seen != b.last_seen) return a.last_seen > b.last_seen;
+                if (a.id.pid != b.id.pid) return a.id.pid < b.id.pid;
+                return a.id.born < b.id.born;
+            }
+        }.less);
+        return dest[0..count];
+    }
 };
+
+test "recent app observations retain expired-window entries but not expired data or reused identities" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    var history: History = .{};
+    const old: Identity = .{ .pid = 19, .born = 1 };
+    const fresh: Identity = .{ .pid = 19, .born = 2 };
+    _ = history.recordNamed(old, w("old.exe"), 100, null, null, 1024);
+    _ = history.recordNamed(fresh, w("new.exe"), 200, null, null, 2048);
+    var idx: [Table.limit]u16 = undefined;
+    try std.testing.expectEqualSlices(u16, &.{ 1, 0 }, history.recent(300, &idx));
+    try std.testing.expectEqualSlices(u16, w("old.exe"), history.rows[0].name.get());
+    try std.testing.expectEqualSlices(u16, w("new.exe"), history.rows[1].name.get());
+    try std.testing.expectEqualSlices(u16, &.{1}, history.recent(100 + History.keep_ms + 1, &idx));
+}
 
 test "application history ignores first and duplicate deltas and expires by identity" {
     const id: Identity = .{ .pid = 42, .born = 10 };

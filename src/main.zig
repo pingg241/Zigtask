@@ -27,6 +27,7 @@ const service_model = @import("service_model.zig");
 const services = @import("services.zig");
 const process_actions = @import("process_actions.zig");
 const app_model = @import("app_model.zig");
+const app_history_report = @import("app_history_report.zig");
 const applications = @import("apps.zig");
 const endpoint_model = @import("endpoint_model.zig");
 const clipboard_table = @import("clipboard_table.zig");
@@ -99,6 +100,7 @@ const gpu_info_id = 140;
 const startup_scan_id = 141;
 const app_history_reset_id = 142;
 const app_filter_id = 143;
+const app_recent_history_id = 144;
 const Refresh = menus.Refresh;
 const sample_timer = menus.sample_timer;
 const topmost_id = menus.topmost_id;
@@ -334,6 +336,12 @@ const App = struct {
     group_apps: std.atomic.Value(bool) = .init(false),
     app_group_button: c.HWND = null,
     app_filter: c.HWND = null,
+    app_recent_history_button: c.HWND = null,
+    recent_history_requested: bool = false,
+    recent_history_work: ?u32 = null,
+    recent_history_result: ?[:0]u16 = null,
+    smoke_recent_requested: bool = false,
+    smoke_recent_ok: ?bool = null,
     app_background_button: c.HWND = null,
     app_history_reset_button: c.HWND = null,
     app_history_generation: std.atomic.Value(u32) = .init(0),
@@ -553,7 +561,7 @@ fn worker() void {
             for (groups.rows[0..groups.count]) |*entry| {
                 const process_row = back.lookup(entry.identity.pid) orelse continue;
                 const previous = if (process_continuous) apps_stamp else null;
-                entry.totals = app_history.record(entry.identity, stamp, previous, process_row.work_delta, entry.memory);
+                entry.totals = app_history.recordNamed(entry.identity, entry.process.get(), stamp, previous, process_row.work_delta, entry.memory);
                 if (continuous) entry.observed_group_delta = app_model.observedGroupWork(&app.app_rows[app.front], entry, process_row.work_delta);
             }
             if (group) {
@@ -575,6 +583,10 @@ fn worker() void {
             groups.group_count = 0;
             groups.unavailable = false;
             groups.truncated = false;
+        }
+        if (app.recent_history_work) |version| {
+            if (version == history_generation)
+                app.recent_history_result = app_history_report.render(alloc, &app_history, c.GetTickCount64()) catch null;
         }
         const net = &app.net_rows[back_index];
         if (ok and (app.smoke or app.wants_net.load(.acquire))) {
@@ -633,6 +645,8 @@ fn request() void {
         }
         app.busy = true;
         app.file_work_len = 0;
+        app.recent_history_work = if (app.recent_history_requested) app.app_history_generation.load(.acquire) else null;
+        app.recent_history_requested = false;
         app.device_work = app.device_request;
         app.device_request = null;
         app.gpu_info_work = app.gpu_info_requested;
@@ -717,7 +731,8 @@ fn layout() void {
     for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.cores_summary, app.gpu_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
     move(app.apps_summary, gap, px(82) + shift, body_width, px(23));
-    move(app.app_filter, gap, px(106) + shift, body_width, px(26));
+    move(app.app_filter, gap, px(106) + shift, body_width - px(125), px(26));
+    move(app.app_recent_history_button, width - gap - px(117), px(105) + shift, px(117), px(27));
     move(app.app_group_button, gap, px(138) + shift, px(155), px(24));
     move(app.app_background_button, gap + px(160), px(138) + shift, body_width - px(277), px(24));
     move(app.app_history_reset_button, width - gap - px(110), px(136) + shift, px(110), px(27));
@@ -779,7 +794,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.device_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.startup_scan_button, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_filter, app.app_group_button, app.app_background_button, app.app_history_reset_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary, app.gpu_info_button }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.device_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.startup_scan_button, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_filter, app.app_recent_history_button, app.app_group_button, app.app_background_button, app.app_history_reset_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary, app.gpu_info_button }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -974,6 +989,7 @@ fn controls() !void {
     app.app_filter = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, app_filter_id);
     _ = c.SendMessageW(app.app_filter, c.EM_LIMITTEXT, 127, 0);
     _ = c.SendMessageW(app.app_filter, c.EM_SETCUEBANNER, 1, @bitCast(@intFromPtr(w("Filter application title, name or pid:123"))));
+    app.app_recent_history_button = try child(w("BUTTON"), w("Recent history"), c.WS_TABSTOP, app_recent_history_id);
     app.app_group_button = try child(w("BUTTON"), w("Group by app ID"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, app_group_id);
     app.app_background_button = try child(w("BUTTON"), w("Record in background"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, app_background_id);
     app.app_history_reset_button = try child(w("BUTTON"), w("Clear history"), c.WS_TABSTOP, app_history_reset_id);
@@ -1113,7 +1129,7 @@ fn switchPage(page: Page) void {
     if (app.priority != null) _ = c.ShowWindow(app.priority, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.eco != null) _ = c.ShowWindow(app.eco, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.affinity != null) _ = c.ShowWindow(app.affinity, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.apps_list, app.apps_summary, app.app_filter, app.app_group_button, app.app_background_button, app.app_history_reset_button }) |h|
+    for ([_]c.HWND{ app.apps_list, app.apps_summary, app.app_filter, app.app_recent_history_button, app.app_group_button, app.app_background_button, app.app_history_reset_button }) |h|
         _ = c.ShowWindow(h, if (page == .applications) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit }) |h|
         _ = c.ShowWindow(h, if (page == .endpoints) c.SW_SHOWNA else c.SW_HIDE);
@@ -1561,6 +1577,25 @@ fn endpointCell(row: *const endpoint_model.Row, column: i32, text: []u16) []cons
         4 => if (row.pid != 0) win.decimal("{d}", .{row.pid}, text) else w("--"),
         else => w(""),
     };
+}
+
+fn requestRecentHistory() void {
+    if (app.page != .applications or app.recent_history_requested or app.recent_history_work != null) return;
+    app.recent_history_requested = true;
+    request();
+}
+
+fn showRecentHistory(version: u32, report: ?[:0]u16) void {
+    defer if (report) |content| alloc.free(content);
+    const valid = version == app.app_history_generation.load(.acquire) and app.page == .applications;
+    if (app.smoke and app.smoke_recent_requested and app.smoke_recent_ok == null) {
+        var pid: [32]u16 = undefined;
+        const own = win.decimal(" | PID {d} | ", .{c.GetCurrentProcessId()}, &pid);
+        app.smoke_recent_ok = valid and if (report) |content| std.mem.find(u16, content, own) != null else false;
+        return;
+    }
+    if (!valid) return;
+    if (report) |content| showReadOnlyDetails(w("Recent application history"), content) else _ = c.SetWindowTextW(app.apps_summary, w("Could not prepare recent application history."));
 }
 
 fn appHistoryCurrent() bool {
@@ -3372,7 +3407,7 @@ fn smokeNavigation() void {
         smokeExpect(false, "minimum width did not wrap navigation");
         return;
     }
-    for ([_]c.HWND{ app.run_task, app.gpu_tab, app.edit, app.detail, app.list, app.startup_settings, app.startup_list, app.app_filter, app.app_history_reset_button, app.gpu_list, app.gpu_info_button, app.gpu_memory_list, app.graph }) |control| {
+    for ([_]c.HWND{ app.run_task, app.gpu_tab, app.edit, app.detail, app.list, app.startup_settings, app.startup_list, app.app_filter, app.app_recent_history_button, app.app_history_reset_button, app.gpu_list, app.gpu_info_button, app.gpu_memory_list, app.graph }) |control| {
         const r = clientBounds(control) orelse {
             smokeExpect(false, "minimum desktop client control could not be measured");
             return;
@@ -4569,8 +4604,18 @@ fn smokeCheck() void {
         request();
         return;
     }
+    if (!app.smoke_recent_requested) {
+        app.smoke_recent_requested = true;
+        smokePage(apps_id, app.apps_tab);
+        smokePage(app_recent_history_id, app.app_recent_history_button);
+        return;
+    }
+    if (app.smoke_recent_ok == null and within_warmup_budget) return;
+    if (app.page == .applications) switchPage(.processes);
     app.smoke_suite_started = true;
     app.passed = true;
+    smokeExpect(app.smoke_recent_ok == true, "native recent history report missed the own observation");
+    if (app.smoke_recent_ok == true) smokeLog("Native recent application report included the owned process observation\r\n");
     smokeExpect(app.smoke_service_was_lazy, "service inventory allocated before any service request");
     if (app.smoke_service_was_lazy)
         smokeLog("Native default process sampling ran without service inventory buffers until requested\r\n");
@@ -4579,7 +4624,7 @@ fn smokeCheck() void {
     var names_match = app.accessibility != null;
     for (accessibleLabels()) |label| names_match = c.zt_accessible_name_matches(label.window, label.caption.ptr) != 0 and names_match;
     smokeExpect(names_match, "native accessibility client did not read the expected control names");
-    if (names_match) smokeLog("Native MSAA client read all nine annotated control names\r\n");
+    if (names_match) smokeLog("Native MSAA client read all annotated control names\r\n");
     const details_dialog = smokeDetailsDialog();
     smokeExpect(details_dialog, "native read-only details did not retain or select long text");
     if (details_dialog) smokeLog("Native read-only details retained and selected 36000 UTF-16 units without clipboard access\r\n");
@@ -5390,6 +5435,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == app_filter_id and wp >> 16 == c.EN_CHANGE and app.page == .applications and app.apps_list != null) updateApps();
             if (id == app_background_id and wp >> 16 == c.BN_CLICKED) updateAppHistoryMode();
             if (id == app_history_reset_id and wp >> 16 == c.BN_CLICKED) clearAppHistory();
+            if (id == app_recent_history_id and wp >> 16 == c.BN_CLICKED) requestRecentHistory();
             if (id == net_id and wp >> 16 == c.BN_CLICKED) switchPage(.endpoints);
             if (id == net_pid_id and wp >> 16 == c.EN_CHANGE and app.net_list != null) updateEndpointFilter();
             if (id == file_id and wp >> 16 == c.BN_CLICKED) switchPage(.file_usage);
@@ -5426,6 +5472,11 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         ready => {
             if (!app.completed.swap(false, .acquire)) return 0;
             const finished_app_history = app.app_history_versions[app.front ^ 1];
+            const report_version = app.recent_history_work;
+            const report = app.recent_history_result;
+            app.recent_history_work = null;
+            app.recent_history_result = null;
+            if (app.smoke) if (report_version) |version| showRecentHistory(version, report);
             const gpu_info_complete = app.gpu_info_work and app.gpu_info_busy;
             app.busy = false;
             if (app.device_work) |key| {
@@ -5498,6 +5549,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 _ = c.SetWindowTextW(app.summary, w("Process sampling failed. Retrying..."));
                 if (app.smoke) smokeLog("Sample failed; waiting for another attempt\r\n");
             }
+            if (!app.smoke) if (report_version) |version| showRecentHistory(version, report);
             if (gpu_info_complete) {
                 app.gpu_info_result_ready = c.PostMessageW(app.window, gpu_info_ready, 0, 0) != 0;
                 if (!app.gpu_info_result_ready) {
@@ -5506,7 +5558,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 }
             }
             const current_gpu_focus = if (app.page == .gpu_engines) app.gpu_focus else null;
-            if (app.device_request != null or app.gpu_info_requested or
+            if (app.device_request != null or app.gpu_info_requested or app.recent_history_requested or
                 (app.service_rows == null and app.services_requested.load(.acquire)) or
                 !sameGpuFocus(current_gpu_focus, app.gpu_work_focus) or
                 finished_app_history != app.app_history_generation.load(.acquire)) request();
@@ -5745,6 +5797,7 @@ fn run() !void {
         _ = c.SetEvent(app.wake);
         thread.join();
         if (app.service_rows) |rows| alloc.destroy(rows);
+        if (app.recent_history_result) |report| alloc.free(report);
     }
     app.timer_ready = true;
     // Smoke never reads or changes the account's actual saved choices.
