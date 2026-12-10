@@ -1106,6 +1106,10 @@ fn showDetails() void {
         _ = c.MessageBoxW(app.window, w("Select a process first."), w("Process details"), c.MB_OK);
         return;
     };
+    showProcessDetails(row);
+}
+
+fn showProcessDetails(row: *const sampler.Row) void {
     var path: [32768]u16 = undefined;
     const live = sampler.detailsFor(row.counters.id, &path);
     const image = if (live) |d| d.image orelse w("Unavailable") else w("Unavailable (access restricted or process exited)");
@@ -1125,6 +1129,96 @@ fn showDetails() void {
     const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, image }, 0) catch return;
     defer alloc.free(text);
     _ = c.MessageBoxW(app.window, text.ptr, w("Process details"), c.MB_OK | c.MB_ICONINFORMATION);
+}
+
+const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name };
+
+fn createProcessMenu(has_identity: bool) ?c.HMENU {
+    const menu = c.CreatePopupMenu() orelse return null;
+    const detail_flags: c.UINT = if (has_identity) c.MF_STRING else c.MF_STRING | c.MF_GRAYED;
+    if (c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.details), w("&Details")) == 0 or
+        c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_pid), w("Copy &PID")) == 0 or
+        c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_name), w("Copy &name")) == 0)
+    {
+        _ = c.DestroyMenu(menu);
+        return null;
+    }
+    return menu;
+}
+
+fn copyProcessText(text: []const u16) bool {
+    const data = c.GlobalAlloc(c.GMEM_MOVEABLE, (text.len + 1) * @sizeOf(u16)) orelse return false;
+    var owned = true;
+    defer if (owned) {
+        _ = c.GlobalFree(data);
+    };
+    const ptr: [*]u16 = @ptrCast(@alignCast(c.GlobalLock(data) orelse return false));
+    @memcpy(ptr[0..text.len], text);
+    ptr[text.len] = 0;
+    _ = c.GlobalUnlock(data);
+    if (c.OpenClipboard(app.window) == 0) return false;
+    defer _ = c.CloseClipboard();
+    if (c.EmptyClipboard() == 0 or c.SetClipboardData(c.CF_UNICODETEXT, data) == null) return false;
+    owned = false;
+    return true;
+}
+
+fn contextRow(index: usize) ?*const sampler.Row {
+    if (index >= app.order.items.len) return null;
+    return &snapshot().rows.items[app.order.items[index]];
+}
+
+fn contextProcess(lp: c.LPARAM) void {
+    const bits: usize = @bitCast(lp);
+    const x: c.LONG = @as(i16, @bitCast(@as(u16, @truncate(bits))));
+    const y: c.LONG = @as(i16, @bitCast(@as(u16, @truncate(bits >> 16))));
+    var anchor: c.POINT = .{ .x = x, .y = y };
+    const keyboard = x == -1 and y == -1;
+    const index = if (keyboard)
+        c.SendMessageW(app.list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED)
+    else blk: {
+        var hit: c.LVHITTESTINFO = .{ .pt = anchor };
+        if (c.ScreenToClient(app.list, &hit.pt) == 0) return;
+        const found = c.SendMessageW(app.list, c.LVM_SUBITEMHITTEST, 0, @intCast(@intFromPtr(&hit)));
+        if (hit.flags & c.LVHT_ONITEM == 0) return;
+        break :blk found;
+    };
+    if (index < 0) return;
+    const row = contextRow(@intCast(index)) orelse return;
+    const id = row.counters.id;
+    const caption = row.name;
+    if (keyboard) {
+        // Shift+F10 / menu key uses the selected row as its location.
+        _ = c.SendMessageW(app.list, c.LVM_ENSUREVISIBLE, @intCast(index), 0);
+        var rect: c.RECT = .{ .left = c.LVIR_BOUNDS };
+        if (c.SendMessageW(app.list, c.LVM_GETITEMRECT, @intCast(index), @intCast(@intFromPtr(&rect))) == 0) return;
+        anchor = .{ .x = rect.left + px(8), .y = rect.bottom };
+        if (c.ClientToScreen(app.list, &anchor) == 0) return;
+    } else {
+        var state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED | c.LVIS_FOCUSED };
+        _ = c.SendMessageW(app.list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
+        state.state = state.stateMask;
+        _ = c.SendMessageW(app.list, c.LVM_SETITEMSTATE, @intCast(index), @intCast(@intFromPtr(&state)));
+    }
+
+    const menu = createProcessMenu(id.born != 0) orelse return;
+    defer _ = c.DestroyMenu(menu);
+    const selected_command = c.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_NONOTIFY, anchor.x, anchor.y, 0, app.window, null);
+    // Windows pumps messages while the popup is open: do not keep a row pointer.
+    switch (selected_command) {
+        @backingInt(ProcessCommand.details) => if (snapshot().lookup(id.pid)) |current| {
+            if (id.same(current.counters.id)) showProcessDetails(current);
+        },
+        @backingInt(ProcessCommand.copy_pid), @backingInt(ProcessCommand.copy_name) => {
+            var buf: [16]u16 = undefined;
+            const text = if (selected_command == @backingInt(ProcessCommand.copy_pid))
+                win.decimal("{d}", .{id.pid}, &buf)
+            else
+                std.mem.sliceTo(&caption, 0);
+            if (!copyProcessText(text)) _ = c.MessageBoxW(app.window, w("The Windows clipboard is unavailable."), w("Copy process"), c.MB_OK);
+        },
+        else => {},
+    }
 }
 
 fn unitCount(count: ?u64, buf: []u8) []const u8 {
@@ -1465,6 +1559,12 @@ fn smokeCheck() void {
     if (app.passed) smokeLog("Native refresh controls and paused timer suppression checked\r\n");
     smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
     smokeExpect(metrics, "current process identity, CPU or working set missing");
+    if (createProcessMenu(false)) |menu| {
+        defer _ = c.DestroyMenu(menu);
+        const unavailable = c.GetMenuState(menu, @backingInt(ProcessCommand.details), c.MF_BYCOMMAND);
+        smokeExpect(c.GetMenuItemCount(menu) == 3 and unavailable != std.math.maxInt(c.UINT) and
+            unavailable & c.MF_GRAYED != 0, "native process menu did not gate unverified Details");
+    } else smokeExpect(false, "native process menu creation failed");
     smokeExpect(current, "system CPU or memory missing");
     smokeExpect(io.disk.first != null and io.disk.second != null, "disk read or write rate missing");
     smokeExpect(net_ok, "network enumeration or active adapter throughput missing");
@@ -1774,6 +1874,10 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             }
             if (id == services_filter_id and wp >> 16 == c.EN_CHANGE and app.services_list != null)
                 updateServices(serviceSelectionKey());
+        },
+        c.WM_CONTEXTMENU => {
+            if (app.page != .processes or wp != @intFromPtr(app.list)) return c.DefWindowProcW(h, msg, wp, lp);
+            contextProcess(lp);
         },
         c.WM_NOTIFY => notify(lp),
         ready => {
