@@ -2004,14 +2004,19 @@ fn processIndex(id: model.Identity) ?usize {
 
 fn goToVerifiedProcess(id: model.Identity) bool {
     if (!sampler.stillLive(id)) return false;
+    const observed = snapshot().lookup(id.pid) orelse return false;
+    if (!id.same(observed.counters.id)) return false;
+    // Showing the page and restoring focus can dispatch native messages. Never
+    // retain a visible row index across that transition or a filter rebuild.
+    switchPage(.processes);
     if (processIndex(id) == null) {
         // Only an explicit jump clears a search that would hide its target.
         if (c.SetWindowTextW(app.edit, w("")) == 0) return false;
     }
     const index = processIndex(id) orelse return false;
-    switchPage(.processes);
     setInventorySelection(app.list, app.order.items.len, index);
-    _ = c.SendMessageW(app.list, c.LVM_ENSUREVISIBLE, index, 0);
+    const current = processIndex(id) orelse return false;
+    _ = c.SendMessageW(app.list, c.LVM_ENSUREVISIBLE, current, 0);
     const picked = selected() orelse return false;
     return id.same(picked.counters.id);
 }
@@ -2701,10 +2706,11 @@ fn smokeServiceToProcess(self: model.Identity, rows: []const service_model.Row) 
         disabled & c.MF_GRAYED != 0 and enabled & c.MF_GRAYED == 0;
     const absent = verifiedServiceProcess(w("Zigtask-Smoke-Nonexistent-Service-0193857"), self.pid) == null;
     const stale = model.Identity{ .pid = self.pid, .born = self.born +% 1 };
-    const denied = !goToVerifiedProcess(stale);
-    _ = c.SetWindowTextW(app.edit, w("Zigtask-Smoke-Filtered-Process-0193857"));
+    const denied = !goToVerifiedProcess(stale) and app.page == .services;
+    _ = c.SetWindowTextW(app.edit, w("pid:4294967296"));
     const filtered = processIndex(self) == null;
-    const selected_self = goToVerifiedProcess(self) and app.page == .processes;
+    const selected_self = goToVerifiedProcess(self) and app.page == .processes and
+        c.GetWindowTextLengthW(app.edit) == 0 and (if (selected()) |row| self.same(row.counters.id) else false);
     smokeExpect(gated and absent and denied and filtered and selected_self, "service-to-process gating or verified selection failed");
     if (gated and absent and denied and filtered and selected_self)
         smokeLog("Native service-to-process menu gating and exact process selection verified\r\n");
