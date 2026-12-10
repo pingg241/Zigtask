@@ -46,3 +46,11 @@ int zt_test_live_text(HWND owner, void *context, ZtLiveTextRead read);
 /* HWND_TOPMOST/NOTOPMOST are Win32 insertion tokens, not pointers. */
 int zt_set_topmost(HWND window, int enabled);
 int zt_open_startup_settings(HWND window);
+
+
+/* Native MSAA annotations for named controls; no global settings changes. */
+void *zt_accessible_begin(void);
+int zt_accessible_name(void *annotations, HWND window, const WCHAR *name);
+void zt_accessible_clear(void *annotations, HWND window);
+void zt_accessible_end(void *annotations);
+int zt_accessible_name_matches(HWND window, const WCHAR *expected);

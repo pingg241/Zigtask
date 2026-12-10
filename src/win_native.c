@@ -1,9 +1,12 @@
+#define COBJMACROS
 #include "win.h"
 #include <commdlg.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <ipifcons.h>
+#include <initguid.h>
+#include <oleacc.h>
 
 int zt_visit_interfaces(void *context, ZtVisitInterface visit) {
     MIB_IF_TABLE2 *table = NULL;
@@ -302,4 +305,61 @@ int zt_test_live_text(HWND owner, void *context, ZtLiveTextRead read) {
 
 int zt_open_startup_settings(HWND window) {
     return (INT_PTR)ShellExecuteW(window, L"open", L"ms-settings:startupapps", NULL, NULL, SW_SHOWNORMAL) > 32;
+}
+
+void *zt_accessible_begin(void) {
+    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return NULL;
+    IAccPropServices *props = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_AccPropServices, NULL, CLSCTX_INPROC_SERVER,
+            &IID_IAccPropServices, (void **)&props))) {
+        CoUninitialize();
+        return NULL;
+    }
+    return props;
+}
+
+int zt_accessible_name(void *annotations, HWND window, const WCHAR *name) {
+    if (!annotations || !window) return 0;
+    IAccPropServices *props = (IAccPropServices *)annotations;
+    return SUCCEEDED(IAccPropServices_SetHwndPropStr(props, window, (DWORD)OBJID_CLIENT,
+        CHILDID_SELF, PROPID_ACC_NAME, name));
+}
+
+void zt_accessible_clear(void *annotations, HWND window) {
+    if (!annotations || !window) return;
+    IAccPropServices *props = (IAccPropServices *)annotations;
+    IAccPropServices_ClearHwndProps(props, window, (DWORD)OBJID_CLIENT, CHILDID_SELF, &PROPID_ACC_NAME, 1);
+}
+
+void zt_accessible_end(void *annotations) {
+    if (!annotations) return;
+    IAccPropServices_Release((IAccPropServices *)annotations);
+    CoUninitialize();
+}
+
+int zt_accessible_name_matches(HWND window, const WCHAR *expected) {
+    typedef HRESULT (WINAPI *FromWindow)(HWND, DWORD, REFIID, void **);
+    typedef void (WINAPI *FreeString)(BSTR);
+    HMODULE acc = LoadLibraryExW(L"oleacc.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!acc) return 0;
+    HMODULE automation = LoadLibraryExW(L"oleaut32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    int match = 0;
+    if (automation) {
+        FromWindow get = (FromWindow)GetProcAddress(acc, "AccessibleObjectFromWindow");
+        FreeString free_string = (FreeString)GetProcAddress(automation, "SysFreeString");
+        IAccessible *object = NULL;
+        if (get && free_string && SUCCEEDED(get(window, (DWORD)OBJID_CLIENT, &IID_IAccessible, (void **)&object)) && object) {
+            VARIANT child = {0};
+            V_VT(&child) = VT_I4;
+            V_I4(&child) = CHILDID_SELF;
+            BSTR name = NULL;
+            if (SUCCEEDED(IAccessible_get_accName(object, child, &name)) && name)
+                match = CompareStringOrdinal(name, -1, expected, -1, FALSE) == CSTR_EQUAL;
+            if (name) free_string(name);
+            IAccessible_Release(object);
+        }
+        FreeLibrary(automation);
+    }
+    FreeLibrary(acc);
+    return match;
 }
