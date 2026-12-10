@@ -1,6 +1,6 @@
 # Zigtask
 
-用 Zig 编写的便携式原生 Windows 任务管理器，默认构建 x64，另有 ARM64 预览。提供原生 Win32 进程列表与性能页。默认每秒采样一次，直接启动 Zigtask.exe 即可，无需管理员权限。发布包也不需要安装额外的 C 运行库。
+用 Zig 编写的便携式原生 Windows 任务管理器，默认本地构建 x64，也可构建 ARM64。提供原生 Win32 进程列表与性能页。默认每秒采样一次，直接启动 Zigtask.exe 即可，无需管理员权限。发布包也不需要安装额外的 C 运行库。
 
 | 操作 | 使用方式 |
 | --- | --- |
@@ -40,7 +40,7 @@ zig build -Doptimize=ReleaseSmall
 
 里程碑完成后统一运行 `./ci/suite.ps1 model`、`./ci/suite.ps1 view`、`./ci/suite.ps1 history` 及 `./ci/smoke.ps1`。每组按模块编译一次，按测试名称在独立进程执行并汇总失败。冒烟测试从实际 EXE 打开窗口，等待两次采样并检查自身的身份、CPU、工作集、路径、搜索、列表行数和性能页实际绘制，并检查磁盘速率及网卡枚举。标准 Windows Server runner 的结果和桌面 Windows 10/11 的人工验收单独记录。
 
-`VERSION` 同时用于 ZIP 文件名和 Windows EXE 文件属性。更改它时需添加对应的 `docs/releases/v版本号.md`。合并至 `main` 后，GitHub Actions 在所有独立 Windows 测试和压缩包内 EXE 的冒烟测试通过时自动检查并发布新版本。已发布版本不覆盖；PR 仅产出预览包，不发布。若发版中途留下草稿，检查草稿与资产后再重试，不得改动已有 tag。
+`VERSION` 同时用于 ZIP 文件名和 Windows EXE 文件属性。更改它时需添加对应的 `docs/releases/v版本号.md`。合并至 `main` 后，GitHub Actions 在所有独立测试及 Windows x64、ARM64 两份包内 EXE 均通过原生测试时自动检查并发布新版本。已发布版本不覆盖；PR 仅产出预览包，不发布。若发版中途留下草稿，检查草稿与资产后再重试，不得改动已有 tag。
 
 ## 实现
 
@@ -53,6 +53,6 @@ zig build -Doptimize=ReleaseSmall
 
 合并集成稿触发自动发版前，先核对[累计首版验收清单](docs/RELEASE-CHECK.md)。
 
-Windows ARM64 预览构建：`zig build -Doptimize=ReleaseSmall -Dwindows-arch=aarch64`。默认仍是 x64，ARM64 不进入正式发布。
+Windows ARM64 预览构建：`zig build -Doptimize=ReleaseSmall -Dwindows-arch=aarch64`。默认本地仍是 x64。正式发布由通过双架构门槛的 main 工作流生成两份便携 ZIP，已有版本不会补传或覆盖。
 
 累计草稿预览见[快速验收清单](docs/PREVIEW-ACCEPTANCE.md)，其中注明已验证范围和需要实机测试的项目。
