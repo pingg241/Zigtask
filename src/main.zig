@@ -350,7 +350,8 @@ const App = struct {
     services_active: std.atomic.Value(bool) = .init(false),
     services_requested: std.atomic.Value(bool) = .init(false),
     services_revision: [2]u64 = .{ 0, 0 },
-    service_rows: [2]service_model.Table = .{ .{}, .{} },
+    // Lazily allocated by the UI while the worker is idle and retained until join.
+    service_rows: ?*[2]service_model.Table = null,
     startup_requested: std.atomic.Value(bool) = .init(false),
     startup_rows: [2]startup_model.Table = .{ .{}, .{} },
     startup_revisions: [2]u64 = .{ 0, 0 },
@@ -417,6 +418,7 @@ const App = struct {
     smoke_io_attempts: u8 = 0,
     smoke_gpu_viewer_ready: bool = false,
     smoke_scheduled_requested: bool = false,
+    smoke_service_was_lazy: bool = false,
     smoke_scheduled_done: bool = false,
     smoke_scheduled_rows: ?usize = null,
     passed: bool = false,
@@ -508,17 +510,19 @@ fn worker() void {
             app.startup_revisions[app.front ^ 1] = app.startup_revisions[app.front];
         }
         const back_index = app.front ^ 1;
-        const service_now = c.GetTickCount64();
-        if (app.services_requested.swap(false, .acq_rel) or
-            (app.services_active.load(.acquire) and service_now >= next_services) or
-            (app.smoke and !app.service_rows[app.front].queried))
-        {
-            service_reader.collect(alloc, &app.service_rows[back_index]);
-            app.services_revision[back_index] = app.services_revision[app.front] +% 1;
-            next_services = service_now +| 3000;
-        } else if (app.services_revision[back_index] != app.services_revision[app.front]) {
-            app.service_rows[back_index].copy(&app.service_rows[app.front]);
-            app.services_revision[back_index] = app.services_revision[app.front];
+        if (app.service_rows) |rows| {
+            const service_now = c.GetTickCount64();
+            if (app.services_requested.swap(false, .acq_rel) or
+                (app.services_active.load(.acquire) and service_now >= next_services) or
+                (app.smoke and !rows[app.front].queried))
+            {
+                service_reader.collect(alloc, &rows[back_index]);
+                app.services_revision[back_index] = app.services_revision[app.front] +% 1;
+                next_services = service_now +| 3000;
+            } else if (app.services_revision[back_index] != app.services_revision[app.front]) {
+                rows[back_index].copy(&rows[app.front]);
+                app.services_revision[back_index] = app.services_revision[app.front];
+            }
         }
         const history_generation = app.app_history_generation.load(.acquire);
         if (history_generation != app_history_generation) {
@@ -606,6 +610,22 @@ fn worker() void {
 
 fn request() void {
     if (!app.busy) {
+        if (app.service_rows == null and app.services_requested.load(.acquire)) {
+            app.service_rows = alloc.create([2]service_model.Table) catch null;
+            if (app.service_rows) |rows| {
+                for (rows) |*table| {
+                    table.count = 0;
+                    table.queried = false;
+                    table.unavailable = false;
+                    table.truncated = false;
+                }
+                if (app.smoke) smokeLog("Native service inventory buffers allocated on first sampling request\r\n");
+            } else {
+                app.services_requested.store(false, .release);
+                if (app.page == .services)
+                    _ = c.SetWindowTextW(app.services_summary, w("Not enough memory to read services. Press F5 to retry."));
+            }
+        }
         app.busy = true;
         app.file_work_len = 0;
         app.device_work = app.device_request;
@@ -1652,9 +1672,18 @@ fn inventorySelection(list: c.HWND, visible: usize) ?usize {
     return if (index >= 0 and index < visible) @intCast(index) else null;
 }
 
+fn currentServiceTable() ?*const service_model.Table {
+    const rows = app.service_rows orelse return null;
+    return &rows[app.front];
+}
+
+fn serviceEntries() []const service_model.Row {
+    return if (currentServiceTable()) |table| table.items() else &.{};
+}
+
 fn selectedService() ?*const service_model.Row {
     const i = inventorySelection(app.services_list, app.service_visible) orelse return null;
-    const rows = app.service_rows[app.front].items();
+    const rows = serviceEntries();
     const row = app.service_index[i];
     return if (row < rows.len) &rows[row] else null;
 }
@@ -1688,7 +1717,7 @@ fn ordinalOrder(a: []const u16, b: []const u16) std.math.Order {
 }
 
 fn updateServices(keep: ?ServiceKey) void {
-    const table = &app.service_rows[app.front];
+    const table = currentServiceTable();
     var query: [128]u16 = undefined;
     const n: usize = @intCast(c.GetWindowTextW(app.services_filter, &query, query.len));
     app.service_visible = 0;
@@ -1696,7 +1725,7 @@ fn updateServices(keep: ?ServiceKey) void {
     const target = app.service_target;
     const identity_alive = if (target) |scope| serviceTargetLive(scope.id) else true;
     const refreshed = if (target) |scope| scope.before_revision != app.services_revision[app.front] else true;
-    const entries = if (identity_alive and refreshed) table.items() else table.items()[0..0];
+    const entries = if (identity_alive and refreshed) serviceEntries() else &.{};
     for (entries, 0..) |*row, i| {
         if (target) |scope| {
             if (row.pid != scope.id.pid) continue;
@@ -1714,12 +1743,12 @@ fn updateServices(keep: ?ServiceKey) void {
     updateReadOnlyList(app.services_list, app.service_visible);
     setServiceSelection(if (selected_source) |row| std.mem.indexOfScalar(u16, order, row) else null);
     var buf: [128]u16 = undefined;
-    const status = if (!identity_alive) w("Process changed or exited. Esc clears the PID filter.") else if (!refreshed or !table.queried)
+    const status = if (!identity_alive) w("Process changed or exited. Esc clears the PID filter.") else if (!refreshed or table == null or !table.?.queried)
         w("Reading a fresh local service list...")
-    else if (table.unavailable) w("Local service list unavailable to this account.") else if (target) |scope|
+    else if (table.?.unavailable) w("Local service list unavailable to this account.") else if (target) |scope|
         win.decimal("PID {d}: {d} services   |   Esc clears", .{ scope.id.pid, app.service_visible }, &buf)
     else
-        win.decimal("{d}{s} visible Windows services. {s} Drivers excluded.", .{ app.service_visible, if (table.truncated) "+" else "", if (app.allow_service_start or app.allow_service_stop or app.allow_service_restart) "Opt-in service controls." else "Read-only." }, &buf);
+        win.decimal("{d}{s} visible Windows services. {s} Drivers excluded.", .{ app.service_visible, if (table.?.truncated) "+" else "", if (app.allow_service_start or app.allow_service_stop or app.allow_service_restart) "Opt-in service controls." else "Read-only." }, &buf);
     _ = c.SetWindowTextW(app.services_summary, status);
 }
 
@@ -2815,7 +2844,7 @@ fn activateSelectedApplication() void {
 
 fn contextService(lp: c.LPARAM) void {
     const target = contextAnchor(app.services_list, app.service_visible, lp) orelse return;
-    const entries = app.service_rows[app.front].items();
+    const entries = serviceEntries();
     const at = app.service_index[target.index];
     if (at >= entries.len) return;
     const row = &entries[at];
@@ -2833,7 +2862,7 @@ fn contextService(lp: c.LPARAM) void {
     switch (command) {
         @backingInt(menus.ServiceCommand.details) => {
             // A native menu pumps messages: find the same key again, not the old row.
-            for (app.service_rows[app.front].items()) |*current| {
+            for (serviceEntries()) |*current| {
                 if (current.key_complete and ordinalOrder(key.get(), current.key.get()) == .eq) {
                     showServiceRow(current);
                     break;
@@ -3952,7 +3981,7 @@ fn smokeStartupSorting() bool {
 }
 
 fn smokeServiceSorting() bool {
-    const entries = app.service_rows[app.front].items();
+    const entries = serviceEntries();
     const column = @backingInt(inventory_order.ServiceColumn.display);
     setServiceSelection(0);
     const keep = selectedService();
@@ -4391,6 +4420,8 @@ fn smokeCheck() void {
     if (!app.smoke_gpu_viewer_ready and within_warmup_budget) return;
 
     if (!app.smoke_scheduled_requested) {
+        app.smoke_service_was_lazy = app.service_rows == null;
+        requestServices();
         smokePage(startup_id, app.startup_tab);
         smokePage(startup_scan_id, app.startup_scan_button);
         app.smoke_scheduled_requested = true;
@@ -4433,6 +4464,9 @@ fn smokeCheck() void {
     }
     app.smoke_suite_started = true;
     app.passed = true;
+    smokeExpect(app.smoke_service_was_lazy, "service inventory allocated before any service request");
+    if (app.smoke_service_was_lazy)
+        smokeLog("Native default process sampling ran without service inventory buffers until requested\r\n");
     smokeExpect(app.smoke_background_result.?, "opt-in desktop app history failed to sample while on another page or failed to disable");
     if (app.smoke_background_result.?) smokeLog("Native opted-in app history sampled behind another page, then disabled\r\n");
     var names_match = app.accessibility != null;
@@ -4766,76 +4800,77 @@ fn smokeCheck() void {
     smokeExpect(startup_sort_ok, "startup sorting did not preserve order, direction arrow or selection");
     if (startup_sort_ok and startup_list.count > 1) smokeLog("Native startup sorting reordered live rows in both directions\r\n");
     smokePage(services_id, app.services_tab);
-    const service_rows = &app.service_rows[app.front];
     smokeServiceSearch();
     const start_visible_ok = smokeServiceControlVisibility();
     smokeExpect(start_visible_ok, "normal startup exposed a live service action or optional menu states were wrong");
     if (start_visible_ok) smokeLog("Native service start, stop and restart hidden by default; distinct menu availability verified\r\n");
     smokeExpect(app.page == .services and c.IsWindowVisible(app.services_list) != 0, "switch to services");
-    smokeExpect(service_rows.queried and !service_rows.unavailable and service_rows.count > 0, "no live local service rows");
-    smokeExpect(c.SendMessageW(app.services_list, c.LVM_GETITEMCOUNT, 0, 0) == service_rows.count, "services list count");
-    if (service_rows.count > 0) {
-        setServiceSelection(0);
-        _ = c.SetWindowTextW(app.services_filter, service_rows.items()[0].key.get());
-        smokeExpect(app.service_visible > 0 and app.service_index[0] == 0, "service filter did not keep its matching row");
-        if (service_rows.items()[0].key_complete)
-            smokeExpect(selectedService() == &service_rows.items()[0], "service filter changed the selected key");
-        _ = c.SetWindowTextW(app.services_filter, w("Zigtask::NoSuchService::8230479--"));
-        smokeExpect(selectedService() == null, "invisible service selection not cleared");
-        _ = c.SetWindowTextW(app.services_filter, w(""));
-        smokeExpect(app.service_visible == service_rows.count, "service filter clear did not restore rows");
-        smokeExpect(selectedService() == null, "clearing the filter selected an unrelated service");
-        if (service_rows.count > 1) {
-            const last = &service_rows.items()[service_rows.count - 1];
-            if (last.key_complete) {
-                setServiceSelection(service_rows.count - 1);
-                _ = c.SetWindowTextW(app.services_filter, last.key.get());
-                smokeExpect(selectedService() == last, "service selection did not follow its key to the filtered index");
+    if (currentServiceTable()) |service_rows| {
+        smokeExpect(service_rows.queried and !service_rows.unavailable and service_rows.count > 0, "no live local service rows");
+        smokeExpect(c.SendMessageW(app.services_list, c.LVM_GETITEMCOUNT, 0, 0) == service_rows.count, "services list count");
+        if (service_rows.count > 0) {
+            setServiceSelection(0);
+            _ = c.SetWindowTextW(app.services_filter, service_rows.items()[0].key.get());
+            smokeExpect(app.service_visible > 0 and app.service_index[0] == 0, "service filter did not keep its matching row");
+            if (service_rows.items()[0].key_complete)
+                smokeExpect(selectedService() == &service_rows.items()[0], "service filter changed the selected key");
+            _ = c.SetWindowTextW(app.services_filter, w("Zigtask::NoSuchService::8230479--"));
+            smokeExpect(selectedService() == null, "invisible service selection not cleared");
+            _ = c.SetWindowTextW(app.services_filter, w(""));
+            smokeExpect(app.service_visible == service_rows.count, "service filter clear did not restore rows");
+            smokeExpect(selectedService() == null, "clearing the filter selected an unrelated service");
+            if (service_rows.count > 1) {
+                const last = &service_rows.items()[service_rows.count - 1];
+                if (last.key_complete) {
+                    setServiceSelection(service_rows.count - 1);
+                    _ = c.SetWindowTextW(app.services_filter, last.key.get());
+                    smokeExpect(selectedService() == last, "service selection did not follow its key to the filtered index");
+                }
             }
-        }
-        _ = c.SetWindowTextW(app.services_filter, w(""));
-        smokeLog("Live read-only services and key-stable filtering checked\r\n");
-        const service_sort_ok = smokeServiceSorting();
-        smokeExpect(service_sort_ok, "service sorting did not preserve order, direction arrow or selected service key");
-        if (service_sort_ok and startup_sort_ok) smokeLog("Native startup and service sort controls and stable service selection verified\r\n");
-        var checked_service = false;
-        var checked_requirements = false;
-        var checked_dependents = false;
-        var live_relation_seen = false;
-        for (service_rows.items()[0..@min(service_rows.count, 24)]) |*svc| {
-            if (!svc.key_complete) continue;
-            if (services.queryDetails(alloc, svc.key.get())) |config| {
-                if (!checked_service) {
-                    smokeExpect(config.mode != .unknown and config.image.get().len > 0, "service configuration missing start type or command");
-                    checked_service = true;
-                    smokeLog("Read-only service configuration checked\r\n");
+            _ = c.SetWindowTextW(app.services_filter, w(""));
+            smokeLog("Live read-only services and key-stable filtering checked\r\n");
+            const service_sort_ok = smokeServiceSorting();
+            smokeExpect(service_sort_ok, "service sorting did not preserve order, direction arrow or selected service key");
+            if (service_sort_ok and startup_sort_ok) smokeLog("Native startup and service sort controls and stable service selection verified\r\n");
+            var checked_service = false;
+            var checked_requirements = false;
+            var checked_dependents = false;
+            var live_relation_seen = false;
+            for (service_rows.items()[0..@min(service_rows.count, 24)]) |*svc| {
+                if (!svc.key_complete) continue;
+                if (services.queryDetails(alloc, svc.key.get())) |config| {
+                    if (!checked_service) {
+                        smokeExpect(config.mode != .unknown and config.image.get().len > 0, "service configuration missing start type or command");
+                        checked_service = true;
+                        smokeLog("Read-only service configuration checked\r\n");
+                    }
+                    if (config.requires) |*rel| {
+                        checked_requirements = true;
+                        live_relation_seen = live_relation_seen or rel.count > 0;
+                    }
+                    if (config.depended_on_by) |*rel| {
+                        checked_dependents = true;
+                        live_relation_seen = live_relation_seen or rel.count > 0;
+                    }
+                    if (checked_requirements and checked_dependents and live_relation_seen) break;
                 }
-                if (config.requires) |*rel| {
-                    checked_requirements = true;
-                    live_relation_seen = live_relation_seen or rel.count > 0;
-                }
-                if (config.depended_on_by) |*rel| {
-                    checked_dependents = true;
-                    live_relation_seen = live_relation_seen or rel.count > 0;
-                }
-                if (checked_requirements and checked_dependents and live_relation_seen) break;
             }
+            var unknown_out: inventory_text.ServiceRelationBuffer = undefined;
+            const unknown_label = std.mem.eql(u16, inventory_text.relatedServices(null, &unknown_out), w("Unavailable"));
+            const empty = service_model.Relations{};
+            const empty_label = std.mem.eql(u16, inventory_text.relatedServices(&empty, &unknown_out), w("None"));
+            smokeExpect(unknown_label and empty_label, "service dependency labels did not distinguish unavailable from empty");
+            smokeExpect(checked_requirements and checked_dependents, "native forward or reverse service dependency query was unavailable for all probed services");
+            if (checked_requirements and checked_dependents and live_relation_seen) {
+                smokeLog("Native Windows service dependencies read in both directions; a live relationship was present\r\n");
+            } else if (checked_requirements and checked_dependents) {
+                smokeLog("Native Windows service dependencies read in both directions; no live relationship in the probed sample\r\n");
+            }
+            smokeExpect(checked_service, "no accessible configurations in the service probe");
         }
-        var unknown_out: inventory_text.ServiceRelationBuffer = undefined;
-        const unknown_label = std.mem.eql(u16, inventory_text.relatedServices(null, &unknown_out), w("Unavailable"));
-        const empty = service_model.Relations{};
-        const empty_label = std.mem.eql(u16, inventory_text.relatedServices(&empty, &unknown_out), w("None"));
-        smokeExpect(unknown_label and empty_label, "service dependency labels did not distinguish unavailable from empty");
-        smokeExpect(checked_requirements and checked_dependents, "native forward or reverse service dependency query was unavailable for all probed services");
-        if (checked_requirements and checked_dependents and live_relation_seen) {
-            smokeLog("Native Windows service dependencies read in both directions; a live relationship was present\r\n");
-        } else if (checked_requirements and checked_dependents) {
-            smokeLog("Native Windows service dependencies read in both directions; no live relationship in the probed sample\r\n");
-        }
-        smokeExpect(checked_service, "no accessible configurations in the service probe");
-    }
+    } else smokeExpect(false, "service inventory storage was never allocated");
     if (row) |self| {
-        smokeServiceToProcess(self.counters.id, service_rows.items());
+        smokeServiceToProcess(self.counters.id, serviceEntries());
         showServicesFor(self.counters.id);
         smokeExpect(app.page == .services and app.service_target != null and
             app.service_target.?.id.same(self.counters.id) and app.service_visible == 0, "service navigation did not scope to verified PID or wait for a fresh service sample");
@@ -5093,7 +5128,7 @@ fn notify(lp: c.LPARAM) void {
                 if (row >= entries.len) return;
                 break :blk endpointCell(&entries[row], item.iSubItem, &buf);
             } else if (application) applicationCell(i, item.iSubItem, &buf) orelse return else if (service) blk: {
-                const entries = app.service_rows[app.front].items();
+                const entries = serviceEntries();
                 if (i >= app.service_visible) return;
                 break :blk inventory_text.serviceCell(&entries[app.service_index[i]], item.iSubItem, &buf);
             } else if (startup_entry) blk: {
@@ -5351,6 +5386,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             }
             const current_gpu_focus = if (app.page == .gpu_engines) app.gpu_focus else null;
             if (app.device_request != null or app.gpu_info_requested or
+                (app.service_rows == null and app.services_requested.load(.acquire)) or
                 !sameGpuFocus(current_gpu_focus, app.gpu_work_focus) or
                 finished_app_history != app.app_history_generation.load(.acquire)) request();
         },
@@ -5581,6 +5617,7 @@ fn run() !void {
         }
         _ = c.SetEvent(app.wake);
         thread.join();
+        if (app.service_rows) |rows| alloc.destroy(rows);
     }
     app.timer_ready = true;
     // Smoke never reads or changes the account's actual saved choices.
