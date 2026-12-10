@@ -549,7 +549,7 @@ fn switchPage(page: Page) void {
         },
         .services => {
             _ = c.SetFocus(app.services_list);
-            updateServices();
+            updateServices(null);
             requestServices();
         },
         .applications => {
@@ -734,17 +734,57 @@ fn requestServices() void {
     request();
 }
 
-fn updateServices() void {
+const ServiceKey = session_model.Text(256);
+
+fn serviceSelectionIndex() ?usize {
+    const index = c.SendMessageW(app.services_list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED);
+    return if (index >= 0 and index < app.service_visible) @intCast(index) else null;
+}
+
+fn selectedService() ?*const service_model.Row {
+    const i = serviceSelectionIndex() orelse return null;
+    const rows = app.service_rows[app.front].items();
+    const row = app.service_index[i];
+    return if (row < rows.len) &rows[row] else null;
+}
+
+fn serviceSelectionKey() ?ServiceKey {
+    const row = selectedService() orelse return null;
+    return if (row.key_complete) row.key else null;
+}
+
+fn setServiceSelection(index: ?usize) void {
+    if (index == serviceSelectionIndex()) return;
+    var state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED | c.LVIS_FOCUSED };
+    _ = c.SendMessageW(app.services_list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
+    if (index) |i| {
+        state.state = state.stateMask;
+        _ = c.SendMessageW(app.services_list, c.LVM_SETITEMSTATE, i, @intCast(@intFromPtr(&state)));
+    }
+}
+
+fn updateServices(keep: ?ServiceKey) void {
     const table = &app.service_rows[app.front];
     var query: [128]u16 = undefined;
     const n: usize = @intCast(c.GetWindowTextW(app.services_filter, &query, query.len));
     app.service_visible = 0;
+    var restore: ?usize = null;
     for (table.items(), 0..) |*row, i| {
         if (n > 0 and !containsOrdinal(row.key.get(), query[0..n]) and !containsOrdinal(row.display.get(), query[0..n])) continue;
+        if (keep) |*key| {
+            if (row.key_complete and restore == null and c.CompareStringOrdinal(
+                key.get().ptr,
+                -1,
+                row.key.get().ptr,
+                -1,
+                1,
+            ) == c.CSTR_EQUAL) restore = app.service_visible;
+        }
         app.service_index[app.service_visible] = @intCast(i);
         app.service_visible += 1;
     }
     updateReadOnlyList(app.services_list, app.service_visible);
+    setServiceSelection(restore);
     var buf: [128]u16 = undefined;
     const status = if (!table.queried) w("Reading the local service list...") else if (table.unavailable) w("Local service list unavailable to this account.") else win.decimal("{d}{s} visible Windows services. Read-only. Drivers excluded.", .{
         table.count, if (table.truncated) "+" else "",
@@ -757,9 +797,7 @@ fn containsOrdinal(text: []const u16, query: []const u16) bool {
 }
 
 fn showServiceDetails() void {
-    const selected_index = c.SendMessageW(app.services_list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED);
-    if (selected_index < 0 or selected_index >= app.service_visible) return;
-    const entry = &app.service_rows[app.front].rows[app.service_index[@intCast(selected_index)]];
+    const entry = selectedService() orelse return;
     if (!entry.key_complete) return;
     const info = services.queryDetails(entry.key.get()) orelse {
         _ = c.MessageBoxW(app.window, w("Service configuration is unavailable to this account."), w("Service details"), c.MB_OK);
@@ -1525,11 +1563,26 @@ fn smokeCheck() void {
     smokeExpect(service_rows.queried and !service_rows.unavailable and service_rows.count > 0, "no live local service rows");
     smokeExpect(c.SendMessageW(app.services_list, c.LVM_GETITEMCOUNT, 0, 0) == service_rows.count, "services list count");
     if (service_rows.count > 0) {
+        setServiceSelection(0);
         _ = c.SetWindowTextW(app.services_filter, service_rows.items()[0].key.get());
         smokeExpect(app.service_visible > 0 and app.service_index[0] == 0, "service filter did not keep its matching row");
+        if (service_rows.items()[0].key_complete)
+            smokeExpect(selectedService() == &service_rows.items()[0], "service filter changed the selected key");
+        _ = c.SetWindowTextW(app.services_filter, w("Zigtask::NoSuchService::8230479--"));
+        smokeExpect(selectedService() == null, "invisible service selection not cleared");
         _ = c.SetWindowTextW(app.services_filter, w(""));
         smokeExpect(app.service_visible == service_rows.count, "service filter clear did not restore rows");
-        smokeLog("Live read-only services and filtering checked\r\n");
+        smokeExpect(selectedService() == null, "clearing the filter selected an unrelated service");
+        if (service_rows.count > 1) {
+            const last = &service_rows.items()[service_rows.count - 1];
+            if (last.key_complete) {
+                setServiceSelection(service_rows.count - 1);
+                _ = c.SetWindowTextW(app.services_filter, last.key.get());
+                smokeExpect(selectedService() == last, "service selection did not follow its key to the filtered index");
+            }
+        }
+        _ = c.SetWindowTextW(app.services_filter, w(""));
+        smokeLog("Live read-only services and key-stable filtering checked\r\n");
         var checked_service = false;
         for (service_rows.items()[0..@min(service_rows.count, 16)]) |*svc| {
             if (!svc.key_complete) continue;
@@ -1719,7 +1772,8 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 app.file_problem = false;
                 updateFileUsage();
             }
-            if (id == services_filter_id and wp >> 16 == c.EN_CHANGE and app.services_list != null) updateServices();
+            if (id == services_filter_id and wp >> 16 == c.EN_CHANGE and app.services_list != null)
+                updateServices(serviceSelectionKey());
         },
         c.WM_NOTIFY => notify(lp),
         ready => {
@@ -1728,6 +1782,8 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (wp != 0) {
                 const keep = if (selected()) |r| r.counters.id else null;
                 const old = snapshot();
+                const changed_services = app.page == .services and app.services_revision[app.front] != app.services_revision[app.front ^ 1];
+                const keep_service = if (changed_services) serviceSelectionKey() else null;
                 app.front ^= 1;
                 if (sameOrder(old, snapshot())) {
                     _ = c.InvalidateRect(app.list, null, 0);
@@ -1753,7 +1809,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 }
                 if (app.page == .users) updateUsers();
                 if (app.page == .startup) updateStartup();
-                if (app.page == .services and app.services_revision[app.front] != app.services_revision[app.front ^ 1]) updateServices();
+                if (changed_services) updateServices(keep_service);
                 if (app.page == .applications) updateApps();
                 if (app.file_generation == app.file_revisions[app.front]) app.file_pending = false;
                 if (app.page == .endpoints) updateEndpoints();
