@@ -37,6 +37,7 @@ const file_version = @import("file_version.zig");
 const process_io = @import("process_io.zig");
 const task_launcher = @import("task_launcher.zig");
 const topology = @import("topology.zig");
+const disk_metadata = @import("disk_metadata.zig");
 const affinity_dialog = @import("affinity_dialog.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
@@ -79,6 +80,7 @@ const startup_filter_id = 134;
 const startup_settings_id = 135;
 const net_pid_id = 136;
 const affinity_id = 137;
+const disk_details_id = 138;
 const Refresh = menus.Refresh;
 const sample_timer = menus.sample_timer;
 const topmost_id = menus.topmost_id;
@@ -129,6 +131,12 @@ const App = struct {
     devices_tab: c.HWND = null,
     device_list: c.HWND = null,
     device_summary: c.HWND = null,
+    disk_details_button: c.HWND = null,
+    disk_request: ?u32 = null,
+    disk_work: ?u32 = null,
+    disk_result: ?disk_metadata.Reading = null,
+    disk_details: ?struct { number: u32, result: ?disk_metadata.Reading } = null,
+    disk_pending: ?u32 = null,
     device_track_button: c.HWND = null,
     device_graph: c.HWND = null,
     device_track: device_history.Track = .{},
@@ -387,6 +395,7 @@ fn worker() void {
             core_table.truncated = false;
             if (core_reader.query != null) core_reader.close();
         }
+        app.disk_result = if (app.disk_work) |number| disk_metadata.query(number) else null;
         app.completed.store(true, .release);
         if (c.PostMessageW(app.window, ready, @intFromBool(ok), 0) == 0) return;
     }
@@ -396,6 +405,8 @@ fn request() void {
     if (!app.busy) {
         app.busy = true;
         app.file_work_len = 0;
+        app.disk_work = app.disk_request;
+        app.disk_request = null;
         if (app.file_requested) {
             app.file_work_len = app.file_staged_len;
             @memcpy(app.file_work[0 .. app.file_work_len + 1], app.file_staged[0 .. app.file_work_len + 1]);
@@ -490,7 +501,8 @@ fn layout() void {
     move(app.memory_summary, gap, memory_y, body_width, px(35));
     const graph_y = memory_y + px(38);
     move(app.graph, gap, graph_y, body_width, r.bottom - graph_y - gap);
-    move(app.device_summary, gap, px(84) + shift, width - px(174), px(28));
+    move(app.device_summary, gap, px(84) + shift, width - px(286), px(28));
+    move(app.disk_details_button, width - px(265), px(80) + shift, px(106), px(30));
     move(app.device_track_button, width - px(150), px(80) + shift, px(138), px(30));
     const device_body = r.bottom - y - gap;
     const trace_height = if (app.device_track.kind() != null) @min(px(185), @max(0, @divTrunc(device_body, 2))) else 0;
@@ -502,7 +514,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.disk_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -688,6 +700,7 @@ fn controls() !void {
     app.device_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send", "Active %", "Avg response ms" }, .{ 220, 88, 120, 116, 87, 128 }, 2);
     app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
+    app.disk_details_button = try child(w("BUTTON"), w("Disk info"), c.WS_TABSTOP, disk_details_id);
     app.device_graph = try child(graph_class, w("Selected device throughput history"), 0, 0);
     app.system = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.topology_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
@@ -757,6 +770,11 @@ fn switchPage(page: Page) void {
         _ = c.SendMessageW(app.device_list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
         layout();
     }
+    if (page != .devices) {
+        app.disk_request = null;
+        app.disk_pending = null;
+        app.disk_details = null;
+    }
     if (page != .processes and app.session_scope != null) clearSessionScope();
     app.page = page;
     app.wants_performance.store(page == .performance, .release);
@@ -772,7 +790,7 @@ fn switchPage(page: Page) void {
     for ([_]c.HWND{ app.system, app.topology_summary, app.memory_summary, app.graph }) |h|
         _ = c.ShowWindow(h, if (page == .performance) c.SW_SHOWNA else c.SW_HIDE);
     _ = c.ShowWindow(app.device_graph, if (page == .devices and app.device_track.kind() != null) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.device_list, app.device_summary, app.device_track_button }) |h|
+    for ([_]c.HWND{ app.device_list, app.device_summary, app.device_track_button, app.disk_details_button }) |h|
         _ = c.ShowWindow(h, if (page == .devices) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.users_list, app.users_summary }) |h|
         _ = c.ShowWindow(h, if (page == .users) c.SW_SHOWNA else c.SW_HIDE);
@@ -855,10 +873,49 @@ fn updateReadOnlyList(list: c.HWND, count: usize) void {
     _ = c.InvalidateRect(list, null, 0);
 }
 
+fn diskDetailsText(number: u32, reading: ?disk_metadata.Reading, out: []u16) [:0]const u16 {
+    const info = reading orelse return win.decimal("Disk {d}: metadata unavailable.", .{number}, out);
+    const gib = 1 << 30;
+    return win.decimal("Disk {d}: {d}.{d} GiB  |  {d} B/sector", .{
+        number, info.bytes / gib, info.bytes % gib * 10 / gib, info.sector_bytes,
+    }, out);
+}
+
+fn selectedPhysicalDisk() ?u32 {
+    const rows = app.device_rows[app.front].items();
+    const i = inventorySelection(app.device_list, rows.len) orelse return null;
+    const row = &rows[i];
+    return if (row.kind == .disk) std.math.cast(u32, row.id) else null;
+}
+
+fn requestDiskDetails() void {
+    const number = selectedPhysicalDisk() orelse {
+        _ = c.SetWindowTextW(app.device_summary, w("Select a disk before requesting its capacity."));
+        return;
+    };
+    app.disk_details = null;
+    app.disk_pending = number;
+    app.disk_request = number;
+    updateDevices();
+    request();
+}
+
 fn updateDevices() void {
     const table = &app.device_rows[app.front];
     updateReadOnlyList(app.device_list, table.count);
-    const message = if (table.truncated) w("Showing the first 128 devices. Totals on Performance are not limited.") else if (table.count == 0) w("No device counters received yet. Performance may still show totals.") else if (app.device_track.kind() != null) w("Throughput history   |   last 60 samples") else w("Select a row to track its throughput history.");
+    var details: [96]u16 = undefined;
+    const message = if (app.disk_pending != null)
+        w("Reading the selected disk metadata...")
+    else if (app.disk_details) |result|
+        diskDetailsText(result.number, result.result, &details)
+    else if (table.truncated)
+        w("Showing the first 128 devices. Totals on Performance are not limited.")
+    else if (table.count == 0)
+        w("No device counters received yet. Performance may still show totals.")
+    else if (app.device_track.kind() != null)
+        w("Throughput history   |   last 60 samples")
+    else
+        w("Select a disk for capacity, or track throughput.");
     _ = c.SetWindowTextW(app.device_summary, message);
     if (app.device_track.kind() != null) _ = c.InvalidateRect(app.device_graph, null, 1);
 }
@@ -2776,6 +2833,21 @@ fn smokeCheck() void {
         _ = c.RedrawWindow(app.device_graph, null, null, c.RDW_INVALIDATE | c.RDW_UPDATENOW);
         smokeExpect(app.device_graph_painted, "device history graph did not receive WM_PAINT");
     }
+    var disk_caption: [96]u16 = undefined;
+    const formatting = diskDetailsText(14, .{ .bytes = 2 * (1 << 30) + (1 << 29), .sector_bytes = 4096 }, &disk_caption);
+    smokeExpect(std.mem.eql(u16, formatting, w("Disk 14: 2.5 GiB  |  4096 B/sector")), "disk metadata caption did not retain exact disk and sector values");
+    for (table.items(), 0..) |entry, index| {
+        if (entry.kind != .disk) continue;
+        setInventorySelection(app.device_list, table.count, index);
+        smokePage(disk_details_id, app.disk_details_button);
+        smokeExpect(app.disk_pending == @as(u32, @intCast(entry.id)), "disk metadata action did not queue selected disk");
+        const reading = disk_metadata.query(@intCast(entry.id));
+        if (reading) |result| {
+            smokeExpect(result.bytes >= result.sector_bytes, "native physical disk size is smaller than its sector");
+            smokeLog("Native read-only physical disk capacity and sector size checked\r\n");
+        } else smokeLog("Physical disk metadata unavailable to hosted account; fixture formatting checked\r\n");
+        break;
+    }
     smokePage(users_id, app.users_tab);
     smokeExpect(app.device_track.kind() == null and c.IsWindowVisible(app.device_graph) == 0, "device history did not stop on page leave");
     const user_rows = &app.user_rows[app.front];
@@ -3171,7 +3243,7 @@ fn notify(lp: c.LPARAM) void {
             }
         },
         c.ZT_DOUBLECLICK => {
-            if (service) showServiceDetails() else if (users) showSelectedSessionProcesses() else if (!device and !startup_entry and !application and !net and !file and !core and !gpu and !gpu_memory)
+            if (device and selectedPhysicalDisk() != null) requestDiskDetails() else if (service) showServiceDetails() else if (users) showSelectedSessionProcesses() else if (!device and !startup_entry and !application and !net and !file and !core and !gpu and !gpu_memory)
                 showDetails();
         },
         else => {},
@@ -3247,6 +3319,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == performance_id and wp >> 16 == c.BN_CLICKED) switchPage(.performance);
             if (id == devices_id and wp >> 16 == c.BN_CLICKED) switchPage(.devices);
             if (id == device_track_id and wp >> 16 == c.BN_CLICKED and app.page == .devices) trackSelectedDevice();
+            if (id == disk_details_id and wp >> 16 == c.BN_CLICKED and app.page == .devices) requestDiskDetails();
             if (id == users_id and wp >> 16 == c.BN_CLICKED) switchPage(.users);
             if (id == startup_id and wp >> 16 == c.BN_CLICKED) switchPage(.startup);
             if (id == startup_filter_id and wp >> 16 == c.EN_CHANGE and app.startup_list != null) updateStartup();
@@ -3283,6 +3356,13 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         ready => {
             if (!app.completed.swap(false, .acquire)) return 0;
             app.busy = false;
+            if (app.disk_work) |number| {
+                if (app.page == .devices and app.disk_pending == number and app.disk_request == null) {
+                    app.disk_pending = null;
+                    app.disk_details = .{ .number = number, .result = app.disk_result };
+                    if (wp == 0) updateDevices();
+                }
+            }
             if (wp != 0) {
                 const keep = if (selected()) |r| r.counters.id else null;
                 const old = snapshot();
@@ -3339,6 +3419,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 _ = c.SetWindowTextW(app.summary, w("Process sampling failed. Retrying..."));
                 if (app.smoke) smokeLog("Sample failed; waiting for another attempt\r\n");
             }
+            if (app.disk_request != null) request();
         },
         c.WM_DESTROY => {
             clearAccessibleControls();
