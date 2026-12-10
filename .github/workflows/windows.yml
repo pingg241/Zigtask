@@ -46,6 +46,17 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
+      - name: Verify explicit copy in the real details dialog
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'dot/hosted-clipboard-check' }}
+        shell: powershell
+        run: ./ci/details-clipboard.ps1
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'dot/hosted-clipboard-check' }}
+        with:
+          name: Zigtask-hosted-clipboard-${{ github.sha }}
+          path: clipboard-results/
+          if-no-files-found: error
+
   arm64_preview:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'dot/arm64-build' || github.event.pull_request.head.ref == 'dot/next-preview' || github.event.pull_request.head.ref == 'dot/process-details-extra' || github.event.pull_request.head.ref == 'dot/desktop-preview' || github.event.pull_request.head.ref == 'dot/review-desktop' || github.event.pull_request.head.ref == 'dot/view-runtime-preview' || github.event.pull_request.head.ref == 'dot/desktop-details-preview')
     runs-on: windows-11-arm
