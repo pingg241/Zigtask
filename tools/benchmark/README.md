@@ -18,3 +18,11 @@ measurement interval identical. Capture hashes and UI configuration alongside
 the results. A summary belongs to one run, not pooled adjacent or mismatched
 runs. Do not publish any comparison before measuring all three apps on the
 same machine.
+
+`ci/hosted-comparison.ps1` is a separate, limited experiment for an ephemeral
+Windows Server runner: two short default-view trials, same host, and raw data
+only for apps that open a window. It never runs in the release workflow or
+on a user's desktop. Argus is the pinned official non-installer EXE; if the
+digest fails or any app cannot open a window, the result explicitly says the
+comparison is incomplete. It is not a substitute for the longer, same-view
+desktop protocol.
