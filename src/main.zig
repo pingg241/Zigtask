@@ -247,6 +247,8 @@ fn worker() void {
     defer service_reader.deinit(alloc);
     var next_services: u64 = 0;
     var app_history: app_model.History = .{};
+    var grouped_history: app_model.GroupHistory = .{};
+    var group_stamp: ?u64 = null;
     var endpoint_sampler: endpoints.Sampler = .{};
     defer endpoint_sampler.deinit(alloc);
     var core_reader: core_sampler.Sampler = .{};
@@ -303,14 +305,26 @@ fn worker() void {
         if (ok and (app.smoke or app.wants_apps.load(.acquire))) {
             const group = app.smoke or app.group_apps.load(.acquire);
             applications.collect(groups, back, app.window, group);
-            if (group) groups.group();
             const stamp = c.GetTickCount64();
+            const continuous = group and if (group_stamp) |previous| stamp > previous and
+                stamp - previous <= app_model.GroupHistory.join_limit_ms else false;
             app_history.prune(stamp);
             for (groups.rows[0..groups.count]) |*entry| {
                 const process_row = back.lookup(entry.identity.pid) orelse continue;
                 entry.totals = app_history.record(entry.identity, stamp, process_row.work_delta, entry.memory);
+                if (continuous) entry.observed_group_delta = app_model.observedGroupWork(&app.app_rows[app.front], entry, process_row.work_delta);
             }
+            if (group) {
+                groups.group();
+                grouped_history.prune(stamp);
+                for (groups.groups[0..groups.group_count]) |*entry| {
+                    const key = groups.rows[entry.first].app_id.get();
+                    if (key.len > 0) entry.totals = grouped_history.record(key, stamp, entry.observed_delta, entry.memory);
+                }
+            }
+            group_stamp = if (group and !groups.unavailable) stamp else null;
         } else {
+            group_stamp = null;
             groups.count = 0;
             groups.queried = false;
             groups.grouped = false;
@@ -886,7 +900,7 @@ fn updateApps() void {
     const title = if (!rows.queried or (grouped and !rows.grouped)) w("Reading visible desktop windows...") else if (rows.unavailable)
         w("Desktop window enumeration unavailable.")
     else if (grouped)
-        win.decimal("{d}{s} groups. Live totals only; unknown app IDs stay separate.", .{ count, if (rows.truncated) "+" else "" }, &buf)
+        win.decimal("{d}{s} groups. History counts verified intervals; unknown IDs stay separate.", .{ count, if (rows.truncated) "+" else "" }, &buf)
     else
         win.decimal("{d}{s} processes with visible windows. History uses sampled intervals.", .{ count, if (rows.truncated) "+" else "" }, &buf);
     _ = c.SetWindowTextW(app.apps_summary, title);
@@ -913,7 +927,9 @@ fn groupCell(rows: *const app_model.Table, g: *const app_model.Group, column: i3
         3 => win.decimal("{d}", .{g.windows}, buf),
         4 => if (g.cpu) |v| win.decimal("{d}.{d}", .{ v / 10, v % 10 }, buf) else w("--"),
         5 => cellMib(g.memory, buf),
-        else => w("--"),
+        6 => if (g.totals.work) |work| win.decimal("{d}.{d}", .{ work / 10000000, (work % 10000000) / 1000000 }, buf) else w("--"),
+        7 => cellMib(g.totals.peak_memory, buf),
+        else => w(""),
     };
 }
 
@@ -2049,6 +2065,15 @@ fn smokeCheck() void {
         if (g.processes > 1) break true;
     } else false;
     if (actual_packaged_group) smokeLog("Grouped live processes with matching application identity\r\n") else smokeLog("Application grouping view verified; no multi-process app ID in this hosted sample\r\n");
+    var saw_packaged_history = false;
+    for (application_rows.groups[0..application_rows.group_count]) |g| {
+        const representative = &application_rows.rows[g.first];
+        if (representative.app_id.get().len == 0)
+            smokeExpect(std.meta.eql(g.totals, representative.totals), "missing app ID lost the ordinary process history")
+        else if (g.totals.peak_memory != null)
+            saw_packaged_history = true;
+    }
+    if (saw_packaged_history) smokeLog("Verified observed app ID history on live Windows sample\r\n") else smokeLog("Packaged app history exercised in fixtures; preserved ordinary process history on hosted sample\r\n");
     _ = c.SendMessageW(app.app_group_button, c.BM_SETCHECK, c.BST_UNCHECKED, 0);
     smokePage(app_group_id, app.app_group_button);
     smokeExpect(c.SendMessageW(app.apps_list, c.LVM_GETITEMCOUNT, 0, 0) == application_rows.count, "ordinary process window groups not restored");
