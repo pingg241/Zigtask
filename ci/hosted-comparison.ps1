@@ -33,12 +33,15 @@ function Measure-App($spec, [int] $Round) {
         binary_sha256 = $spec.Hash; window_observed = $false; duration_seconds = 15
     }
     $child = $null
+    $profile = Join-Path $dir 'isolated-webview-profile'
     try {
         if (-not $spec.Image) {
             $record.outcome = 'binary_unavailable'
             return [pscustomobject]$record
         }
-        $child = [Diagnostics.Process]::Start((New-IsolatedStart $spec.Image $dir))
+        $starter = New-IsolatedStart $spec.Image $dir
+        $starter.Environment['WEBVIEW2_USER_DATA_FOLDER'] = $profile
+        $child = [Diagnostics.Process]::Start($starter)
         if (-not $child) { return [pscustomobject]$record }
         $watch = [Diagnostics.Stopwatch]::StartNew()
         do {
@@ -61,7 +64,7 @@ function Measure-App($spec, [int] $Round) {
             $record.outcome = 'window_not_live_after_sampling'
             return [pscustomobject]$record
         }
-        $record.private_tree_after_run = Measure-ObservedTreePrivateBytes $child
+        $record.private_tree_after_run = Measure-ObservedTreePrivateBytes $child $profile
         $record.outcome = 'sampled'
         return [pscustomobject]$record
     } catch {
@@ -124,7 +127,7 @@ try {
     [ordered]@{
         scope = 'Exploratory hosted Windows Server default-view resource samples; not desktop or parity.'
         common_host_complete = $all
-        limitations = @('No fixed active view or window dimensions', 'CPU and working set are root PID only', 'Private process tree bytes are a separate point-in-time observation', 'Orphaned or shared external related processes are not included', 'No UI latency', 'Two short runs')
+        limitations = @('No fixed active view or window dimensions', 'CPU and working set are root PID only', 'Private bytes are a separate point-in-time observation of verified ancestry and profile-tagged local WebView2 processes', 'Other orphaned/shared processes are not included', 'No UI latency', 'Two short runs')
         results = $results.ToArray()
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Output 'results.json') -Encoding utf8
     if ($all) { Write-Host 'Hosted resource samples collected for all three tools; do not treat as desktop comparison.' }

@@ -64,7 +64,7 @@ jobs:
         run: ./ci/benchmark.ps1
 
   hosted_comparison:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'dot/hosted-benchmark' || github.event.pull_request.head.ref == 'dot/hosted-tree-memory')
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'dot/hosted-benchmark' || github.event.pull_request.head.ref == 'dot/hosted-tree-memory' || github.event.pull_request.head.ref == 'dot/hosted-webview-profile')
     needs: [executable]
     runs-on: windows-2022
     timeout-minutes: 10

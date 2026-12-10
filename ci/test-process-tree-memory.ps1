@@ -17,3 +17,15 @@ if (@(Get-ObservedDescendants $rows 100 ($epoch.AddSeconds(9))).Count -ne 0) {
     throw 'Stale root process identity accepted.'
 }
 Write-Host 'Process-tree memory fixtures checked exact root identity, descendants and recycled parents.'
+
+$profile = 'C:\Test Folder\zigtask-profile-123'
+if (-not (Test-WebViewProfile 'msedgewebview2.exe --user-data-dir="C:\Test Folder\zigtask-profile-123\EBWebView" --type=renderer' $profile)) {
+    throw 'Quoted WebView2 profile was not associated.'
+}
+if (-not (Test-WebViewProfile 'msedgewebview2.exe "--user-data-dir=C:\Test Folder\zigtask-profile-123" --type=gpu-process' $profile)) {
+    throw 'Whole quoted WebView2 profile switch was not associated.'
+}
+if (Test-WebViewProfile 'msedgewebview2.exe --user-data-dir="C:\Test Folder\zigtask-profile-123-other"' $profile) {
+    throw 'Unrelated similarly named WebView2 profile was accepted.'
+}
+Write-Host 'WebView2 profile fixtures verified exact argument parsing and excluded another profile.'
