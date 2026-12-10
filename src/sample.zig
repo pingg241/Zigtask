@@ -260,6 +260,14 @@ pub fn detailsFor(id: model.Identity, buf: []u16) ?Details {
     };
 }
 
+pub fn stillLive(id: model.Identity) bool {
+    if (id.born == 0) return false;
+    const handle = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, id.pid) orelse return false;
+    defer _ = c.CloseHandle(handle);
+    const current = processTimes(handle, id.pid) orelse return false;
+    return current.id.same(id) and c.WaitForSingleObject(handle, 0) == c.WAIT_TIMEOUT;
+}
+
 pub fn appIdentity(id: model.Identity, output: ?[]u16) struct { valid: bool, app_id: []const u16 = &.{} } {
     if (id.born == 0) return .{ .valid = false };
     const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) orelse return .{ .valid = false };
