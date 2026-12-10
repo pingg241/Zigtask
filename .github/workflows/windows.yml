@@ -72,7 +72,8 @@ jobs:
        github.event.pull_request.head.ref == 'dot/system-resource-totals' ||
        github.event.pull_request.head.ref == 'dot/verified-parent-navigation' ||
        github.event.pull_request.head.ref == 'dot/desktop-acceptance-candidate' ||
-       github.event.pull_request.head.ref == 'dot/dual-arch-release-contract'))
+       github.event.pull_request.head.ref == 'dot/dual-arch-release-contract' ||
+       github.event.pull_request.head.ref == 'dot/verified-desktop-trial'))
     runs-on: windows-11-arm
     timeout-minutes: 25
     steps:
@@ -161,7 +162,8 @@ jobs:
   release_bundle_review:
     if: >-
       github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.head.ref == 'dot/dual-arch-release-contract'
+      (github.event.pull_request.head.ref == 'dot/dual-arch-release-contract' ||
+       github.event.pull_request.head.ref == 'dot/verified-desktop-trial')
     needs: [executable, arm64_preview]
     runs-on: ubuntu-latest
     timeout-minutes: 5
