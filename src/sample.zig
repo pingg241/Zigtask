@@ -260,6 +260,23 @@ pub fn detailsFor(id: model.Identity, buf: []u16) ?Details {
     };
 }
 
+/// Caller owns the limited-access handle on success.
+pub fn openLive(id: model.Identity) ?c.HANDLE {
+    if (id.born == 0) return null;
+    const handle = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, id.pid) orelse return null;
+    if (processTimes(handle, id.pid)) |current| {
+        if (current.id.same(id) and c.WaitForSingleObject(handle, 0) == c.WAIT_TIMEOUT) return handle;
+    }
+    _ = c.CloseHandle(handle);
+    return null;
+}
+
+pub fn stillLive(id: model.Identity) bool {
+    const handle = openLive(id) orelse return false;
+    _ = c.CloseHandle(handle);
+    return true;
+}
+
 pub fn appIdentity(id: model.Identity, output: ?[]u16) struct { valid: bool, app_id: []const u16 = &.{} } {
     if (id.born == 0) return .{ .valid = false };
     const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) orelse return .{ .valid = false };

@@ -32,6 +32,9 @@ jobs:
       - name: Run the executable extracted from the release ZIP
         if: ${{ !cancelled() }}
         run: ./ci/smoke.ps1 dist/smoke/Zigtask.exe
+      - name: Verify Windows file version in the extracted package
+        if: ${{ !cancelled() }}
+        run: ./ci/version-check.ps1
       - name: Check the raw x64 executable size budget
         if: ${{ !cancelled() }}
         run: |
@@ -47,7 +50,7 @@ jobs:
           if-no-files-found: error
 
   arm64_preview:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'dot/arm64-build' || github.event.pull_request.head.ref == 'dot/next-preview' || github.event.pull_request.head.ref == 'dot/process-details-extra' || github.event.pull_request.head.ref == 'dot/desktop-preview' || github.event.pull_request.head.ref == 'dot/review-desktop' || github.event.pull_request.head.ref == 'dot/view-runtime-preview' || github.event.pull_request.head.ref == 'dot/desktop-details-preview')
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'dot/arm64-build' || github.event.pull_request.head.ref == 'dot/next-preview' || github.event.pull_request.head.ref == 'dot/process-details-extra' || github.event.pull_request.head.ref == 'dot/desktop-preview' || github.event.pull_request.head.ref == 'dot/review-desktop' || github.event.pull_request.head.ref == 'dot/view-runtime-preview' || github.event.pull_request.head.ref == 'dot/desktop-details-preview' || github.event.pull_request.head.ref == 'dot/process-diagnostics-preview')
     runs-on: windows-11-arm
     timeout-minutes: 25
     steps:
@@ -71,6 +74,9 @@ jobs:
       - name: Run the portable ARM64 executable
         if: ${{ !cancelled() }}
         run: ./ci/smoke.ps1 dist/smoke/Zigtask.exe
+      - name: Verify Windows file version in the extracted package
+        if: ${{ !cancelled() }}
+        run: ./ci/version-check.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: Zigtask-windows-arm64-${{ github.sha }}

@@ -81,6 +81,19 @@ fn state(raw: u32) model.State {
     };
 }
 
+pub fn liveProcess(key: [:0]const u16) ?u32 {
+    if (key.len == 0 or key.len > 256) return null;
+    const manager = c.OpenSCManagerW(null, null, c.SC_MANAGER_CONNECT) orelse return null;
+    defer _ = c.CloseServiceHandle(manager);
+    const handle = c.OpenServiceW(manager, key.ptr, c.SERVICE_QUERY_STATUS) orelse return null;
+    defer _ = c.CloseServiceHandle(handle);
+    var status: c.SERVICE_STATUS_PROCESS = undefined;
+    var bytes: u32 = 0;
+    if (c.QueryServiceStatusEx(handle, c.SC_STATUS_PROCESS_INFO, @ptrCast(&status), @sizeOf(@TypeOf(status)), &bytes) == 0 or
+        status.dwServiceType & c.SERVICE_WIN32 == 0) return null;
+    return model.validPid(state(status.dwCurrentState), status.dwProcessId);
+}
+
 pub fn queryDetails(allocator: std.mem.Allocator, key: [:0]const u16) ?model.Details {
     if (key.len == 0 or key.len > 256) return null;
     const mgr = c.OpenSCManagerW(null, null, c.SC_MANAGER_CONNECT) orelse return null;

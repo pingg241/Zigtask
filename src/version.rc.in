@@ -1,0 +1,26 @@
+1 VERSIONINFO
+ FILEVERSION {d},{d},{d},0
+ PRODUCTVERSION {0d},{1d},{2d},0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS 0x00040004L
+ FILETYPE 0x1
+ FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Zigtask native Windows task manager"
+            VALUE "FileVersion", "{s}"
+            VALUE "InternalName", "Zigtask"
+            VALUE "OriginalFilename", "Zigtask.exe"
+            VALUE "ProductName", "Zigtask"
+            VALUE "ProductVersion", "{3s}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
