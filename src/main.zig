@@ -12,6 +12,7 @@ const performance = @import("performance.zig");
 const throughput = @import("throughput.zig");
 const cpu_fallback = @import("cpu_fallback.zig");
 const devices = @import("devices.zig");
+const device_history = @import("device_history.zig");
 const rates = @import("rates.zig");
 const session_model = @import("session_model.zig");
 const sessions = @import("sessions.zig");
@@ -59,6 +60,7 @@ const run_task_id = 123;
 const tree_id = 124;
 const priority_id = 125;
 const eco_id = 128;
+const device_track_id = 129;
 const cores_id = 126;
 const cores_list_id = 127;
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage, cores };
@@ -90,6 +92,10 @@ const App = struct {
     devices_tab: c.HWND = null,
     device_list: c.HWND = null,
     device_summary: c.HWND = null,
+    device_track_button: c.HWND = null,
+    device_graph: c.HWND = null,
+    device_track: device_history.Track = .{},
+    device_graph_painted: bool = false,
     users_tab: c.HWND = null,
     users_list: c.HWND = null,
     users_summary: c.HWND = null,
@@ -313,7 +319,7 @@ fn layout() void {
     move(app.priority, width - px(108), px(80) + shift, px(96), px(30));
     move(app.eco, width - px(108), px(80) + shift, px(96), px(30));
 
-    for ([_]c.HWND{ app.system, app.device_summary, app.users_summary, app.startup_summary, app.apps_summary, app.net_summary, app.cores_summary }) |label|
+    for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.apps_summary, app.net_summary, app.cores_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
     const search_inline = width >= px(550);
     if (search_inline) {
@@ -331,15 +337,21 @@ fn layout() void {
     move(app.file_list, gap, file_y, body_width, r.bottom - file_y - gap);
 
     const y = px(121) + shift;
-    for ([_]c.HWND{ app.list, app.graph, app.device_list, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list }) |panel|
+    for ([_]c.HWND{ app.list, app.graph, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list }) |panel|
         move(panel, gap, y, body_width, r.bottom - y - gap);
+    move(app.device_summary, gap, px(84) + shift, width - px(174), px(28));
+    move(app.device_track_button, width - px(150), px(80) + shift, px(138), px(30));
+    const device_body = r.bottom - y - gap;
+    const trace_height = if (app.device_track.kind() != null) @min(px(185), @max(0, @divTrunc(device_body, 2))) else 0;
+    move(app.device_list, gap, y, body_width, device_body - trace_height);
+    move(app.device_graph, gap, r.bottom - gap - trace_height, body_width, trace_height);
     const services_y = y + if (search_inline) @as(i32, 0) else px(23);
     move(app.services_list, gap, services_y, body_width, r.bottom - services_y - gap);
 }
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -381,6 +393,8 @@ fn controls() !void {
     app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130 }, 4);
     app.device_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send" }, .{ 280, 115, 160, 160 }, 2);
+    app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
+    app.device_graph = try child(graph_class, w("Selected device throughput history"), 0, 0);
     app.system = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.graph = try child(graph_class, w("CPU, memory, disk and network history"), 0, 0);
     app.label = try child(w("STATIC"), w("Search"), 0, 0);
@@ -408,6 +422,13 @@ fn makeList(id: usize, comptime titles: anytype, comptime widths: anytype, compt
 }
 
 fn switchPage(page: Page) void {
+    const stop_tracking = app.page == .devices and page != .devices;
+    if (stop_tracking) {
+        app.device_track.clear();
+        const state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED | c.LVIS_FOCUSED };
+        _ = c.SendMessageW(app.device_list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
+        layout();
+    }
     app.page = page;
     app.wants_users.store(page == .users, .release);
     app.services_active.store(page == .services, .release);
@@ -418,7 +439,8 @@ fn switchPage(page: Page) void {
         _ = c.ShowWindow(h, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.system, app.graph }) |h|
         _ = c.ShowWindow(h, if (page == .performance) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.device_list, app.device_summary }) |h|
+    _ = c.ShowWindow(app.device_graph, if (page == .devices and app.device_track.kind() != null) c.SW_SHOWNA else c.SW_HIDE);
+    for ([_]c.HWND{ app.device_list, app.device_summary, app.device_track_button }) |h|
         _ = c.ShowWindow(h, if (page == .devices) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.users_list, app.users_summary }) |h|
         _ = c.ShowWindow(h, if (page == .users) c.SW_SHOWNA else c.SW_HIDE);
@@ -493,8 +515,27 @@ fn updateReadOnlyList(list: c.HWND, count: usize) void {
 fn updateDevices() void {
     const table = &app.device_rows[app.front];
     updateReadOnlyList(app.device_list, table.count);
-    const message = if (table.truncated) w("Showing the first 128 devices. Totals on Performance are not limited.") else if (table.count == 0) w("No device counters received yet. Performance may still show totals.") else w("Current rate   |   -- means unavailable or still warming up");
+    const message = if (table.truncated) w("Showing the first 128 devices. Totals on Performance are not limited.") else if (table.count == 0) w("No device counters received yet. Performance may still show totals.") else if (app.device_track.kind() != null) w("Throughput history   |   last 60 samples") else w("Select a row to track its throughput history.");
     _ = c.SetWindowTextW(app.device_summary, message);
+    if (app.device_track.kind() != null) _ = c.InvalidateRect(app.device_graph, null, 1);
+}
+
+fn trackSelectedDevice() void {
+    const table = &app.device_rows[app.front];
+    const idx = c.SendMessageW(app.device_list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED);
+    if (idx < 0 or idx >= table.count) {
+        _ = c.SetWindowTextW(app.device_summary, w("Select a device first."));
+        _ = c.SetFocus(app.device_list);
+        return;
+    }
+    const first = app.device_track.kind() == null;
+    app.device_track.select(&table.items()[@intCast(idx)]);
+    if (app.device_track.count == 0) app.device_track.observe(table);
+    if (first) {
+        layout();
+        _ = c.ShowWindow(app.device_graph, c.SW_SHOWNA);
+    }
+    updateDevices();
 }
 
 fn updateCores() void {
@@ -801,8 +842,13 @@ fn graphProc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winap
     defer _ = c.EndPaint(h, &paint);
     var r: c.RECT = undefined;
     if (c.GetClientRect(h, &r) != 0 and dc != null) {
-        performance.draw(dc, r, &app.history, app.dpi, app.font);
-        app.graph_painted = true;
+        if (h == app.device_graph) {
+            performance.drawDevice(dc, r, &app.device_track, app.dpi, app.font);
+            app.device_graph_painted = true;
+        } else {
+            performance.draw(dc, r, &app.history, app.dpi, app.font);
+            app.graph_painted = true;
+        }
     }
     return 0;
 }
@@ -1347,8 +1393,17 @@ fn smokeCheck() void {
         };
         _ = c.SendMessageW(app.window, c.WM_NOTIFY, device_list_id, @bitCast(@intFromPtr(&notification)));
         smokeExpect(name_buf[0] != 0, "device list did not provide visible text");
+        var selected_state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED, .state = c.LVIS_SELECTED };
+        _ = c.SendMessageW(app.device_list, c.LVM_SETITEMSTATE, 0, @intCast(@intFromPtr(&selected_state)));
+        smokePage(device_track_id, app.device_track_button);
+        smokeExpect(app.device_track.count == 1 and app.device_track.selection(table) == 0, "device history did not pick the selected live row");
+        smokeExpect(c.IsWindowVisible(app.device_graph) != 0, "device history graph not visible");
+        app.device_graph_painted = false;
+        _ = c.RedrawWindow(app.device_graph, null, null, c.RDW_INVALIDATE | c.RDW_UPDATENOW);
+        smokeExpect(app.device_graph_painted, "device history graph did not receive WM_PAINT");
     }
     smokePage(users_id, app.users_tab);
+    smokeExpect(app.device_track.kind() == null and c.IsWindowVisible(app.device_graph) == 0, "device history did not stop on page leave");
     const user_rows = &app.user_rows[app.front];
     smokeExpect(app.page == .users and c.IsWindowVisible(app.users_list) != 0, "switch to users");
     smokeExpect(user_rows.state != .not_requested, "local session query was never attempted");
@@ -1559,6 +1614,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == processes_id and wp >> 16 == c.BN_CLICKED) switchPage(.processes);
             if (id == performance_id and wp >> 16 == c.BN_CLICKED) switchPage(.performance);
             if (id == devices_id and wp >> 16 == c.BN_CLICKED) switchPage(.devices);
+            if (id == device_track_id and wp >> 16 == c.BN_CLICKED and app.page == .devices) trackSelectedDevice();
             if (id == users_id and wp >> 16 == c.BN_CLICKED) switchPage(.users);
             if (id == startup_id and wp >> 16 == c.BN_CLICKED) switchPage(.startup);
             if (id == services_id and wp >> 16 == c.BN_CLICKED) switchPage(.services);
@@ -1597,7 +1653,15 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                     .ram = if (s.memory) |m| model.percent(m.ullTotalPhys -| m.ullAvailPhys, m.ullTotalPhys) else null,
                 });
                 if (app.page == .performance) updatePerformance();
-                if (app.page == .devices) updateDevices();
+                if (app.page == .devices) {
+                    const table = &app.device_rows[app.front];
+                    if (!device_history.sameLayout(&app.device_rows[app.front ^ 1], table)) {
+                        const state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED | c.LVIS_FOCUSED };
+                        _ = c.SendMessageW(app.device_list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
+                    }
+                    app.device_track.observe(table);
+                    updateDevices();
+                }
                 if (app.page == .users) updateUsers();
                 if (app.page == .startup) updateStartup();
                 if (app.page == .services and app.services_revision[app.front] != app.services_revision[app.front ^ 1]) updateServices();
