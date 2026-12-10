@@ -49,3 +49,5 @@ zig build -Doptimize=ReleaseSmall
 [兼容性、功能路线图与性能验收](docs/ROADMAP.md)
 
 合并集成稿触发自动发版前，先核对[累计首版验收清单](docs/RELEASE-CHECK.md)。
+
+Windows ARM64 预览构建：`zig build -Doptimize=ReleaseSmall -Dwindows-arch=aarch64`。默认仍是 x64，ARM64 不进入正式发布。
