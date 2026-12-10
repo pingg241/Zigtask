@@ -65,6 +65,7 @@ const eco_id = 128;
 const device_track_id = 129;
 const gpu_id = 130;
 const gpu_list_id = 131;
+const gpu_memory_list_id = 132;
 const sample_timer = 1;
 const topmost_id = 220;
 const column_command = 230;
@@ -192,6 +193,8 @@ const App = struct {
     gpu_tab: c.HWND = null,
     gpu_list: c.HWND = null,
     gpu_summary: c.HWND = null,
+    gpu_memory_list: c.HWND = null,
+    gpu_memory_summary: c.HWND = null,
     wants_gpu: std.atomic.Value(bool) = .init(false),
     wants_disk_detail: std.atomic.Value(bool) = .init(false),
     gpu_rows: [2]gpu_model.Table = .{ .{}, .{} },
@@ -251,7 +254,10 @@ fn worker() void {
         const ok = if (back.collect(snapshot(), alloc, &cpu_query, include_users)) |_| true else |_| false;
         const gp = &app.gpu_rows[app.front ^ 1];
         const include_gpu = app.smoke or app.wants_gpu.load(.acquire);
-        if (!include_gpu) gp.count = 0;
+        if (!include_gpu) {
+            gp.count = 0;
+            gp.memory.count = 0;
+        }
         app.io[app.front ^ 1] = collector.collect(alloc, &app.device_rows[app.front ^ 1], if (include_gpu) gp else null, app.smoke or app.wants_disk_detail.load(.acquire));
         app.memory_readings[app.front ^ 1] = if (app.smoke or app.wants_performance.load(.acquire))
             sampleSystemMemory()
@@ -399,8 +405,14 @@ fn layout() void {
     move(app.file_list, gap, file_y, body_width, r.bottom - file_y - gap);
 
     const y = px(121) + shift;
-    for ([_]c.HWND{ app.list, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list, app.gpu_list }) |panel|
+    for ([_]c.HWND{ app.list, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list }) |panel|
         move(panel, gap, y, body_width, r.bottom - y - gap);
+    const gpu_height = @max(0, r.bottom - gap - y);
+    const adapter_height = @min(px(150), @divTrunc(gpu_height, 2));
+    const adapter_y = r.bottom - gap - adapter_height;
+    move(app.gpu_list, gap, y, body_width, @max(0, adapter_y - y - px(27)));
+    move(app.gpu_memory_summary, gap, adapter_y - px(24), body_width, px(20));
+    move(app.gpu_memory_list, gap, adapter_y, body_width, adapter_height);
     const memory_y = y - px(7);
     move(app.memory_summary, gap, memory_y, body_width, px(35));
     const graph_y = memory_y + px(38);
@@ -417,7 +429,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -520,6 +532,8 @@ fn controls() !void {
     app.gpu_tab = try child(w("BUTTON"), w("GPU engines"), c.WS_TABSTOP, gpu_id);
     app.gpu_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.gpu_list = try makeList(gpu_list_id, .{ "Adapter LUID", "Node", "Engine", "Type", "Busy %" }, .{ 174, 72, 86, 150, 95 }, 4);
+    app.gpu_memory_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.gpu_memory_list = try makeList(gpu_memory_list_id, .{ "Adapter LUID", "Node", "Dedicated MiB", "Shared MiB" }, .{ 174, 72, 160, 140 }, 2);
     app.file_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.file_edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, file_edit_id);
     _ = c.SendMessageW(app.file_edit, c.EM_LIMITTEXT, 1023, 0);
@@ -609,7 +623,7 @@ fn switchPage(page: Page) void {
         _ = c.ShowWindow(h, if (page == .file_usage) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.cores_list, app.cores_summary }) |h|
         _ = c.ShowWindow(h, if (page == .cores) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.gpu_list, app.gpu_summary }) |h|
+    for ([_]c.HWND{ app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h|
         _ = c.ShowWindow(h, if (page == .gpu_engines) c.SW_SHOWNA else c.SW_HIDE);
     switch (page) {
         .gpu_engines => {
@@ -707,6 +721,29 @@ fn updateGpuEngines() void {
     else
         w("Engine utilization from local GPU counters. Adapter IDs are valid for this session.");
     _ = c.SetWindowTextW(app.gpu_summary, msg);
+    updateGpuAdapterMemory(&table.memory);
+}
+
+fn updateGpuAdapterMemory(table: *const gpu_model.AdapterTable) void {
+    updateReadOnlyList(app.gpu_memory_list, table.count);
+    _ = c.SetWindowTextW(app.gpu_memory_summary, if (table.count == 0)
+        w("Adapter memory: no usable local counters")
+    else if (table.truncated)
+        w("Adapter memory: list limited to first 64 nodes")
+    else
+        w("Memory by adapter (MiB in use)"));
+}
+
+fn gpuMemoryCell(row: *const gpu_model.AdapterMemory, column: i32, buf: []u16) []const u16 {
+    return switch (column) {
+        0 => win.decimal("{x:0>16}", .{row.key.luid}, buf),
+        1 => win.decimal("{d}", .{row.key.physical}, buf),
+        2, 3 => if (if (column == 2) row.dedicated else row.shared) |bytes|
+            win.decimal("{d}", .{bytes / (1024 * 1024)}, buf)
+        else
+            w("--"),
+        else => w(""),
+    };
 }
 
 fn gpuCell(row: *const gpu_model.Row, column: i32, buf: []u16) []const u16 {
@@ -1942,6 +1979,15 @@ fn smokeCheck() void {
     smokeExpect(std.mem.eql(u16, gpuCell(&stub, 3, &gpu_text), w("Video decode")) and
         std.mem.eql(u16, gpuCell(&stub, 4, &gpu_text), w("25.1")), "GPU engine row formatting");
     if (live_engines.count != 0) smokeLog("Live local GPU engine rows verified\r\n") else smokeLog("GPU engine list empty state and fixture verified; no GPU counters on this runner\r\n");
+    smokeExpect(c.IsWindowVisible(app.gpu_memory_list) != 0 and
+        c.SendMessageW(app.gpu_memory_list, c.LVM_GETITEMCOUNT, 0, 0) == live_engines.memory.count, "GPU adapter memory list not consistent with the current capture");
+    const fixture_memory: gpu_model.AdapterMemory = .{ .key = stub.key.adapter, .dedicated = 0 };
+    smokeExpect(std.mem.eql(u16, gpuMemoryCell(&fixture_memory, 2, &gpu_text), w("0")) and
+        std.mem.eql(u16, gpuMemoryCell(&fixture_memory, 3, &gpu_text), w("--")), "GPU memory zero and unknown were conflated");
+    const have_live_adapter_bytes = for (live_engines.memory.items()) |adapter| {
+        if (adapter.dedicated != null or adapter.shared != null) break true;
+    } else false;
+    if (have_live_adapter_bytes) smokeLog("Live adapter GPU memory rows verified\r\n") else smokeLog("Adapter GPU memory unavailable; no-data view and fixture exercised\r\n");
     smokePage(cores_id, app.cores_tab);
     const sample_table = &app.core_rows[app.front];
     var valid_cores: usize = 0;
@@ -1978,7 +2024,8 @@ fn notify(lp: c.LPARAM) void {
     const file = header.idFrom == file_list_id;
     const core = header.idFrom == cores_list_id;
     const gpu = header.idFrom == gpu_list_id;
-    if (!device and !users and !startup_entry and !service and !application and !net and !file and !core and !gpu and header.idFrom != list_id) return;
+    const gpu_memory = header.idFrom == gpu_memory_list_id;
+    if (!device and !users and !startup_entry and !service and !application and !net and !file and !core and !gpu and !gpu_memory and header.idFrom != list_id) return;
     switch (header.code) {
         c.ZT_DISPLAY => {
             const info: *c.NMLVDISPINFOW = @ptrFromInt(@intFromPtr(header));
@@ -1990,6 +2037,10 @@ fn notify(lp: c.LPARAM) void {
                 const table = app.device_rows[app.front].items();
                 if (i >= table.len) return;
                 break :blk deviceCell(&table[i], item.iSubItem, &buf);
+            } else if (gpu_memory) blk: {
+                const rows = app.gpu_rows[app.front].memory.items();
+                if (i >= rows.len) return;
+                break :blk gpuMemoryCell(&rows[i], item.iSubItem, &buf);
             } else if (gpu) blk: {
                 const rows = app.gpu_rows[app.front].items();
                 if (i >= rows.len) return;
@@ -2035,14 +2086,14 @@ fn notify(lp: c.LPARAM) void {
             item.pszText[n] = 0;
         },
         c.ZT_COLUMN => {
-            if (device or users or startup_entry or service or application or net or file or core or gpu or app.show_tree) return;
+            if (device or users or startup_entry or service or application or net or file or core or gpu or gpu_memory or app.show_tree) return;
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
             if (info.iSubItem >= 0 and info.iSubItem < process_column_count) {
                 app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
                 refreshView();
             }
         },
-        c.ZT_DOUBLECLICK => if (service) showServiceDetails() else if (!device and !users and !startup_entry and !application and !net and !file and !core and !gpu) showDetails(),
+        c.ZT_DOUBLECLICK => if (service) showServiceDetails() else if (!device and !users and !startup_entry and !application and !net and !file and !core and !gpu and !gpu_memory) showDetails(),
         else => {},
     }
 }
@@ -2053,7 +2104,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
-            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list, app.file_list, app.cores_list, app.gpu_list }, [_]usize{ process_column_count, 6, 8, 3, 4, 8, 5, 3, 3, 5 }) |list, cols| {
+            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list, app.file_list, app.cores_list, app.gpu_list, app.gpu_memory_list }, [_]usize{ process_column_count, 6, 8, 3, 4, 8, 5, 3, 3, 5, 4 }) |list, cols| {
                 for (0..cols) |i| {
                     const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
                     _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(app.dpi), @intCast(old)));
