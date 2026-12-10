@@ -66,6 +66,8 @@ const device_track_id = 129;
 const gpu_id = 130;
 const gpu_list_id = 131;
 const sample_timer = 1;
+const topmost_id = 220;
+const column_command = 230;
 const Refresh = enum(u16) {
     high = 200,
     normal = 201,
@@ -95,10 +97,13 @@ const cores_list_id = 127;
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage, cores, gpu_engines };
 const graph_class = w("ZigtaskPerformance");
 const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
+const process_widths = [process_column_count]i32{ 220, 78, 82, 145, 84, 155 };
 
 const App = struct {
     window: c.HWND = null,
     refresh_menu: c.HMENU = null,
+    view_menu: c.HMENU = null,
+    process_column_widths: [process_column_count]i32 = process_widths,
     refresh_mode: Refresh = .normal,
     list: c.HWND = null,
     edit: c.HWND = null,
@@ -417,7 +422,7 @@ fn fonts() void {
     app.font = replacement;
 }
 
-fn refreshMenu() !void {
+fn windowMenu() !void {
     const bar = c.CreateMenu() orelse return error.RefreshMenu;
     errdefer _ = c.DestroyMenu(bar);
     const popup = c.CreatePopupMenu() orelse return error.RefreshMenu;
@@ -431,9 +436,55 @@ fn refreshMenu() !void {
         const mode: Refresh = @fromBackingInt(@intCast(id));
         if (c.AppendMenuW(popup, c.MF_STRING, id, mode.caption()) == 0) return error.RefreshMenu;
     }
+    const display = c.CreatePopupMenu() orelse return error.ViewMenu;
+    if (c.AppendMenuW(bar, c.MF_POPUP, @intFromPtr(display), w("&View")) == 0) {
+        _ = c.DestroyMenu(display);
+        return error.ViewMenu;
+    }
+    if (c.AppendMenuW(display, c.MF_STRING, topmost_id, w("Always on &top")) == 0 or
+        c.AppendMenuW(display, c.MF_SEPARATOR, 0, null) == 0) return error.ViewMenu;
+    inline for (.{ "CPU column", "Working set column", "Threads column", "Private commit column" }, 2..) |title, index| {
+        if (c.AppendMenuW(display, c.MF_STRING | c.MF_CHECKED, column_command + index, w(title)) == 0)
+            return error.ViewMenu;
+    }
     if (c.SetMenu(app.window, bar) == 0) return error.RefreshMenu;
-    // The attached bar owns the popup and Windows destroys both with the window.
+    // The attached bar owns both popups; Windows destroys them with the window.
     app.refresh_menu = popup;
+    app.view_menu = display;
+}
+
+fn isTopmost() bool {
+    return c.GetWindowLongPtrW(app.window, c.GWL_EXSTYLE) & c.WS_EX_TOPMOST != 0;
+}
+
+fn columnWidth(index: usize) i32 {
+    return @intCast(c.SendMessageW(app.list, c.LVM_GETCOLUMNWIDTH, index, 0));
+}
+
+fn updateDisplayMenu() void {
+    _ = c.CheckMenuItem(app.view_menu, topmost_id, if (isTopmost()) c.MF_CHECKED else c.MF_UNCHECKED);
+    for (2..process_column_count) |i|
+        _ = c.CheckMenuItem(app.view_menu, @intCast(column_command + i), if (columnWidth(i) > 0) c.MF_CHECKED else c.MF_UNCHECKED);
+}
+
+fn toggleAlwaysOnTop() void {
+    if (c.zt_set_topmost(app.window, @intFromBool(!isTopmost())) != 0) updateDisplayMenu();
+}
+
+fn toggleProcessColumn(index: usize) void {
+    if (index < 2 or index >= process_column_count or app.list == null) return;
+    const before = columnWidth(index);
+    const hide = before > 0;
+    const width = if (hide) @as(i32, 0) else px(app.process_column_widths[index]);
+    if (c.SendMessageW(app.list, c.LVM_SETCOLUMNWIDTH, index, width) == 0) return;
+    if (hide) {
+        app.process_column_widths[index] = @max(1, c.MulDiv(before, 96, @intCast(app.dpi)));
+        if (@backingInt(app.sort.column) == index) {
+            app.sort = .{};
+            refreshView();
+        }
+    }
+    updateDisplayMenu();
 }
 
 fn setRefresh(mode: Refresh) bool {
@@ -501,7 +552,7 @@ fn controls() !void {
     if (app.allow_end_task) app.end_task = try child(w("BUTTON"), w("End task"), c.WS_TABSTOP, end_id);
     if (app.allow_priority) app.priority = try child(w("BUTTON"), w("Priority"), c.WS_TABSTOP, priority_id);
     if (app.allow_eco) app.eco = try child(w("BUTTON"), w("EcoQoS"), c.WS_TABSTOP, eco_id);
-    app.list = try makeList(list_id, .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)" }, .{ 220, 78, 82, 145, 84, 155 }, 1);
+    app.list = try makeList(list_id, .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)" }, process_widths, 1);
     fonts();
     layout();
     switchPage(.processes);
@@ -1664,6 +1715,18 @@ fn smokeCheck() void {
     if ((!metrics or !current or !sampled_io) and app.observations < 6) return;
 
     app.passed = true;
+    smokeExpect(!isTopmost(), "normal launch unexpectedly pinned the window");
+    smokePage(topmost_id, null);
+    smokeExpect(isTopmost(), "View did not pin the window");
+    smokePage(topmost_id, null);
+    smokeExpect(!isTopmost(), "View did not unpin the window");
+    const cpu_index = @backingInt(view.Column.cpu);
+    const cpu_width = columnWidth(cpu_index);
+    smokePage(column_command + cpu_index, null);
+    smokeExpect(cpu_width > 0 and columnWidth(cpu_index) == 0, "View did not hide the process CPU column");
+    smokePage(column_command + cpu_index, null);
+    smokeExpect(columnWidth(cpu_index) > 0, "View did not restore the process CPU column");
+    if (app.passed) smokeLog("Native always-on-top and process column controls checked\r\n");
     smokePage(@backingInt(Refresh.low), null);
     smokeExpect(app.refresh_mode == .low, "low update rate not selected");
     smokePage(@backingInt(Refresh.paused), null);
@@ -2001,9 +2064,23 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             fonts();
             layout();
         },
+        c.WM_INITMENUPOPUP => {
+            if (wp != @intFromPtr(app.view_menu)) return c.DefWindowProcW(h, msg, wp, lp);
+            updateDisplayMenu();
+        },
         c.WM_TIMER => if (wp == sample_timer and app.refresh_mode != .paused) request(),
         c.WM_COMMAND => {
             const id = wp & 0xffff;
+            if (lp == 0 and wp >> 16 == 0) {
+                if (id == topmost_id) {
+                    toggleAlwaysOnTop();
+                    return 0;
+                }
+                if (id >= column_command + 2 and id < column_command + process_column_count) {
+                    toggleProcessColumn(id - column_command);
+                    return 0;
+                }
+            }
             if (lp == 0 and wp >> 16 == 0 and id >= @backingInt(Refresh.high) and id <= @backingInt(Refresh.paused)) {
                 const mode: Refresh = @fromBackingInt(@intCast(id));
                 if (!setRefresh(mode)) _ = c.SetWindowTextW(app.summary, w("Could not change the automatic refresh rate."));
@@ -2200,7 +2277,7 @@ fn run() !void {
         _ = c.DestroyWindow(app.window);
     };
     app.dpi = c.GetDpiForWindow(app.window);
-    try refreshMenu();
+    try windowMenu();
     try controls();
     defer if (app.font != null) {
         _ = c.DeleteObject(app.font);

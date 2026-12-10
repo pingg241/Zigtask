@@ -42,3 +42,8 @@ int zt_choose_executable(HWND owner, WCHAR *out, DWORD capacity) {
     if (GetOpenFileNameW(&dialog)) return 1;
     return CommDlgExtendedError() == 0 ? 0 : -1;
 }
+
+int zt_set_topmost(HWND window, int enabled) {
+    HWND level = enabled ? HWND_TOPMOST : HWND_NOTOPMOST;
+    return SetWindowPos(window, level, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
