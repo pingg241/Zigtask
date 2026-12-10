@@ -409,6 +409,8 @@ const App = struct {
     smoke_deadline: u64 = 0,
     smoke_dispatch_active: bool = false,
     smoke_suite_started: bool = false,
+    smoke_history_baseline: enum { not_requested, waiting, verified, failed } = .not_requested,
+    smoke_waiting_to_close: bool = false,
     smoke_gpu_requested: bool = false,
     smoke_io_written: ?struct { tick: u64, counter: u64 } = null,
     smoke_io_measured: ?bool = null,
@@ -3152,6 +3154,7 @@ fn smokeAppHistoryClear(index: usize) void {
     }
     const rows_before = c.SendMessageW(app.apps_list, c.LVM_GETITEMCOUNT, 0, 0);
     smokePage(app_history_reset_id, app.app_history_reset_button);
+    app.smoke_history_baseline = .waiting;
     const after = applicationCell(index, 7, &text) orelse w("not found");
     const hidden = std.mem.eql(u16, after, w("--"));
     const pid = applicationCell(index, 2, &text) orelse w("--");
@@ -4913,6 +4916,37 @@ fn smokeCheck() void {
     const tree_end = smokeEndTree();
     smokeExpect(tree_end, "native guarded tree did not refuse a changed plan or end exactly the owned parent and child");
     if (tree_end) smokeLog("Native owned process tree ended exactly the fixture parent and child; changed plan refused\r\n");
+    if (app.smoke_history_baseline == .waiting) {
+        app.smoke_waiting_to_close = true;
+        request();
+        return;
+    }
+    finishSmoke();
+}
+
+fn checkSmokeHistoryBaseline() void {
+    if (app.smoke_history_baseline != .waiting or !appHistoryCurrent()) return;
+    const rows = &app.app_rows[app.front];
+    var own_peak = false;
+    var zero_history = rows.queried and !rows.unavailable and rows.grouped;
+    for (rows.items()) |*entry| {
+        if (entry.identity.pid == c.GetCurrentProcessId()) own_peak = entry.totals.peak_memory != null;
+        if (entry.totals.work != null or entry.observed_group_delta != null) zero_history = false;
+    }
+    for (rows.groups[0..rows.group_count]) |*group| {
+        if (group.totals.work != null) zero_history = false;
+    }
+    const passed = own_peak and zero_history;
+    app.smoke_history_baseline = if (passed) .verified else .failed;
+    smokeExpect(passed, "first app sample after clear was missing or credited a pre-clear interval");
+    if (passed) smokeLog("Native first application sample after clear started a fresh CPU history baseline\r\n");
+    if (app.smoke_waiting_to_close) {
+        app.smoke_waiting_to_close = false;
+        finishSmoke();
+    }
+}
+
+fn finishSmoke() void {
     if (app.passed) smokeLog("PASS: live processes, performance, devices, local sessions, startup inventory, services, application groups, local endpoints, file usage and logical CPU\r\n");
     _ = c.PostMessageW(app.window, c.WM_CLOSE, 0, 0);
 }
@@ -5250,7 +5284,10 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 if (app.page == .cores) updateCores();
                 if (app.page == .gpu_engines) updateGpuEngines();
                 app.observations += 1;
-                if (app.smoke and app.observations >= 3) smokeCheck();
+                if (app.smoke) {
+                    checkSmokeHistoryBaseline();
+                    if (app.observations >= 3) smokeCheck();
+                }
                 if (app.file_requested) request();
             } else {
                 if (app.file_work_len != 0 and app.file_work_revision == app.file_generation) {
