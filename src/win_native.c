@@ -27,6 +27,50 @@ int zt_visit_interfaces(void *context, ZtVisitInterface visit) {
     return complete;
 }
 
+int zt_adapter_addresses(UINT64 luid, WCHAR *ipv4, DWORD v4_capacity, WCHAR *ipv6, DWORD v6_capacity) {
+    if (!ipv4 || !ipv6 || v4_capacity < 16 || v6_capacity < 46) return 0;
+    ipv4[0] = ipv6[0] = 0;
+    DWORD length = 15 * 1024;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER |
+        GAA_FLAG_SKIP_FRIENDLY_NAME;
+    HANDLE heap = GetProcessHeap();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (length == 0 || length > 2 * 1024 * 1024) return 0;
+        IP_ADAPTER_ADDRESSES *list = HeapAlloc(heap, 0, length);
+        if (!list) return 0;
+        const ULONG result = GetAdaptersAddresses(AF_UNSPEC, flags, NULL, list, &length);
+        if (result == ERROR_BUFFER_OVERFLOW) {
+            HeapFree(heap, 0, list);
+            continue;
+        }
+        int found = 0;
+        if (result == NO_ERROR) {
+            for (const IP_ADAPTER_ADDRESSES *row = list; row; row = row->Next) {
+                if (row->Luid.Value != luid) continue;
+                found = 1;
+                for (const IP_ADAPTER_UNICAST_ADDRESS *entry = row->FirstUnicastAddress;
+                        entry && (!ipv4[0] || !ipv6[0]); entry = entry->Next) {
+                    const SOCKET_ADDRESS address = entry->Address;
+                    if (!address.lpSockaddr || address.iSockaddrLength < (int)sizeof(ADDRESS_FAMILY)) continue;
+                    if (!ipv4[0] && address.lpSockaddr->sa_family == AF_INET &&
+                            address.iSockaddrLength >= (int)sizeof(SOCKADDR_IN)) {
+                        const SOCKADDR_IN *v4 = (const SOCKADDR_IN *)address.lpSockaddr;
+                        if (!InetNtopW(AF_INET, &v4->sin_addr, ipv4, v4_capacity)) ipv4[0] = 0;
+                    } else if (!ipv6[0] && address.lpSockaddr->sa_family == AF_INET6 &&
+                            address.iSockaddrLength >= (int)sizeof(SOCKADDR_IN6)) {
+                        const SOCKADDR_IN6 *v6 = (const SOCKADDR_IN6 *)address.lpSockaddr;
+                        if (!InetNtopW(AF_INET6, &v6->sin6_addr, ipv6, v6_capacity)) ipv6[0] = 0;
+                    }
+                }
+                break;
+            }
+        }
+        HeapFree(heap, 0, list);
+        return found;
+    }
+    return 0;
+}
+
 /* This predefined registry handle is a Win32 pseudo-handle, not an aligned pointer. */
 HKEY zt_current_user_key(void) { return HKEY_CURRENT_USER; }
 
