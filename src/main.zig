@@ -75,6 +75,7 @@ const gpu_memory_list_id = 132;
 const app_group_id = 133;
 const startup_filter_id = 134;
 const startup_settings_id = 135;
+const net_pid_id = 136;
 const Refresh = menus.Refresh;
 const sample_timer = menus.sample_timer;
 const topmost_id = menus.topmost_id;
@@ -149,6 +150,11 @@ const App = struct {
     net_tab: c.HWND = null,
     net_list: c.HWND = null,
     net_summary: c.HWND = null,
+    net_pid_label: c.HWND = null,
+    net_pid_edit: c.HWND = null,
+    net_filter: endpoint_model.Filter = .all,
+    net_visible: usize = 0,
+    net_indices: [endpoint_model.Table.limit]u16 = undefined,
     file_tab: c.HWND = null,
     file_list: c.HWND = null,
     file_summary: c.HWND = null,
@@ -418,11 +424,17 @@ fn layout() void {
     move(app.priority, width - px(108), px(80) + shift, px(96), px(30));
     move(app.eco, width - px(108), px(80) + shift, px(96), px(30));
 
-    for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.net_summary, app.cores_summary, app.gpu_summary }) |label|
+    for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.cores_summary, app.gpu_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
     move(app.apps_summary, gap, px(84) + shift, width - px(192), px(28));
     move(app.app_group_button, width - px(167), px(80) + shift, px(155), px(30));
     const search_inline = width >= px(550);
+    const net_pid_width = px(125);
+    const net_pid_x = if (search_inline) width - px(138) else gap + px(42);
+    const net_pid_y = px(if (search_inline) 81 else 106) + shift;
+    move(app.net_summary, gap, px(84) + shift, if (search_inline) width - px(193) else body_width, px(25));
+    move(app.net_pid_label, net_pid_x - px(42), net_pid_y + px(3), px(40), px(22));
+    move(app.net_pid_edit, net_pid_x, net_pid_y, net_pid_width, px(26));
     if (search_inline) {
         move(app.services_summary, gap, px(84) + shift, width - px(238), px(28));
         move(app.services_filter, width - px(219), px(81) + shift, px(207), px(28));
@@ -438,8 +450,10 @@ fn layout() void {
     move(app.file_list, gap, file_y, body_width, r.bottom - file_y - gap);
 
     const y = px(121) + shift;
-    for ([_]c.HWND{ app.list, app.users_list, app.apps_list, app.net_list, app.cores_list }) |panel|
+    for ([_]c.HWND{ app.list, app.users_list, app.apps_list, app.cores_list }) |panel|
         move(panel, gap, y, body_width, r.bottom - y - gap);
+    const net_top = y + if (search_inline) @as(i32, 0) else px(23);
+    move(app.net_list, gap, net_top, body_width, r.bottom - net_top - gap);
     const startup_top = y + px(24);
     move(app.startup_filter, gap, y - px(9), body_width - px(177), px(26));
     move(app.startup_settings, width - px(174), y - px(10), px(162), px(28));
@@ -466,7 +480,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -614,6 +628,9 @@ fn controls() !void {
     app.apps_tab = try child(w("BUTTON"), w("Applications"), c.WS_TABSTOP, apps_id);
     app.net_tab = try child(w("BUTTON"), w("Endpoints"), c.WS_TABSTOP, net_id);
     app.net_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.net_pid_label = try child(w("STATIC"), w("PID"), 0, 0);
+    app.net_pid_edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.WS_TABSTOP | c.ES_AUTOHSCROLL, net_pid_id);
+    _ = c.SendMessageW(app.net_pid_edit, c.EM_LIMITTEXT, 11, 0);
     app.net_list = try makeList(net_list_id, .{ "Protocol", "Local", "Remote", "State", "PID" }, .{ 80, 265, 265, 105, 75 }, 4);
     app.file_tab = try child(w("BUTTON"), w("File usage"), c.WS_TABSTOP, file_id);
     app.cores_tab = try child(w("BUTTON"), w("Logical CPU"), c.WS_TABSTOP, cores_id);
@@ -671,11 +688,12 @@ fn controls() !void {
 
 const AccessibleLabel = struct { window: c.HWND, caption: [:0]const u16 };
 
-fn accessibleLabels() [8]AccessibleLabel {
+fn accessibleLabels() [9]AccessibleLabel {
     return .{
         .{ .window = app.edit, .caption = w("Filter processes by name or PID") },
         .{ .window = app.services_filter, .caption = w("Filter Windows services") },
         .{ .window = app.startup_filter, .caption = w("Filter startup entries, sources or commands") },
+        .{ .window = app.net_pid_edit, .caption = w("Filter local endpoints by exact PID") },
         .{ .window = app.file_edit, .caption = w("Absolute path to a local file") },
         .{ .window = app.list, .caption = w("Process list") },
         .{ .window = app.services_list, .caption = w("Windows services list") },
@@ -743,7 +761,7 @@ fn switchPage(page: Page) void {
     if (app.eco != null) _ = c.ShowWindow(app.eco, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.apps_list, app.apps_summary, app.app_group_button }) |h|
         _ = c.ShowWindow(h, if (page == .applications) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.net_list, app.net_summary }) |h|
+    for ([_]c.HWND{ app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit }) |h|
         _ = c.ShowWindow(h, if (page == .endpoints) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.file_edit, app.file_inspect, app.file_list, app.file_summary }) |h|
         _ = c.ShowWindow(h, if (page == .file_usage) c.SW_SHOWNA else c.SW_HIDE);
@@ -951,13 +969,26 @@ fn fileCell(row: *const file_usage_model.Row, column: i32, buf: []u16) []const u
     };
 }
 
+fn updateEndpointFilter() void {
+    var query: [12]u16 = undefined;
+    const n: usize = @intCast(c.GetWindowTextW(app.net_pid_edit, &query, query.len));
+    app.net_filter = endpoint_model.Filter.fromText(query[0..n]);
+    updateEndpoints();
+}
+
 fn updateEndpoints() void {
     const table = &app.net_rows[app.front];
-    updateReadOnlyList(app.net_list, table.count);
+    app.net_visible = app.net_filter.match(table, &app.net_indices);
+    updateReadOnlyList(app.net_list, app.net_visible);
     var buf: [128]u16 = undefined;
-    const message = if (table.queried == 0) w("Reading local endpoint tables...") else win.decimal("{d}{s} endpoints. Unavailable tables: {d}/{d}. No traffic is sent.", .{
-        table.count, if (table.truncated) "+" else "", table.unavailable, table.queried,
-    }, &buf);
+    const message = if (app.net_filter == .invalid)
+        w("Enter an exact numeric PID, or clear the filter.")
+    else if (table.queried == 0)
+        w("Reading local endpoint tables...")
+    else
+        win.decimal("{d} of {d}{s} endpoints. Unavailable tables: {d}/{d}. No traffic is sent.", .{
+            app.net_visible, table.count, if (table.truncated) "+" else "", table.unavailable, table.queried,
+        }, &buf);
     _ = c.SetWindowTextW(app.net_summary, message);
 }
 
@@ -1852,6 +1883,26 @@ fn smokeLoopback() void {
     smokeExpect(false, "own loopback listener not found in local endpoint tables");
 }
 
+fn smokeEndpointPidFilter(table: *const endpoint_model.Table) bool {
+    const rows = table.peek();
+    if (rows.len == 0) return false;
+    const pid = rows[0].pid;
+    var text: [16]u16 = undefined;
+    _ = c.SetWindowTextW(app.net_pid_edit, win.decimal("{d}", .{pid}, &text));
+    if (app.net_filter != .pid_exact or app.net_visible == 0 or
+        c.SendMessageW(app.net_list, c.LVM_GETITEMCOUNT, 0, 0) != app.net_visible) return false;
+    var expect_count: usize = 0;
+    for (rows, 0..) |row, i| if (row.pid == pid) {
+        if (app.net_filter.index(&app.net_indices, app.net_visible, expect_count) != i) return false;
+        expect_count += 1;
+    };
+    if (expect_count != app.net_visible) return false;
+    _ = c.SetWindowTextW(app.net_pid_edit, w("4294967296"));
+    if (app.net_filter != .invalid or app.net_visible != 0) return false;
+    const esc: c.MSG = .{ .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE };
+    return shortcut(&esc) and app.net_filter == .all and app.net_visible == table.count;
+}
+
 fn smokeNavigation() void {
     var original: c.RECT = undefined;
     const flags = c.SWP_NOMOVE | c.SWP_NOZORDER | c.SWP_NOACTIVATE;
@@ -2329,7 +2380,7 @@ fn smokeCheck() void {
     var names_match = app.accessibility != null;
     for (accessibleLabels()) |label| names_match = c.zt_accessible_name_matches(label.window, label.caption.ptr) != 0 and names_match;
     smokeExpect(names_match, "native accessibility client did not read the expected control names");
-    if (names_match) smokeLog("Native MSAA client read all eight annotated control names\r\n");
+    if (names_match) smokeLog("Native MSAA client read all nine annotated control names\r\n");
     const details_dialog = smokeDetailsDialog();
     smokeExpect(details_dialog, "native read-only details did not retain or select long text");
     if (details_dialog) smokeLog("Native read-only details retained and selected 36000 UTF-16 units without clipboard access\r\n");
@@ -2710,6 +2761,9 @@ fn smokeCheck() void {
         net.queried == 4 and net.unavailable < 4, "endpoint page or tables unavailable");
     smokeExpect(c.SendMessageW(app.net_list, c.LVM_GETITEMCOUNT, 0, 0) == net.count, "local endpoint list count");
     smokeLoopback();
+    const filtered_endpoints = smokeEndpointPidFilter(net);
+    smokeExpect(filtered_endpoints, "native endpoint PID field did not retain exact matches or clear on Escape");
+    if (filtered_endpoints) smokeLog("Native endpoint PID filter matched exact live rows and cleared on Escape\r\n");
     smokePage(file_id, app.file_tab);
     smokeExpect(app.page == .file_usage and c.IsWindowVisible(app.file_list) != 0, "switch to file usage");
     smokeFileUsage();
@@ -2846,8 +2900,9 @@ fn notify(lp: c.LPARAM) void {
                 break :blk fileCell(&entries[i], item.iSubItem, &buf);
             } else if (net) blk: {
                 const entries = app.net_rows[app.front].peek();
-                if (i >= entries.len) return;
-                break :blk endpointCell(&entries[i], item.iSubItem, &buf);
+                const row = app.net_filter.index(&app.net_indices, app.net_visible, i) orelse return;
+                if (row >= entries.len) return;
+                break :blk endpointCell(&entries[row], item.iSubItem, &buf);
             } else if (application) blk: {
                 const table = &app.app_rows[app.front];
                 if (app.group_apps.load(.acquire)) {
@@ -2980,6 +3035,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == apps_id and wp >> 16 == c.BN_CLICKED) switchPage(.applications);
             if (id == app_group_id and wp >> 16 == c.BN_CLICKED) refreshAppGrouping();
             if (id == net_id and wp >> 16 == c.BN_CLICKED) switchPage(.endpoints);
+            if (id == net_pid_id and wp >> 16 == c.EN_CHANGE and app.net_list != null) updateEndpointFilter();
             if (id == file_id and wp >> 16 == c.BN_CLICKED) switchPage(.file_usage);
             if (id == cores_id and wp >> 16 == c.BN_CLICKED) switchPage(.cores);
             if (id == gpu_id and wp >> 16 == c.BN_CLICKED) switchPage(.gpu_engines);
@@ -3098,11 +3154,19 @@ fn shortcut(msg: *const c.MSG) bool {
         },
         'F' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
-            if (app.page != .processes) switchPage(.processes);
-            _ = c.SetFocus(app.edit);
-            _ = c.SendMessageW(app.edit, c.EM_SETSEL, 0, -1);
+            const edit = if (app.page == .endpoints) app.net_pid_edit else blk: {
+                if (app.page != .processes) switchPage(.processes);
+                break :blk app.edit;
+            };
+            _ = c.SetFocus(edit);
+            _ = c.SendMessageW(edit, c.EM_SETSEL, 0, -1);
         },
         c.VK_ESCAPE => {
+            if (app.page == .endpoints and app.net_filter != .all) {
+                _ = c.SetWindowTextW(app.net_pid_edit, w(""));
+                _ = c.SetFocus(app.net_list);
+                return true;
+            }
             if (app.page == .services and app.service_target != null) {
                 app.service_target = null;
                 updateServices(null);

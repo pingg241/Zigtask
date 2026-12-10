@@ -49,6 +49,37 @@ pub const Table = struct {
     }
 };
 
+pub const Filter = union(enum) {
+    all,
+    invalid,
+    pid_exact: u32,
+
+    pub fn fromText(text: []const u16) Filter {
+        if (text.len == 0) return .all;
+        return if (@import("view.zig").parsePid(text)) |pid| .{ .pid_exact = pid } else .invalid;
+    }
+
+    pub fn match(self: Filter, table: *const Table, indices: *[Table.limit]u16) usize {
+        return switch (self) {
+            .all => table.count,
+            .invalid => 0,
+            .pid_exact => |pid| blk: {
+                var displayed: usize = 0;
+                for (table.peek(), 0..) |row, i| if (row.pid == pid) {
+                    indices[displayed] = @intCast(i);
+                    displayed += 1;
+                };
+                break :blk displayed;
+            },
+        };
+    }
+
+    pub fn index(self: Filter, indices: *const [Table.limit]u16, visible: usize, row: usize) ?usize {
+        if (row >= visible) return null;
+        return if (self == .all) row else indices[row];
+    }
+};
+
 pub fn format(endpoint: Endpoint, out: []u8) []const u8 {
     return switch (endpoint.addr) {
         .v4 => |a| std.mem.print(out, "{d}.{d}.{d}.{d}:{d}", .{ a[0], a[1], a[2], a[3], endpoint.port }) catch "?",
@@ -85,4 +116,28 @@ test "local endpoint formatting keeps IPv6 scope and brackets" {
     var buf: [80]u8 = undefined;
     const bytes: [16]u8 = .{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
     try std.testing.expectEqualStrings("[fe80:0:0:0:0:0:0:1%12]:443", format(v6(bytes, 0x0c000000, 0xbb01), &buf));
+}
+
+test "endpoint PID filter preserves table order and rejects invalid input" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    var table: Table = .{};
+    for ([_]u32{ 42, 420, 0, 42 }, 1..) |pid, port| {
+        try std.testing.expect(table.append(.{
+            .protocol = .tcp4,
+            .pid = pid,
+            .local = .{ .addr = .{ .v4 = .{ 127, 0, 0, 1 } }, .port = @intCast(port) },
+        }));
+    }
+    var indices: [Table.limit]u16 = undefined;
+    const filter = Filter.fromText(w("42"));
+    const visible = filter.match(&table, &indices);
+    try std.testing.expectEqual(@as(usize, 2), visible);
+    try std.testing.expectEqual(@as(?usize, 0), filter.index(&indices, visible, 0));
+    try std.testing.expectEqual(@as(?usize, 3), filter.index(&indices, visible, 1));
+    try std.testing.expectEqual(@as(?usize, null), filter.index(&indices, visible, 2));
+    try std.testing.expectEqual(@as(usize, 1), Filter.fromText(w("0")).match(&table, &indices));
+    try std.testing.expectEqual(@as(usize, 0), Filter.fromText(w("4294967297")).match(&table, &indices));
+    const all = Filter.fromText(w(""));
+    try std.testing.expectEqual(@as(usize, 4), all.match(&table, &indices));
+    try std.testing.expectEqual(@as(?usize, 2), all.index(&indices, table.count, 2));
 }
