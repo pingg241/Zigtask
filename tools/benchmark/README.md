@@ -65,3 +65,14 @@ an aggregate. Record how you chose the helper roles. Unselected, shared,
 reparented or newly spawned helpers are not automatically attributed;
 working sets can share pages. Neither mode proves equivalent privilege or
 foreground state, or measures visual latency.
+
+## Hosted diagnostic
+
+The dedicated draft preview workflow can attempt an isolated Windows x64 VM
+pilot with the packaged Zigtask, built-in Task Manager, and the release-pinned
+Argus portable image. It checks the package hashes, never installs anything or
+accepts prompts, and measures only newly launched root processes with observable
+windows. One unavailable program does not skip the others. The resulting JSON
+and individual captures are diagnostic only: they do not verify matching
+views, foreground behavior, elevation, physical hardware, or any performance
+ranking. Do not feed the single hosted sequence into the formal report.

@@ -186,6 +186,30 @@ jobs:
           (cd verified && sha256sum -c SHA256SUMS.txt)
           echo "PASS: dual Windows release assets verified; no tag or release created"
 
+  hosted_cost_pilot:
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'dot/hosted-desktop-cost-pilot'
+    needs: executable
+    runs-on: windows-2022
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-x64-${{ github.sha }}
+          path: dist/x64
+      - name: Attempt a short, root-only hosted measurement of each available tool
+        run: ./ci/hosted-desktop-cost.ps1 -PackageDirectory dist/x64
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: hosted-cost-pilot-${{ github.sha }}
+          path: host-cost-pilot/
+          if-no-files-found: error
+
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [executable, arm64_preview, suite, release_contract]
