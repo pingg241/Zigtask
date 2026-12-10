@@ -55,6 +55,7 @@ const file_edit_id = 121;
 const file_inspect_id = 122;
 const run_task_id = 123;
 const tree_id = 124;
+const priority_id = 125;
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage };
 const graph_class = w("ZigtaskPerformance");
 const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
@@ -74,6 +75,8 @@ const App = struct {
     tree_depth: [sampler.limit]u16 = undefined,
     tree: process_tree.Tree(sampler.limit) = .{},
     end_task: c.HWND = null,
+    priority: c.HWND = null,
+    allow_priority: bool = false,
     allow_end_task: bool = false,
     processes_tab: c.HWND = null,
     performance_tab: c.HWND = null,
@@ -280,12 +283,13 @@ fn layout() void {
         move(button, p.x, p.y, p.width, px(29));
     }
     const shift = navigation.bodyShift();
-    const extra: i32 = if (app.allow_end_task) 104 else 0;
+    const extra: i32 = if (app.allow_end_task or app.allow_priority) 104 else 0;
     move(app.label, gap, px(86) + shift, px(54), px(24));
     move(app.edit, px(68), px(81) + shift, width - px(266 + extra), px(28));
     move(app.tree_toggle, width - px(183 + extra), px(80) + shift, px(68), px(30));
     move(app.detail, width - px(108 + extra), px(80) + shift, px(96), px(30));
     move(app.end_task, width - px(108), px(80) + shift, px(96), px(30));
+    move(app.priority, width - px(108), px(80) + shift, px(96), px(30));
 
     for ([_]c.HWND{ app.system, app.device_summary, app.users_summary, app.startup_summary, app.apps_summary, app.net_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
@@ -313,7 +317,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -360,6 +364,7 @@ fn controls() !void {
     app.detail = try child(w("BUTTON"), w("Details"), c.WS_TABSTOP, detail_id);
     app.tree_toggle = try child(w("BUTTON"), w("Tree"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, tree_id);
     if (app.allow_end_task) app.end_task = try child(w("BUTTON"), w("End task"), c.WS_TABSTOP, end_id);
+    if (app.allow_priority) app.priority = try child(w("BUTTON"), w("Priority"), c.WS_TABSTOP, priority_id);
     app.list = try makeList(list_id, .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)" }, .{ 220, 78, 82, 145, 84, 155 }, 1);
     fonts();
     layout();
@@ -395,6 +400,7 @@ fn switchPage(page: Page) void {
     for ([_]c.HWND{ app.services_list, app.services_summary, app.services_filter }) |h|
         _ = c.ShowWindow(h, if (page == .services) c.SW_SHOWNA else c.SW_HIDE);
     if (app.end_task != null) _ = c.ShowWindow(app.end_task, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
+    if (app.priority != null) _ = c.ShowWindow(app.priority, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.apps_list, app.apps_summary }) |h|
         _ = c.ShowWindow(h, if (page == .applications) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.net_list, app.net_summary }) |h|
@@ -949,6 +955,7 @@ fn confirmEndTask() void {
         .unavailable => w("The process could not be accessed or the request was refused."),
         .already_exited => w("The process has already exited."),
         .request_sent => w("Windows accepted the termination request. Refreshing the process list."),
+        .priority_set => unreachable,
     };
     if (result == .request_sent) request();
     _ = c.MessageBoxW(app.window, message, w("End task"), c.MB_OK | c.MB_ICONINFORMATION);
@@ -1081,12 +1088,61 @@ fn smokeEndTask() void {
         return;
     }
     const key: model.Identity = .{ .pid = child_info.dwProcessId, .born = win.ticks(created) };
+    smokeExpect(process_actions.setSelectedPriority(key, false, .below) == .denied, "priority change was not opt-in");
+    smokeExpect(process_actions.setSelectedPriority(.{ .pid = key.pid, .born = key.born +% 1 }, true, .below) == .stale, "priority change accepted stale process identity");
+    const changed = process_actions.setSelectedPriority(key, true, .below) == .priority_set and
+        c.GetPriorityClass(child_info.hProcess) == c.BELOW_NORMAL_PRIORITY_CLASS;
+    smokeExpect(changed, "priority change did not affect the disposable child");
+    if (changed) smokeLog("Guarded priority change checked on the disposable child only\r\n");
     smokeExpect(process_actions.endSelected(key, false) == .denied, "end task was not opt-in");
     smokeExpect(process_actions.endSelected(.{ .pid = key.pid, .born = key.born +% 1 }, true) == .stale, "end task accepted stale process identity");
     smokeExpect(process_actions.endSelected(key, true) == .request_sent, "disposable same-user child not accepted");
     const exited = c.WaitForSingleObject(child_info.hProcess, 3000) == c.WAIT_OBJECT_0;
     smokeExpect(exited, "disposable child did not terminate");
     if (exited) smokeLog("Guarded End task checked on the disposable child only\r\n");
+}
+
+fn confirmPriority() void {
+    if (!app.allow_priority or app.page != .processes) return;
+    const row = selected() orelse {
+        _ = c.MessageBoxW(app.window, w("Select a process first."), w("Process priority"), c.MB_OK);
+        return;
+    };
+    // The popup runs a message loop. Preserve both identity and label up front.
+    const id = row.counters.id;
+    var label: [260]u16 = undefined;
+    const n = name(row).len;
+    @memcpy(label[0..n], name(row));
+    const menu = c.CreatePopupMenu() orelse return;
+    defer _ = c.DestroyMenu(menu);
+    if (c.AppendMenuW(menu, c.MF_STRING, 1, w("Below normal")) == 0 or
+        c.AppendMenuW(menu, c.MF_STRING, 2, w("Normal")) == 0 or
+        c.AppendMenuW(menu, c.MF_STRING, 3, w("Above normal")) == 0) return;
+    var rc: c.RECT = undefined;
+    if (c.GetWindowRect(app.priority, &rc) == 0) return;
+    const choice = c.TrackPopupMenuEx(menu, c.TPM_RETURNCMD | c.TPM_NONOTIFY, rc.left, rc.bottom, app.window, null);
+    const level: process_actions.Priority = switch (choice) {
+        1 => .below,
+        2 => .normal,
+        3 => .above,
+        else => return,
+    };
+    var scratch: [128]u16 = undefined;
+    const desc = win.decimal("\r\nPID {d}\r\nSet priority to {s}?", .{
+        id.pid,
+        switch (level) {
+            .below => "Below normal",
+            .normal => "Normal",
+            .above => "Above normal",
+        },
+    }, &scratch);
+    const prompt = std.mem.concatWithSentinel(alloc, u16, &.{ label[0..n], desc }, 0) catch return;
+    defer alloc.free(prompt);
+    if (c.MessageBoxW(app.window, prompt.ptr, w("Confirm priority change"), c.MB_YESNO | c.MB_DEFBUTTON2) != c.IDYES) return;
+    const result = process_actions.setSelectedPriority(id, app.allow_priority, level);
+    if (result != .priority_set) {
+        _ = c.MessageBoxW(app.window, w("Could not verify or change this process priority."), w("Process priority"), c.MB_OK);
+    } else request();
 }
 
 fn updateSummary() void {
@@ -1377,6 +1433,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == detail_id and wp >> 16 == c.BN_CLICKED) showDetails();
             if (id == tree_id and wp >> 16 == c.BN_CLICKED) updateTreeMode();
             if (id == end_id and wp >> 16 == c.BN_CLICKED) confirmEndTask();
+            if (id == priority_id and wp >> 16 == c.BN_CLICKED) confirmPriority();
             if (id == run_task_id and wp >> 16 == c.BN_CLICKED) runNewTask();
             if (id == processes_id and wp >> 16 == c.BN_CLICKED) switchPage(.processes);
             if (id == performance_id and wp >> 16 == c.BN_CLICKED) switchPage(.performance);
@@ -1497,6 +1554,7 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
     }
     app.smoke = mode == .smoke;
     app.allow_end_task = mode == .allow_end_task;
+    app.allow_priority = mode == .allow_priority;
     if (app.smoke) smokeLog("Smoke started\r\n");
     run() catch |err| {
         if (app.smoke) {
