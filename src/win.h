@@ -15,6 +15,7 @@
 #include <wtsapi32.h>
 #include <winsvc.h>
 #include <iphlpapi.h>
+#include <restartmanager.h>
 #include <dwmapi.h>
 #include <shlobj.h>
 
