@@ -156,7 +156,9 @@ const App = struct {
     net_pid_label: c.HWND = null,
     net_pid_edit: c.HWND = null,
     net_filter: endpoint_model.Filter = .all,
+    net_target: union(enum) { manual, followed: model.Identity, ended } = .manual,
     net_visible: usize = 0,
+    net_captured_at: [2]u64 = .{ 0, 0 },
     net_indices: [endpoint_model.Table.limit]u16 = undefined,
     file_tab: c.HWND = null,
     file_list: c.HWND = null,
@@ -352,7 +354,13 @@ fn worker() void {
             groups.truncated = false;
         }
         const net = &app.net_rows[back_index];
-        if (ok and (app.smoke or app.wants_net.load(.acquire))) endpoint_sampler.collect(alloc, net) else {
+        if (ok and (app.smoke or app.wants_net.load(.acquire))) {
+            var captured: c.FILETIME = undefined;
+            c.GetSystemTimePreciseAsFileTime(&captured);
+            app.net_captured_at[back_index] = win.ticks(captured);
+            endpoint_sampler.collect(alloc, net);
+        } else {
+            app.net_captured_at[back_index] = 0;
             net.count = 0;
             net.queried = 0;
             net.unavailable = 0;
@@ -975,6 +983,7 @@ fn fileCell(row: *const file_usage_model.Row, column: i32, buf: []u16) []const u
 }
 
 fn updateEndpointFilter() void {
+    app.net_target = .manual;
     var query: [12]u16 = undefined;
     const n: usize = @intCast(c.GetWindowTextW(app.net_pid_edit, &query, query.len));
     app.net_filter = endpoint_model.Filter.fromText(query[0..n]);
@@ -983,10 +992,16 @@ fn updateEndpointFilter() void {
 
 fn updateEndpoints() void {
     const table = &app.net_rows[app.front];
-    app.net_visible = app.net_filter.match(table, &app.net_indices);
+    if (app.net_target == .followed and !sampler.stillLive(app.net_target.followed)) app.net_target = .ended;
+    const waiting = app.net_target == .followed and app.net_captured_at[app.front] < app.net_target.followed.born;
+    app.net_visible = if (app.net_target == .ended or waiting) 0 else app.net_filter.match(table, &app.net_indices);
     updateReadOnlyList(app.net_list, app.net_visible);
     var buf: [128]u16 = undefined;
-    const message = if (app.net_filter == .invalid)
+    const message = if (app.net_target == .ended)
+        w("Process exited or could not be verified. Clear or edit the PID to browse again.")
+    else if (waiting)
+        w("Waiting for an endpoint sample taken after this process started.")
+    else if (app.net_filter == .invalid)
         w("Enter an exact numeric PID, or clear the filter.")
     else if (table.queried == 0)
         w("Reading local endpoint tables...")
@@ -1737,6 +1752,10 @@ fn contextProcess(lp: c.LPARAM) void {
         },
         @backingInt(ProcessCommand.services) => showServicesFor(id),
         @backingInt(ProcessCommand.reveal) => revealProcessImage(id),
+        @backingInt(ProcessCommand.endpoints) => {
+            if (!followProcessEndpoints(id))
+                _ = c.MessageBoxW(app.window, w("The process exited or could not be verified."), w("Show local endpoints"), c.MB_OK);
+        },
         @backingInt(ProcessCommand.io_monitor) => {
             if (!process_io.show(app.window, id))
                 _ = c.MessageBoxW(app.window, w("The process changed, exited, or could not be monitored."), w("Monitor process I/O"), c.MB_OK);
@@ -1751,6 +1770,16 @@ fn contextProcess(lp: c.LPARAM) void {
         },
         else => {},
     }
+}
+
+fn followProcessEndpoints(id: model.Identity) bool {
+    if (!sampler.stillLive(id)) return false;
+    var pid_text: [16]u16 = undefined;
+    if (c.SetWindowTextW(app.net_pid_edit, win.decimal("{d}", .{id.pid}, &pid_text)) == 0 or
+        app.net_filter != .pid_exact or app.net_filter.pid_exact != id.pid) return false;
+    app.net_target = .{ .followed = id };
+    switchPage(.endpoints);
+    return app.net_target == .followed;
 }
 
 fn verifiedServiceProcess(key: [:0]const u16, expected_pid: u32) ?model.Identity {
@@ -1938,6 +1967,25 @@ fn smokeEndpointPidFilter(table: *const endpoint_model.Table) bool {
     if (app.net_filter != .invalid or app.net_visible != 0) return false;
     const esc: c.MSG = .{ .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE };
     return shortcut(&esc) and app.net_filter == .all and app.net_visible == table.count;
+}
+
+fn smokeEndpointNavigation(own: model.Identity) bool {
+    const wrong = model.Identity{ .pid = own.pid, .born = own.born +% 1 };
+    if (followProcessEndpoints(wrong)) return false;
+    if (!followProcessEndpoints(own) or app.page != .endpoints or app.net_target != .followed) return false;
+    if (!own.same(app.net_target.followed) or app.net_filter.pid_exact != own.pid) return false;
+    const prior = app.net_captured_at[app.front];
+    app.net_captured_at[app.front] = own.born - 1;
+    updateEndpoints();
+    app.net_captured_at[app.front] = prior;
+    if (app.net_target != .followed or app.net_visible != 0) return false;
+    app.net_target = .{ .followed = wrong };
+    updateEndpoints();
+    if (app.net_target != .ended or app.net_visible != 0) return false;
+    updateEndpoints();
+    if (app.net_target != .ended or app.net_visible != 0) return false;
+    const esc: c.MSG = .{ .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE };
+    return shortcut(&esc) and app.net_target == .manual and app.net_filter == .all;
 }
 
 fn smokeNavigation() void {
@@ -2506,6 +2554,8 @@ fn smokeCheck() void {
         const unavailable_services = c.GetMenuState(menu, @backingInt(ProcessCommand.services), c.MF_BYCOMMAND);
         const unavailable_location = c.GetMenuState(menu, @backingInt(ProcessCommand.reveal), c.MF_BYCOMMAND);
         const unavailable_io = c.GetMenuState(menu, @backingInt(ProcessCommand.io_monitor), c.MF_BYCOMMAND);
+        const unavailable_endpoints = c.GetMenuState(menu, @backingInt(ProcessCommand.endpoints), c.MF_BYCOMMAND);
+        smokeExpect(unavailable_endpoints != std.math.maxInt(c.UINT) and unavailable_endpoints & c.MF_GRAYED != 0, "endpoint navigation stayed enabled for unknown identity");
         smokeExpect(c.GetMenuItemCount(menu) == 6 and unavailable_io != std.math.maxInt(c.UINT) and
             unavailable_io & c.MF_GRAYED != 0 and unavailable_location != std.math.maxInt(c.UINT) and
             unavailable_location & c.MF_GRAYED != 0 and unavailable != std.math.maxInt(c.UINT) and
@@ -2836,6 +2886,11 @@ fn smokeCheck() void {
     const filtered_endpoints = smokeEndpointPidFilter(net);
     smokeExpect(filtered_endpoints, "native endpoint PID field did not retain exact matches or clear on Escape");
     if (filtered_endpoints) smokeLog("Native endpoint PID filter matched exact live rows and cleared on Escape\r\n");
+    if (row) |self| {
+        const followed = smokeEndpointNavigation(self.counters.id);
+        smokeExpect(followed, "process endpoint navigation did not open the filter or reject stale identity");
+        if (followed) smokeLog("Native process endpoint navigation opened a verified PID and rejected stale identity\r\n");
+    }
     smokePage(file_id, app.file_tab);
     smokeExpect(app.page == .file_usage and c.IsWindowVisible(app.file_list) != 0, "switch to file usage");
     smokeFileUsage();
