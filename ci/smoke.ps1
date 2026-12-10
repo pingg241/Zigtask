@@ -1,12 +1,22 @@
+param([string]$exe = 'zig-out/bin/Zigtask.exe')
 $ErrorActionPreference = 'Stop'
-$exe = 'zig-out/bin/Zigtask.exe'
 if (!(Test-Path $exe -PathType Leaf)) { throw "Smoke blocked: missing $exe" }
-$app = Start-Process (Resolve-Path $exe) -ArgumentList '--smoke' -PassThru
+$log = [IO.Path]::GetTempFileName()
+$app = $null
 try {
+    $app = Start-Process (Resolve-Path $exe) -ArgumentList '--smoke' -PassThru -RedirectStandardOutput $log
     if (!$app.WaitForExit(30000)) { throw 'Window did not complete live smoke checks within 30 seconds' }
-    if ($app.ExitCode -ne 0) { throw "Zigtask smoke exit $($app.ExitCode)" }
-    Write-Host 'Window, two samples, current-process CPU/memory/identity/path, filter and list count passed.'
+    $result = Get-Content $log -Raw
+    if ($app.ExitCode -ne 0 -or $result -notmatch 'PASS: live processes, performance, devices, local sessions, startup inventory, services, application groups, local endpoints, file usage and logical CPU') {
+        throw "Zigtask smoke exit $($app.ExitCode): expected UI completion marker was absent or checks failed"
+    }
 } finally {
-    if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
-    $app.Dispose()
+    if ($null -ne $app) {
+        if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+        $app.Dispose()
+    }
+    if (Test-Path $log) {
+        Get-Content $log | Write-Host
+        Remove-Item -LiteralPath $log
+    }
 }

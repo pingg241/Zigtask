@@ -2,6 +2,7 @@ const std = @import("std");
 const win = @import("win.zig");
 const c = win.c;
 const model = @import("model.zig");
+const cpu_fallback = @import("cpu_fallback.zig");
 pub const limit = 16384;
 
 pub const Row = struct {
@@ -9,17 +10,23 @@ pub const Row = struct {
     name: [260]u16,
     threads: u32,
     parent: u32,
-    memory: ?usize = null,
+    memory: ?Memory = null,
     cpu: ?u16 = null,
+    work_delta: ?u64 = null,
+    session: ?u32 = null,
 
     fn byPid(_: void, a: Row, b: Row) bool {
         return a.counters.id.pid < b.counters.id.pid;
     }
 };
 
+pub const Memory = struct { working_set: u64, private_commit: u64 };
+
 pub const Snapshot = struct {
-    rows: std.ArrayListUnmanaged(Row) = .empty,
+    rows: std.ArrayList(Row) = .empty,
     times: ?model.SystemTime = null,
+    cpu_span: ?model.CapacitySample = null,
+    capacity: ?u64 = null,
     cpu: ?u16 = null,
     memory: ?c.MEMORYSTATUSEX = null,
     truncated: bool = false,
@@ -37,12 +44,36 @@ pub const Snapshot = struct {
         return &self.rows.items[i];
     }
 
-    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator) !void {
+    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler, include_sessions: bool) !void {
         self.rows.clearRetainingCapacity();
         self.truncated = false;
-        self.times = systemTimes();
-        self.cpu = if (self.times != null and previous.times != null) self.times.?.usage(previous.times.?) else null;
-        const capacity = if (self.times != null and previous.times != null) self.times.?.capacity(previous.times.?) else null;
+        const groups = c.GetActiveProcessorGroupCount();
+        var capacity: ?u64 = null;
+        if (groups > 1) {
+            self.times = null;
+            var clock: u64 = undefined;
+            c.QueryUnbiasedInterruptTimePrecise(&clock);
+            const point: model.CapacitySample = .{
+                .awake_100ns = clock,
+                .processors = c.GetActiveProcessorCount(c.ALL_PROCESSOR_GROUPS),
+                .groups = groups,
+            };
+            self.cpu_span = point;
+            if (previous.cpu_span) |old| capacity = point.span(old);
+            self.cpu = fallback.read();
+        } else {
+            self.cpu_span = null;
+            self.times = systemTimes();
+            self.cpu = null;
+            if (self.times) |now| {
+                if (previous.times) |old| {
+                    self.cpu = now.usage(old);
+                    capacity = now.capacity(old);
+                }
+            }
+            if (fallback.query != null) fallback.close();
+        }
+        self.capacity = capacity;
         var mem: c.MEMORYSTATUSEX = .{ .dwLength = @sizeOf(c.MEMORYSTATUSEX) };
         self.memory = if (c.GlobalMemoryStatusEx(&mem) != 0) mem else null;
         var started: c.FILETIME = undefined;
@@ -60,10 +91,12 @@ pub const Snapshot = struct {
                 .parent = entry.th32ParentProcessID,
             };
             row.name[row.name.len - 1] = 0;
-            readCounters(&row, win.ticks(started));
-            if (capacity) |span| {
-                if (previous.lookup(row.counters.id.pid)) |old| row.cpu = row.counters.delta(old.counters, span);
-            }
+            const old = previous.lookup(row.counters.id.pid);
+            readCounters(&row, win.ticks(started), if (include_sessions) .{ .previous = old } else null);
+            if (old) |before| row.work_delta = row.counters.workDelta(before.counters);
+            if (capacity) |span| if (row.work_delta) |work| {
+                row.cpu = model.percent(work, span);
+            };
             try self.rows.append(allocator, row);
             if (c.Process32NextW(snap, &entry) == 0) {
                 if (c.GetLastError() != c.ERROR_NO_MORE_FILES) return error.EnumerationFailed;
@@ -79,8 +112,6 @@ pub const Snapshot = struct {
 };
 
 fn systemTimes() ?model.SystemTime {
-    // GetSystemTimes reports only the caller's group on multi-group hosts.
-    if (c.GetActiveProcessorGroupCount() > 1) return null;
     var idle: c.FILETIME = undefined;
     var kernel: c.FILETIME = undefined;
     var user: c.FILETIME = undefined;
@@ -88,16 +119,33 @@ fn systemTimes() ?model.SystemTime {
     return .{ .total = win.ticks(kernel) + win.ticks(user), .idle = win.ticks(idle) };
 }
 
-fn processTimes(handle: c.HANDLE, pid: u32) ?model.Counters {
+const ProcessTimes = struct {
+    created: c.FILETIME,
+    kernel: u64,
+    user: u64,
+
+    fn counters(self: ProcessTimes, pid: u32) model.Counters {
+        return .{ .id = .{ .pid = pid, .born = win.ticks(self.created) }, .work = self.kernel + self.user };
+    }
+};
+
+fn readProcessTimes(handle: c.HANDLE) ?ProcessTimes {
     var created: c.FILETIME = undefined;
     var ended: c.FILETIME = undefined;
     var kernel: c.FILETIME = undefined;
     var user: c.FILETIME = undefined;
     if (c.GetProcessTimes(handle, &created, &ended, &kernel, &user) == 0) return null;
-    return .{ .id = .{ .pid = pid, .born = win.ticks(created) }, .work = win.ticks(kernel) + win.ticks(user) };
+    return .{ .created = created, .kernel = win.ticks(kernel), .user = win.ticks(user) };
 }
 
-fn readCounters(row: *Row, snapshot_start: u64) void {
+fn processTimes(handle: c.HANDLE, pid: u32) ?model.Counters {
+    const times = readProcessTimes(handle) orelse return null;
+    return times.counters(pid);
+}
+
+const SessionLookup = struct { previous: ?*const Row };
+
+fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup) void {
     const pid = row.counters.id.pid;
     const handle = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return;
     defer _ = c.CloseHandle(handle);
@@ -105,19 +153,126 @@ fn readCounters(row: *Row, snapshot_start: u64) void {
     // A new holder of a recycled PID cannot supply counters for this snapshot.
     if (times.id.born > snapshot_start) return;
     row.counters = times;
-    var memory: c.PROCESS_MEMORY_COUNTERS = undefined;
-    if (c.GetProcessMemoryInfo(handle, &memory, @sizeOf(@TypeOf(memory))) != 0) row.memory = memory.WorkingSetSize;
+    if (session) |lookup| {
+        if (lookup.previous) |old| {
+            if (times.id.same(old.counters.id)) row.session = old.session;
+        }
+        // Keep the revalidated process handle open during this PID-based query.
+        if (row.session == null) {
+            var session_id: u32 = 0;
+            if (c.ProcessIdToSessionId(pid, &session_id) != 0) row.session = session_id;
+        }
+    }
+    var memory: c.PROCESS_MEMORY_COUNTERS_EX = undefined;
+    if (c.GetProcessMemoryInfo(handle, @ptrCast(&memory), @sizeOf(@TypeOf(memory))) != 0) {
+        row.memory = .{ .working_set = memory.WorkingSetSize, .private_commit = memory.PrivateUsage };
+    }
 }
 
-// All live detail queries use the same revalidated handle.
-pub fn pathFor(id: model.Identity, buf: []u16) ?[:0]const u16 {
+pub const Architecture = struct {
+    machine: u16,
+    translated: bool,
+};
+
+pub const Affinity = struct {
+    allowed: u7,
+    active: u7,
+};
+
+pub const Details = struct {
+    image: ?[:0]const u16,
+    handles: ?u32,
+    priority_class: ?u32,
+    io: ?c.IO_COUNTERS,
+    architecture: ?Architecture,
+    elevated: ?bool,
+    started_utc: ?c.SYSTEMTIME,
+    user_ticks: u64,
+    kernel_ticks: u64,
+    affinity: ?Affinity,
+};
+
+pub fn hasSingleProcessorGroup() bool {
+    return c.GetActiveProcessorGroupCount() == 1;
+}
+
+fn queryAffinity(h: c.HANDLE) ?Affinity {
+    // A primary-group mask on a multi-group machine is not a process-wide count.
+    if (!hasSingleProcessorGroup()) return null;
+    var allowed: c.DWORD_PTR = 0;
+    var active: c.DWORD_PTR = 0;
+    if (c.GetProcessAffinityMask(h, &allowed, &active) == 0 or allowed == 0 or allowed & ~active != 0) return null;
+    return .{ .allowed = @popCount(allowed), .active = @popCount(active) };
+}
+
+fn queryArchitecture(h: c.HANDLE) ?Architecture {
+    // Older Windows builds need not provide IsWow64Process2.
+    const kernel = c.GetModuleHandleW(win.wide("kernel32.dll")) orelse return null;
+    const export_ptr = c.GetProcAddress(kernel, "IsWow64Process2") orelse return null;
+    const api: *const fn (c.HANDLE, *u16, *u16) callconv(.winapi) c.BOOL = @ptrCast(export_ptr);
+    var process_machine: u16 = 0;
+    var native_machine: u16 = 0;
+    if (api(h, &process_machine, &native_machine) == 0) return null;
+    const translated = process_machine != c.IMAGE_FILE_MACHINE_UNKNOWN;
+    const machine = if (translated) process_machine else native_machine;
+    return if (machine != c.IMAGE_FILE_MACHINE_UNKNOWN) .{ .machine = machine, .translated = translated } else null;
+}
+
+fn queryElevation(h: c.HANDLE) ?bool {
+    var token: c.HANDLE = null;
+    if (c.OpenProcessToken(h, c.TOKEN_QUERY, &token) == 0 or token == null) return null;
+    defer _ = c.CloseHandle(token);
+    var info: c.TOKEN_ELEVATION = undefined;
+    var bytes: u32 = 0;
+    if (c.GetTokenInformation(token, c.TokenElevation, &info, @sizeOf(c.TOKEN_ELEVATION), &bytes) == 0 or
+        bytes != @sizeOf(c.TOKEN_ELEVATION)) return null;
+    return info.TokenIsElevated != 0;
+}
+
+// All live detail queries use the same revalidated, limited-access handle.
+pub fn detailsFor(id: model.Identity, buf: []u16) ?Details {
     if (id.born == 0) return null;
     const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) orelse return null;
     defer _ = c.CloseHandle(h);
-    const current = processTimes(h, id.pid) orelse return null;
-    if (!current.id.same(id)) return null;
+    const times = readProcessTimes(h) orelse return null;
+    if (!times.counters(id.pid).id.same(id)) return null;
     var len: u32 = @intCast(buf.len);
-    if (c.QueryFullProcessImageNameW(h, 0, buf.ptr, &len) == 0 or len >= buf.len) return null;
-    buf[len] = 0;
-    return buf[0..len :0];
+    const image: ?[:0]const u16 = if (c.QueryFullProcessImageNameW(h, 0, buf.ptr, &len) != 0 and len < buf.len) blk: {
+        buf[len] = 0;
+        break :blk buf[0..len :0];
+    } else null;
+    var handles: u32 = 0;
+    const count: ?u32 = if (c.GetProcessHandleCount(h, &handles) != 0) handles else null;
+    const priority = c.GetPriorityClass(h);
+    var io: c.IO_COUNTERS = undefined;
+    var started: c.SYSTEMTIME = undefined;
+    return .{
+        .image = image,
+        .handles = count,
+        .priority_class = if (priority == 0) null else priority,
+        .io = if (c.GetProcessIoCounters(h, &io) != 0) io else null,
+        .architecture = queryArchitecture(h),
+        .elevated = queryElevation(h),
+        .started_utc = if (c.FileTimeToSystemTime(&times.created, &started) != 0) started else null,
+        .user_ticks = times.user,
+        .kernel_ticks = times.kernel,
+        .affinity = queryAffinity(h),
+    };
+}
+
+pub fn appIdentity(id: model.Identity, output: ?[]u16) struct { valid: bool, app_id: []const u16 = &.{} } {
+    if (id.born == 0) return .{ .valid = false };
+    const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) orelse return .{ .valid = false };
+    defer _ = c.CloseHandle(h);
+    const current = processTimes(h, id.pid) orelse return .{ .valid = false };
+    if (!current.id.same(id)) return .{ .valid = false };
+    if (output) |buf| {
+        var count: u32 = @intCast(buf.len);
+        if (c.GetApplicationUserModelId(h, &count, buf.ptr) == c.ERROR_SUCCESS and count > 1 and
+            count <= buf.len and buf[count - 1] == 0)
+        {
+            return .{ .valid = true, .app_id = buf[0 .. count - 1] };
+        }
+    }
+    return .{ .valid = true };
 }

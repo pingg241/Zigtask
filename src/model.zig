@@ -19,9 +19,25 @@ pub const Counters = struct {
     id: Identity,
     work: u64,
 
-    pub fn delta(now: Counters, before: Counters, capacity: u64) ?u16 {
+    pub fn workDelta(now: Counters, before: Counters) ?u64 {
         if (!now.id.same(before.id) or now.work < before.work) return null;
-        return percent(now.work - before.work, capacity);
+        return now.work - before.work;
+    }
+
+    pub fn delta(now: Counters, before: Counters, capacity: u64) ?u16 {
+        return percent(now.workDelta(before) orelse return null, capacity);
+    }
+};
+
+pub const CapacitySample = struct {
+    awake_100ns: u64,
+    processors: u32,
+    groups: u16,
+
+    pub fn span(now: CapacitySample, old: CapacitySample) ?u64 {
+        if (now.processors == 0 or now.groups == 0 or now.processors != old.processors or now.groups != old.groups or
+            now.awake_100ns <= old.awake_100ns) return null;
+        return std.math.mul(u64, now.awake_100ns - old.awake_100ns, now.processors) catch null;
     }
 };
 
@@ -59,4 +75,22 @@ test "invalid and saturated CPU observations" {
     try std.testing.expectEqual(null, old.usage(old));
     try std.testing.expectEqual(@as(?u16, 750), (SystemTime{ .total = 900, .idle = 200 }).usage(old));
     try std.testing.expectEqual(null, (SystemTime{ .total = 501, .idle = 102 }).usage(old));
+}
+
+test "whole machine capacity uses all groups and drops discontinuities" {
+    const old: CapacitySample = .{ .awake_100ns = 37, .processors = 128, .groups = 2 };
+    var now = old;
+    try std.testing.expectEqual(@as(?u64, null), now.span(old));
+    now.awake_100ns += 10_000_000;
+    try std.testing.expectEqual(@as(?u64, 1_280_000_000), now.span(old));
+    try std.testing.expectEqual(@as(?u16, 7), percent(10_000_000, now.span(old).?));
+    now.groups = 1;
+    try std.testing.expectEqual(@as(?u64, null), now.span(old));
+    now = old;
+    now.processors -= 1;
+    now.awake_100ns += 10_000_000;
+    try std.testing.expectEqual(@as(?u64, null), now.span(old));
+    now = old;
+    now.awake_100ns = std.math.maxInt(u64);
+    try std.testing.expectEqual(@as(?u64, null), now.span(old));
 }

@@ -1,5 +1,10 @@
 name: Windows milestone
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
 permissions:
   contents: read
 defaults:
@@ -12,17 +17,66 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zigtask-compiler.zip
+          key: windows-x64-zig-${{ hashFiles('ci/zig.ps1') }}
       - name: Install pinned compiler
         run: ./ci/zig.ps1
       - name: Build native x64 executable
         run: zig build -Doptimize=ReleaseSmall
-      - name: Run the shipping window and sample live processes
-        if: always()
-        run: ./ci/smoke.ps1
+      - name: Package the portable executable
+        run: ./ci/package.ps1
+      - name: Run the executable extracted from the release ZIP
+        if: ${{ !cancelled() }}
+        run: ./ci/smoke.ps1 dist/smoke/Zigtask.exe
+      - name: Check the raw x64 executable size budget
+        if: ${{ !cancelled() }}
+        run: |
+          $size = (Get-Item -LiteralPath dist/smoke/Zigtask.exe).Length
+          Write-Host "Portable raw executable bytes: $size"
+          if ($size -le 0 -or $size -gt 512KB) { throw "Raw portable executable exceeds the 512 KiB size budget" }
       - uses: actions/upload-artifact@v4
         with:
           name: Zigtask-windows-x64-${{ github.sha }}
-          path: zig-out/bin/Zigtask.exe
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  arm64_preview:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'dot/arm64-build' || github.event.pull_request.head.ref == 'dot/next-preview' || github.event.pull_request.head.ref == 'dot/process-details-extra' || github.event.pull_request.head.ref == 'dot/desktop-preview' || github.event.pull_request.head.ref == 'dot/review-desktop' || github.event.pull_request.head.ref == 'dot/view-runtime-preview' || github.event.pull_request.head.ref == 'dot/desktop-details-preview' || github.event.pull_request.head.ref == 'dot/cumulative-release-review')
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zigtask-compiler-arm64.zip
+          key: windows-arm64-zig-${{ hashFiles('ci/zig.ps1') }}
+      - name: Install pinned native ARM64 compiler
+        run: ./ci/zig.ps1 -Architecture arm64
+      - name: Build on Windows 11 ARM64
+        run: |
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64') {
+            throw 'An ARM64 Windows runner is required'
+          }
+          zig build -Doptimize=ReleaseSmall -Dwindows-arch=aarch64
+      - name: Package the ARM64 executable
+        run: ./ci/package.ps1 -Architecture arm64
+      - name: Run the portable ARM64 executable
+        if: ${{ !cancelled() }}
+        run: ./ci/smoke.ps1 dist/smoke/Zigtask.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zigtask-windows-arm64-${{ github.sha }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
   suite:
@@ -31,10 +85,54 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [model, view]
+        suite: [model, view, history]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zigtask-compiler.zip
+          key: windows-x64-zig-${{ hashFiles('ci/zig.ps1') }}
       - name: Install pinned compiler
         run: ./ci/zig.ps1
       - name: Run every case independently
         run: ./ci/suite.ps1 ${{ matrix.suite }}
+      - name: Exercise process-cost collector without running a comparison
+        if: ${{ !cancelled() && matrix.suite == 'history' }}
+        run: ./ci/benchmark.ps1
+
+  release_contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test release rules without accessing GitHub or publishing
+        shell: bash
+        run: bash ci/test-publish.sh
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [executable, suite, release_contract]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: zigtask-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-x64-${{ github.sha }}
+          path: dist
+      - name: Publish the tested version if not already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: bash ci/publish.sh

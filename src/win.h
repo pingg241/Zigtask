@@ -1,11 +1,44 @@
 #define UNICODE
 #define _UNICODE
+#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
+#endif
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <appmodel.h>
 #include <commctrl.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <wtsapi32.h>
+#include <winsvc.h>
+#include <iphlpapi.h>
+#include <restartmanager.h>
+#include <dwmapi.h>
+#include <shlobj.h>
+#include <shellapi.h>
 
 /* Evaluate unsigned notification constants in the Windows headers. */
 enum { ZT_DISPLAY = LVN_GETDISPINFOW, ZT_COLUMN = LVN_COLUMNCLICK, ZT_DOUBLECLICK = NM_DBLCLK };
+
+/* Translate-C cannot lay out the SDK's network bitfields. */
+typedef int (*ZtVisitInterface)(void *context, UINT64 luid, const WCHAR *alias, UINT64 received, UINT64 sent);
+int zt_visit_interfaces(void *context, ZtVisitInterface visit);
+
+/* Registry predefined handles are tagged values rather than aligned pointers. */
+HKEY zt_current_user_key(void);
+LSTATUS zt_open_startup_key(int current_user, int one_time, REGSAM view, HKEY *out);
+
+/* Keep the common dialog SDK struct on the C side. */
+int zt_choose_executable(HWND owner, WCHAR *out, DWORD capacity);
+int zt_choose_arguments(HWND owner, WCHAR *out, DWORD capacity);
+int zt_argument_template_valid(HWND owner);
+int zt_show_readonly_details(HWND owner, const WCHAR *title, const WCHAR *text);
+int zt_test_readonly_details(HWND owner, const WCHAR *text, DWORD length);
+
+/* HWND_TOPMOST/NOTOPMOST are Win32 insertion tokens, not pointers. */
+int zt_set_topmost(HWND window, int enabled);
+int zt_open_startup_settings(HWND window);

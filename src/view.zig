@@ -1,13 +1,13 @@
 const std = @import("std");
 
-pub const Column = enum(u8) { name, pid, cpu, memory, threads };
+pub const Column = enum(u8) { name, pid, cpu, memory, threads, private_commit };
 pub const Sort = struct {
     column: Column = .name,
     descending: bool = false,
 
     pub fn click(self: *Sort, column: Column) void {
         self.descending = if (self.column == column) !self.descending else switch (column) {
-            .cpu, .memory, .threads => true,
+            .cpu, .memory, .threads, .private_commit => true,
             else => false,
         };
         self.column = column;
@@ -45,6 +45,14 @@ test "numeric sort puts missing last both ways and uses deterministic ties" {
         try std.testing.expect(metricLess(sort, @as(?u16, 5), 5, 10, 11));
         sort.click(.cpu);
     }
+}
+
+test "private commit defaults to descending then toggles" {
+    var sort: Sort = .{};
+    sort.click(.private_commit);
+    try std.testing.expect(sort.descending);
+    sort.click(.private_commit);
+    try std.testing.expect(!sort.descending);
 }
 
 test "PID filter is exact and handles invalid and overflowing input" {
