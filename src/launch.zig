@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Mode = enum { normal, smoke, disposable_child, allow_end_task, allow_priority, allow_eco, allow_affinity, allow_service_start, allow_service_stop, allow_service_restart, argument_probe };
+pub const Mode = enum { normal, smoke, disposable_child, disposable_tree_fixture, allow_end_task, allow_end_tree, allow_priority, allow_eco, allow_affinity, allow_service_start, allow_service_stop, allow_service_restart, argument_probe };
 
 pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     // Zig's native wWinMain entry receives the full Windows command line.
@@ -12,7 +12,9 @@ pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     const selected: Mode = inline for (.{
         .{ "--smoke", Mode.smoke },
         .{ "--disposable-child", Mode.disposable_child },
+        .{ "--disposable-tree-fixture", Mode.disposable_tree_fixture },
         .{ "--allow-end-task", Mode.allow_end_task },
+        .{ "--allow-end-tree", Mode.allow_end_tree },
         .{ "--allow-priority", Mode.allow_priority },
         .{ "--allow-eco-qos", Mode.allow_eco },
         .{ "--allow-affinity", Mode.allow_affinity },
@@ -48,6 +50,12 @@ test "end task mode is explicit and cannot be combined with smoke" {
     try std.testing.expectEqual(Mode.allow_end_task, try mode(std.testing.allocator, w("Zigtask.exe --allow-end-task")));
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-end-task --smoke")));
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe")));
+}
+
+test "process tree ending is a separate exact opt-in" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expectEqual(Mode.allow_end_tree, try mode(std.testing.allocator, w("Zigtask.exe --allow-end-tree")));
+    try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-end-tree --allow-end-task")));
 }
 
 test "priority mode needs its own explicit flag" {

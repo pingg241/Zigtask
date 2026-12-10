@@ -46,12 +46,14 @@ const affinity_dialog = @import("affinity_dialog.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
 const process_tree = @import("process_tree.zig");
+const tree_action = @import("tree_action_model.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const gpu_info_ready = c.WM_APP + 2;
 const startup_scan_ready = c.WM_APP + 3;
 const service_control_ready = c.WM_APP + 4;
 const process_inspection_ready = c.WM_APP + 5;
+const process_tree_control_ready = c.WM_APP + 6;
 const list_id = 101;
 const search_id = 102;
 const detail_id = 103;
@@ -177,6 +179,36 @@ const ProcessInspection = native_job.Job(struct {
     }
 }, NotifyUi(process_inspection_ready));
 
+const TreeControl = native_job.Job(struct {
+    const Failure = tree_action.Error || process_actions.TreeTermination.Error;
+    root: model.Identity,
+    prepared: ?process_actions.TreeTermination = null,
+    submitted: ?process_actions.TreeTermination.Submitted = null,
+    failure: ?Failure = null,
+
+    pub fn run(self: *@This(), canceled: *const std.atomic.Value(bool)) void {
+        if (canceled.load(.acquire)) return;
+        const fresh = process_actions.captureTree(alloc, self.root) catch |err| {
+            self.failure = err;
+            return;
+        };
+        if (canceled.load(.acquire)) return;
+        if (self.prepared) |*prepared| {
+            self.submitted = prepared.submit(fresh, canceled) catch |err| blk: {
+                self.failure = err;
+                break :blk null;
+            };
+        } else self.prepared = process_actions.TreeTermination.prepare(fresh, true) catch |err| blk: {
+            self.failure = err;
+            break :blk null;
+        };
+    }
+
+    pub fn deinit(self: *@This()) void {
+        if (self.prepared) |*prepared| prepared.deinit();
+    }
+}, NotifyUi(process_tree_control_ready));
+
 const OptionalProcessFields = packed struct(u8) {
     handles: bool = false,
     io: bool = false,
@@ -222,6 +254,8 @@ const App = struct {
     process_inspection: ?*ProcessInspection = null,
     allow_priority: bool = false,
     allow_end_task: bool = false,
+    allow_end_tree: bool = false,
+    tree_control: ?*TreeControl = null,
     processes_tab: c.HWND = null,
     performance_tab: c.HWND = null,
     devices_tab: c.HWND = null,
@@ -958,7 +992,10 @@ fn switchPage(page: Page) void {
     if (page != .gpu_engines and app.gpu_info_busy) app.gpu_info_discard = true;
     if (page != .startup) if (app.startup_scan) |scan| scan.cancel();
     if (page != .services) if (app.service_control) |job| job.cancel();
-    if (page != .processes) if (app.process_inspection) |job| job.cancel();
+    if (page != .processes) {
+        if (app.process_inspection) |job| job.cancel();
+        if (app.tree_control) |job| job.cancel();
+    }
     app.page = page;
     c.DragAcceptFiles(app.window, @intFromBool(page == .file_usage));
     app.wants_performance.store(page == .performance, .release);
@@ -2315,12 +2352,77 @@ fn finishProcessInspection() void {
     showReadOnlyDetails(caption, report);
 }
 
+fn requestTreeEnd(id: model.Identity) void {
+    if (!app.allow_end_tree or app.page != .processes or app.tree_control != null or id.born == 0) return;
+    const job = alloc.create(TreeControl) catch return;
+    job.* = .{ .owner = app.window, .payload = .{ .root = id } };
+    job.start() catch {
+        job.deinit();
+        alloc.destroy(job);
+        return;
+    };
+    app.tree_control = job;
+}
+
+fn releaseTreeEnd(job: *TreeControl) void {
+    app.tree_control = null;
+    job.deinit();
+    alloc.destroy(job);
+}
+
+fn finishTreeEnd() void {
+    @setEvalBranchQuota(3800);
+    const job = app.tree_control orelse return;
+    if (!job.takeCompletion()) return;
+    const result = job.payload.submitted;
+    const title = w("End process tree");
+    if (result) |finished| {
+        releaseTreeEnd(job);
+        request();
+        var text: [192]u16 = undefined;
+        const message = win.decimal("Windows accepted {d} of {d} termination requests. Accepted does not mean the processes have already exited.", .{ finished.requested, finished.planned }, &text);
+        _ = c.MessageBoxW(app.window, message, title, c.MB_OK | c.MB_ICONWARNING);
+        return;
+    }
+    if (job.isCanceled() or job.payload.failure != null or job.payload.prepared == null) {
+        const canceled = job.isCanceled();
+        releaseTreeEnd(job);
+        if (!canceled) _ = c.MessageBoxW(app.window, w("No process was changed. The tree changed, was too large, or included a process that could not be verified and authorized."), title, c.MB_OK | c.MB_ICONWARNING);
+        return;
+    }
+    const prepared = &job.payload.prepared.?;
+    var text: [880]u16 = undefined;
+    const prefix = w("End the verified process tree below? Unsaved work can be lost. Only the listed PIDs are included.\r\n\r\n");
+    @memcpy(text[0..prefix.len], prefix);
+    var at: usize = prefix.len;
+    var item: [80]u16 = undefined;
+    for (prepared.confirmed.entries[0..prepared.confirmed.count], 0..) |id, i| {
+        const line = if (i == 0)
+            win.decimal("Root PID: {d}\r\nDescendants: ", .{id.pid}, &item)
+        else
+            win.decimal("{s}{d}", .{ if (i == 1) "" else ", ", id.pid }, &item);
+        @memcpy(text[at..][0..line.len], line);
+        at += line.len;
+    }
+    text[at] = 0;
+    const choice = c.MessageBoxW(app.window, text[0..at :0], title, c.MB_YESNO | c.MB_DEFBUTTON2 | c.MB_ICONWARNING);
+    if (choice != c.IDYES or job.isCanceled() or app.page != .processes) {
+        releaseTreeEnd(job);
+        return;
+    }
+    job.start() catch {
+        releaseTreeEnd(job);
+        _ = c.SetWindowTextW(app.summary, w("Could not dispatch the confirmed tree operation."));
+    };
+}
+
 fn contextProcess(lp: c.LPARAM) void {
     const target = contextAnchor(app.list, app.order.items.len, lp) orelse return;
     const row = contextRow(target.index) orelse return;
     const id = row.counters.id;
     const caption = row.name;
-    const menu = menus.createProcessMenu(id.born != 0) orelse return;
+    const show_tree_action = app.allow_end_tree and app.tree_control == null;
+    const menu = menus.createProcessMenu(id.born != 0, show_tree_action) orelse return;
     defer _ = c.DestroyMenu(menu);
     const selected_command = c.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_NONOTIFY, target.point.x, target.point.y, 0, app.window, null);
     // Windows pumps messages while the popup is open: do not keep a row pointer.
@@ -2331,6 +2433,7 @@ fn contextProcess(lp: c.LPARAM) void {
         @backingInt(ProcessCommand.services) => showServicesFor(id),
         @backingInt(ProcessCommand.reveal) => revealProcessImage(id),
         @backingInt(ProcessCommand.threads) => requestProcessInspection(.{ .threads = id }),
+        menus.end_tree_command => if (show_tree_action) requestTreeEnd(id),
         @backingInt(ProcessCommand.endpoints) => {
             if (!followProcessEndpoints(id))
                 _ = c.MessageBoxW(app.window, w("The process exited or could not be verified."), w("Show local endpoints"), c.MB_OK);
@@ -2765,6 +2868,75 @@ fn runNewTask() void {
     _ = c.CloseHandle(process.hThread);
     _ = c.CloseHandle(process.hProcess);
     request();
+}
+
+fn disposableTreeFixture() c_int {
+    var path: [32768]u16 = undefined;
+    const len = c.GetModuleFileNameW(null, &path, path.len);
+    if (len == 0 or len >= path.len) return 1;
+    // Keep timestamps distinct even on coarse clocks in hosted test sessions.
+    c.Sleep(75);
+    const fixture_child = task_launcher.spawn(alloc, path[0..len :0], .disposable_fixture) catch return 1;
+    _ = c.CloseHandle(fixture_child.hThread);
+    defer _ = c.CloseHandle(fixture_child.hProcess);
+    // Both the child and the parent have built-in bounded lifetimes.
+    c.Sleep(17_000);
+    return 0;
+}
+
+fn smokeEndTree() bool {
+    const hidden = menus.createProcessMenu(true, false) orelse return false;
+    defer _ = c.DestroyMenu(hidden);
+    const enabled = menus.createProcessMenu(true, true) orelse return false;
+    defer _ = c.DestroyMenu(enabled);
+    const hidden_state = c.GetMenuState(hidden, menus.end_tree_command, c.MF_BYCOMMAND);
+    const active_state = c.GetMenuState(enabled, menus.end_tree_command, c.MF_BYCOMMAND);
+    const missing = std.math.maxInt(c.UINT);
+    if (app.allow_end_tree or hidden_state != missing or active_state == missing or active_state & c.MF_GRAYED != 0) return false;
+    var path: [32768]u16 = undefined;
+    const len = c.GetModuleFileNameW(null, &path, path.len);
+    if (len == 0 or len >= path.len) return false;
+    const fixture = task_launcher.spawn(alloc, path[0..len :0], .{ .user = w("--disposable-tree-fixture") }) catch return false;
+    _ = c.CloseHandle(fixture.hThread);
+    defer {
+        if (c.WaitForSingleObject(fixture.hProcess, 0) == c.WAIT_TIMEOUT) _ = c.TerminateProcess(fixture.hProcess, 1);
+        _ = c.CloseHandle(fixture.hProcess);
+    }
+    const root = sampler.currentIdentity(fixture.dwProcessId) orelse return false;
+    const deadline = c.GetTickCount64() +| 3000;
+    const observed = while (c.GetTickCount64() < deadline) {
+        const plan = process_actions.captureTree(alloc, root) catch {
+            c.Sleep(20);
+            continue;
+        };
+        if (plan.count > 2) return false;
+        if (plan.count == 2) break plan;
+        c.Sleep(20);
+    } else return false;
+    const child_id = observed.leafFirst(0);
+    const pinned = sampler.openLive(child_id) orelse return false;
+    defer _ = c.CloseHandle(pinned);
+    var child_image: [32768]u16 = undefined;
+    const loaded = sampler.detailsFor(child_id, &child_image, null) orelse return false;
+    const child_path = loaded.image orelse return false;
+    if (ordinalOrder(child_path, path[0..len]) != .eq) return false;
+    if (process_actions.TreeTermination.prepare(observed, false)) |unwanted| {
+        var wrong = unwanted;
+        wrong.deinit();
+        return false;
+    } else |err| if (err != error.Denied) return false;
+    var prepared = process_actions.TreeTermination.prepare(observed, true) catch return false;
+    defer prepared.deinit();
+    var changed = observed;
+    changed.entries[1].born +%= 1;
+    const cancel = std.atomic.Value(bool).init(false);
+    if (prepared.submit(changed, &cancel)) |_| return false else |err| if (err != error.PlanChanged) return false;
+    if (c.WaitForSingleObject(fixture.hProcess, 0) != c.WAIT_TIMEOUT or c.WaitForSingleObject(pinned, 0) != c.WAIT_TIMEOUT) return false;
+    const fresh = process_actions.captureTree(alloc, root) catch return false;
+    const sent = prepared.submit(fresh, &cancel) catch return false;
+    return sent.requested == 2 and sent.planned == 2 and
+        c.WaitForSingleObject(pinned, 3000) == c.WAIT_OBJECT_0 and
+        c.WaitForSingleObject(fixture.hProcess, 3000) == c.WAIT_OBJECT_0;
 }
 
 fn smokeEndTask() void {
@@ -3745,7 +3917,7 @@ fn smokeCheck() void {
     if (app.passed) smokeLog("Native refresh controls and paused timer suppression checked\r\n");
     smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
     smokeExpect(metrics, "current process identity, CPU or working set missing");
-    if (menus.createProcessMenu(false)) |menu| {
+    if (menus.createProcessMenu(false, false)) |menu| {
         defer _ = c.DestroyMenu(menu);
         const commands = @typeInfo(ProcessCommand).@"enum".field_names;
         smokeExpect(c.GetMenuItemCount(menu) == commands.len, "native process menu lost a command");
@@ -4174,6 +4346,9 @@ fn smokeCheck() void {
     smokeExpect(!app.show_tree, "process list did not leave tree mode");
     smokeNavigation();
     smokeEndTask();
+    const tree_end = smokeEndTree();
+    smokeExpect(tree_end, "native guarded tree did not refuse a changed plan or end exactly the owned parent and child");
+    if (tree_end) smokeLog("Native owned process tree ended exactly the fixture parent and child; changed plan refused\r\n");
     if (app.passed) smokeLog("PASS: live processes, performance, devices, local sessions, startup inventory, services, application groups, local endpoints, file usage and logical CPU\r\n");
     _ = c.PostMessageW(app.window, c.WM_CLOSE, 0, 0);
 }
@@ -4450,6 +4625,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         startup_scan_ready => finishStartupScan(),
         service_control_ready => finishServiceControl(),
         process_inspection_ready => finishProcessInspection(),
+        process_tree_control_ready => finishTreeEnd(),
         ready => {
             if (!app.completed.swap(false, .acquire)) return 0;
             const gpu_info_complete = app.gpu_info_work and app.gpu_info_busy;
@@ -4532,6 +4708,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (app.startup_scan) |scan| scan.cancel();
             if (app.service_control) |job| job.cancel();
             if (app.process_inspection) |job| job.cancel();
+            if (app.tree_control) |job| job.cancel();
             clearAccessibleControls();
             c.PostQuitMessage(0);
         },
@@ -4653,10 +4830,12 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
         c.Sleep(15_000);
         return 0;
     }
+    if (mode == .disposable_tree_fixture) return disposableTreeFixture();
     initApp();
     if (mode == .argument_probe) return 42;
     app.smoke = mode == .smoke;
     app.allow_end_task = mode == .allow_end_task;
+    app.allow_end_tree = mode == .allow_end_tree;
     app.allow_priority = mode == .allow_priority;
     app.allow_eco = mode == .allow_eco;
     app.allow_affinity = mode == .allow_affinity;
@@ -4715,6 +4894,10 @@ fn run() !void {
     defer {
         app.stopping.store(true, .release);
         if (app.process_inspection) |job| {
+            job.deinit();
+            alloc.destroy(job);
+        }
+        if (app.tree_control) |job| {
             job.deinit();
             alloc.destroy(job);
         }
