@@ -1,0 +1,111 @@
+const std = @import("std");
+const win = @import("win.zig");
+const c = win.c;
+const w = win.wide;
+const shape = @typeInfo(@import("view.zig").Column).@"enum";
+const columns = shape.field_names.len;
+
+pub const sample_timer = 1;
+pub const topmost_id = 220;
+pub const column_command = 230;
+pub const Refresh = enum(u16) {
+    high = 200,
+    normal = 201,
+    low = 202,
+    paused = 203,
+
+    pub fn period(self: Refresh) ?u32 {
+        return switch (self) {
+            .high => 500,
+            .normal => 1000,
+            .low => 4000,
+            .paused => null,
+        };
+    }
+
+    fn caption(self: Refresh) [:0]const u16 {
+        return switch (self) {
+            .high => w("&High (0.5 s)"),
+            .normal => w("&Normal (1 s)"),
+            .low => w("&Low (4 s)"),
+            .paused => w("&Pause automatic refresh"),
+        };
+    }
+};
+
+pub const Handles = struct {
+    refresh: c.HMENU = null,
+    view: c.HMENU = null,
+};
+
+pub const Command = union(enum) {
+    refresh: Refresh,
+    topmost,
+    column: usize,
+};
+
+pub fn command(id: usize) ?Command {
+    if (id == topmost_id) return .topmost;
+    if (id >= column_command + 2 and id < column_command + columns)
+        return .{ .column = id - column_command };
+    if (id >= @backingInt(Refresh.high) and id <= @backingInt(Refresh.paused))
+        return .{ .refresh = @fromBackingInt(@intCast(id)) };
+    return null;
+}
+
+pub fn attach(window: c.HWND) !Handles {
+    const bar = c.CreateMenu() orelse return error.RefreshMenu;
+    errdefer _ = c.DestroyMenu(bar);
+    const popup = c.CreatePopupMenu() orelse return error.RefreshMenu;
+    if (c.AppendMenuW(bar, c.MF_POPUP, @intFromPtr(popup), w("&Refresh")) == 0) {
+        _ = c.DestroyMenu(popup);
+        return error.RefreshMenu;
+    }
+    const first = @backingInt(Refresh.high);
+    const last = @backingInt(Refresh.paused);
+    for (first..last + 1) |id| {
+        const mode: Refresh = @fromBackingInt(@intCast(id));
+        if (c.AppendMenuW(popup, c.MF_STRING, id, mode.caption()) == 0) return error.RefreshMenu;
+    }
+    const display = c.CreatePopupMenu() orelse return error.ViewMenu;
+    if (c.AppendMenuW(bar, c.MF_POPUP, @intFromPtr(display), w("&View")) == 0) {
+        _ = c.DestroyMenu(display);
+        return error.ViewMenu;
+    }
+    if (c.AppendMenuW(display, c.MF_STRING, topmost_id, w("Always on &top")) == 0 or
+        c.AppendMenuW(display, c.MF_SEPARATOR, 0, null) == 0) return error.ViewMenu;
+    inline for (.{ "CPU column", "Working set column", "Threads column", "Private commit column" }, 2..) |title, index| {
+        if (c.AppendMenuW(display, c.MF_STRING | c.MF_CHECKED, column_command + index, w(title)) == 0)
+            return error.ViewMenu;
+    }
+    if (c.SetMenu(window, bar) == 0) return error.RefreshMenu;
+    // The attached bar owns both popups; Windows destroys them with the window.
+    return .{ .refresh = popup, .view = display };
+}
+
+pub const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal };
+
+pub fn createProcessMenu(has_identity: bool) ?c.HMENU {
+    const menu = c.CreatePopupMenu() orelse return null;
+    const detail_flags: c.UINT = if (has_identity) c.MF_STRING else c.MF_STRING | c.MF_GRAYED;
+    if (c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.details), w("&Details")) == 0 or
+        c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_pid), w("Copy &PID")) == 0 or
+        c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_name), w("Copy &name")) == 0 or
+        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.services), w("Go to &services")) == 0 or
+        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.reveal), w("Open file &location")) == 0)
+    {
+        _ = c.DestroyMenu(menu);
+        return null;
+    }
+    return menu;
+}
+
+test "main menu IDs select only view controls and don't overlap native toolbar IDs" {
+    try std.testing.expectEqual(Command{ .refresh = .paused }, command(203).?);
+    try std.testing.expectEqual(Command.topmost, command(topmost_id).?);
+    try std.testing.expectEqual(Command{ .column = 2 }, command(column_command + 2).?);
+    try std.testing.expectEqual(Command{ .column = 5 }, command(column_command + 5).?);
+    for ([_]usize{ 0, 104, 135, 199, 204, 219, 230, 231, 236 }) |id| {
+        try std.testing.expect(command(id) == null);
+    }
+}
