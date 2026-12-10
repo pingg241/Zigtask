@@ -1982,15 +1982,21 @@ fn showProcessDetails(row: *const sampler.Row) void {
     );
     var runtime_buf: [224]u16 = undefined;
     const runtime = if (live) |d| processRuntimeText(d, &runtime_buf) else w("");
+    var scheduling_buf: [544]u16 = undefined;
+    const scheduling = if (live) |d| processSchedulingText(d, &scheduling_buf) else w("");
     var file_buf: [64]u16 = undefined;
-    const observed = if (live) |d| if (d.image) |path_text| file_version.read(alloc, path[0..path_text.len :0]) else null else null;
-    const version = if (observed) |v|
-        win.decimal("File version (on disk)  {d}.{d}.{d}.{d}\r\n", .{ v[0], v[1], v[2], v[3] }, &file_buf)
-    else
-        w("File version (on disk)  --\r\n");
+    const observed = if (live) |d| if (d.image) |path_text| file_version.readMetadata(alloc, path[0..path_text.len :0]) else null else null;
+    const version = if (observed) |m| blk: {
+        const v = m.version;
+        break :blk win.decimal("File version (on disk)  {d}.{d}.{d}.{d}\r\n", .{ v[0], v[1], v[2], v[3] }, &file_buf);
+    } else w("File version (on disk)  --\r\n");
+    const description = if (observed) |*m| m.description.get() else w("");
+    const product = if (observed) |*m| m.product.get() else w("");
     const package = packageLabel(if (live) |d| d.package else .unavailable);
     const text = std.mem.concatWithSentinel(alloc, u16, &.{
-        name(row), fields, stats, runtime, version, w("Windows package  "), package, w("\r\n\r\nImage path\r\n"), image,
+        name(row),                                                                fields,      stats,                                         runtime,                                                           scheduling, version,
+        if (description.len > 0) w("File description (unverified)  ") else w(""), description, if (description.len > 0) w("\r\n") else w(""), if (product.len > 0) w("Product label (unverified)  ") else w(""), product,    if (product.len > 0) w("\r\n") else w(""),
+        w("Windows package  "),                                                   package,     w("\r\n\r\nImage path\r\n"),                   image,
     }, 0) catch return;
     defer alloc.free(text);
     showReadOnlyDetails(w("Process details"), text);
@@ -2045,6 +2051,51 @@ fn machineOrder(architecture: ?sampler.Architecture) ?u32 {
 
 fn optionalBool(value: ?bool) ?u8 {
     return if (value) |known| @intFromBool(known) else null;
+}
+
+fn memoryPriorityName(priority: ?u32) []const u8 {
+    return switch (priority orelse return "--") {
+        1 => "Very low",
+        2 => "Low",
+        3 => "Medium",
+        4 => "Below normal",
+        5 => "Normal",
+        else => "Unrecognized",
+    };
+}
+
+fn processSchedulingText(details: sampler.Details, out: []u16) []const u16 {
+    const line = win.decimal("Memory priority (working-set hint)  {s}\r\n", .{memoryPriorityName(details.memory_priority)}, out);
+    if (line.ptr != out.ptr) return line;
+    var used = line.len;
+    const header = w("Reported processor groups  ");
+    if (out.len - used < header.len) return line;
+    @memcpy(out[used .. used + header.len], header);
+    used += header.len;
+
+    if (details.groups) |*groups| {
+        for (groups.items(), 0..) |group, i| {
+            var buf: [16]u16 = undefined;
+            const next = win.decimal("{s}{d}", .{ if (i == 0) "" else ", ", group }, &buf);
+            if (out.len - used < next.len + 5) {
+                if (out.len - used >= 3) {
+                    @memcpy(out[used .. used + 3], w("..."));
+                    used += 3;
+                }
+                break;
+            }
+            @memcpy(out[used .. used + next.len], next);
+            used += next.len;
+        }
+    } else if (out.len - used >= 2) {
+        @memcpy(out[used .. used + 2], w("--"));
+        used += 2;
+    }
+    if (out.len - used >= 2) {
+        @memcpy(out[used .. used + 2], w("\r\n"));
+        used += 2;
+    }
+    return out[0..used];
 }
 
 fn architectureName(architecture: ?sampler.Architecture) []const u8 {
@@ -2876,6 +2927,27 @@ fn smokeColumnMenu() bool {
     return true;
 }
 
+fn smokeProcessScheduling(id: model.Identity) bool {
+    var path: [32768]u16 = undefined;
+    const live = sampler.detailsFor(id, &path, null) orelse return false;
+    if (live.image) |image| {
+        const metadata = file_version.readMetadata(alloc, path[0..image.len :0]);
+        const labels = if (metadata) |m| std.mem.eql(u16, m.description.get(), w("Zigtask native Windows task manager")) and
+            std.mem.eql(u16, m.product.get(), w("Zigtask")) else false;
+        smokeExpect(labels, "on-disk executable version labels did not match the packaged resource");
+        if (labels) smokeLog("Native process Details read its on-disk description and product labels\r\n");
+    } else smokeExpect(false, "Own process image path unavailable for file label smoke");
+    const groups = live.groups orelse return false;
+    const priority = live.memory_priority orelse return false;
+    var out: [544]u16 = undefined;
+    const formatted = processSchedulingText(live, &out);
+    if (groups.count == 0 or priority < 1 or priority > 5) return false;
+    var group_line: [64]u16 = undefined;
+    const first_group = win.decimal("Reported processor groups  {d}", .{groups.ids[0]}, &group_line);
+    return std.mem.indexOf(u16, formatted, first_group) != null and
+        std.mem.indexOf(u16, formatted, w("Memory priority (working-set hint)")) != null;
+}
+
 fn smokeProcessPlatform() bool {
     const machine = @backingInt(Column.machine);
     const raised = @backingInt(Column.elevated);
@@ -3387,6 +3459,11 @@ fn smokeCheck() void {
     const column_menu = smokeColumnMenu();
     smokeExpect(column_menu, "Native column menu anchor or optional column states were incorrect");
     if (column_menu) smokeLog("Native column picker geometry and checked menu items verified\r\n");
+    if (row) |own| {
+        const scheduling = smokeProcessScheduling(own.counters.id);
+        smokeExpect(scheduling, "Native process scheduling details could not read its groups and memory priority");
+        if (scheduling) smokeLog("Native process Details read its reported processor groups and memory priority\r\n");
+    }
     const platform_columns = smokeProcessPlatform();
     smokeExpect(platform_columns and !optionalProcessFields().architecture and !optionalProcessFields().elevated, "Optional process Architecture and Elevated columns did not match the own native process");
     if (platform_columns) smokeLog("Native optional process architecture and elevation verified with the actual process\r\n");
