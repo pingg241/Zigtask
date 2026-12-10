@@ -18,3 +18,14 @@ measurement interval identical. Capture hashes and UI configuration alongside
 the results. A summary belongs to one run, not pooled adjacent or mismatched
 runs. Do not publish any comparison before measuring all three apps on the
 same machine.
+
+## Paired snapshot sort
+
+On the dedicated diagnostic branch only, run `./ci/snapshot-sort-probe.ps1`
+on Windows using the pinned Zig compiler. The standalone probe alternates
+both code paths within each pair on one runner, 4 warm-up and 32 retained pairs.
+It measures `Snapshot.collect`, not the UI, and reports both all valid pairs
+and those with identical observed process identities. The output exposes only
+timing, counts and an inventory-equality flag, never process identities.
+The probe is not included in the app archive. Use it for internal regression
+evidence, not a comparison to Argus or Windows Task Manager.

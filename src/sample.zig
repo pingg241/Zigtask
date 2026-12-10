@@ -49,7 +49,7 @@ pub const Snapshot = struct {
         return &self.rows.items[i];
     }
 
-    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler, order: *std.ArrayList(u64), include_sessions: bool) !void {
+    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler, order: ?*std.ArrayList(u64), include_sessions: bool) !void {
         self.rows.clearRetainingCapacity();
         self.truncated = false;
         const groups = c.GetActiveProcessorGroupCount();
@@ -113,15 +113,19 @@ pub const Snapshot = struct {
             }
         }
         const collected = self.rows.items;
+        const keys = order orelse {
+            std.sort.pdq(Row, collected, {}, Row.byPid);
+            return;
+        };
         if (collected.len < 2) return;
         for (collected[0 .. collected.len - 1], collected[1..]) |*a, *b| {
             if (a.pid() > b.pid()) break;
         } else return;
-        order.ensureTotalCapacity(allocator, collected.len) catch {
+        keys.ensureTotalCapacity(allocator, collected.len) catch {
             std.sort.pdq(Row, collected, {}, Row.byPid);
             return;
         };
-        pid_order.sort(Row, collected, order.allocatedSlice(), Row.pid);
+        pid_order.sort(Row, collected, keys.allocatedSlice(), Row.pid);
     }
 };
 
