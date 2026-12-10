@@ -259,6 +259,9 @@ const App = struct {
     busy: bool = false,
     smoke: bool = false,
     observations: usize = 0,
+    smoke_deadline: u64 = 0,
+    smoke_dispatch_active: bool = false,
+    smoke_suite_started: bool = false,
     passed: bool = false,
 };
 // Keep the fixed-capacity backing buffers out of the on-disk image.
@@ -2706,6 +2709,11 @@ fn smokeAdapterDetails(table: *const devices.Table) void {
 }
 
 fn smokeCheck() void {
+    // Native dialogs and window operations can synchronously dispatch messages.
+    // Do not reset the result or start a second suite in a nested ready handler.
+    if (app.smoke_dispatch_active or app.smoke_suite_started) return;
+    app.smoke_dispatch_active = true;
+    defer app.smoke_dispatch_active = false;
     const row = snapshot().lookup(c.GetCurrentProcessId());
     const metrics = if (row) |self| self.counters.id.born != 0 and self.cpu != null and self.memory != null else false;
     const current = snapshot().memory != null and snapshot().cpu != null;
@@ -2719,7 +2727,8 @@ fn smokeCheck() void {
         .network => net_rows += 1,
     };
     const sampled_io = io.disk.first != null and io.disk.second != null and net_ok and have_disk;
-    if ((!metrics or !current or !sampled_io) and app.observations < 6) return;
+    const within_warmup_budget = c.GetTickCount64() < app.smoke_deadline;
+    if ((!metrics or !current or !sampled_io) and within_warmup_budget) return;
 
     if (!app.smoke_background_wait) {
         smokePage(apps_id, app.apps_tab);
@@ -2732,7 +2741,7 @@ fn smokeCheck() void {
         return;
     }
     if (app.smoke_background_result == null) {
-        if (app.app_capture[app.front] != .background and app.observations < 12) {
+        if (app.app_capture[app.front] != .background and within_warmup_budget) {
             request();
             return;
         }
@@ -2750,10 +2759,11 @@ fn smokeCheck() void {
         request();
         return;
     }
-    if (!app.app_rows[app.front].queried and app.observations < 16) {
+    if (!app.app_rows[app.front].queried and within_warmup_budget) {
         request();
         return;
     }
+    app.smoke_suite_started = true;
     app.passed = true;
     smokeExpect(app.smoke_background_result.?, "opt-in desktop app history failed to sample while on another page or failed to disable");
     if (app.smoke_background_result.?) smokeLog("Native opted-in app history sampled behind another page, then disabled\r\n");
@@ -3726,7 +3736,10 @@ fn run() !void {
     updateDisplayMenu();
     _ = c.ShowWindow(app.window, c.SW_SHOW);
     _ = c.UpdateWindow(app.window);
-    if (app.smoke) smokeLog("Window opened; waiting for live samples\r\n");
+    if (app.smoke) {
+        app.smoke_deadline = c.GetTickCount64() +| 12_000;
+        smokeLog("Window opened; waiting for live samples\r\n");
+    }
     _ = c.SetFocus(app.list);
     request();
     var msg: c.MSG = undefined;
