@@ -128,9 +128,12 @@ test "main menu IDs select only view controls and don't overlap native toolbar I
     try std.testing.expectEqual(Command{ .refresh = .paused }, command(203).?);
     try std.testing.expectEqual(Command.topmost, command(topmost_id).?);
     try std.testing.expectEqual(Command.remember_view, command(remember_view_id).?);
-    try std.testing.expectEqual(Command{ .column = 2 }, command(column_command + 2).?);
-    try std.testing.expectEqual(Command{ .column = 5 }, command(column_command + 5).?);
-    for ([_]usize{ 0, 104, 135, 199, 204, 219, 230, 231, 236 }) |id| {
+    for (0..Column.count) |index| {
+        const expected: ?Command = if (index < Column.fixed_count) null else .{ .column = index };
+        try std.testing.expectEqual(expected, command(column_command + index));
+    }
+    try std.testing.expectEqual(Command{ .column = @backingInt(Column.parent_pid) }, command(column_command + 6).?);
+    for ([_]usize{ 0, 104, 135, 199, 204, 219, column_command - 1, column_command + Column.count }) |id| {
         try std.testing.expect(command(id) == null);
     }
 }
