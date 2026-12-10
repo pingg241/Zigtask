@@ -200,6 +200,7 @@ const App = struct {
     app_capture: [2]app_model.Capture = .{ .off, .off },
     smoke_apps_explicit: std.atomic.Value(bool) = .init(false),
     smoke_background_wait: bool = false,
+    smoke_background_result: ?bool = null,
     app_rows: [2]app_model.Table = .{ .{}, .{} },
     services_filter: c.HWND = null,
     service_index: [service_model.Table.limit]u16 = undefined,
@@ -2666,22 +2667,32 @@ fn smokeCheck() void {
         request();
         return;
     }
-    if (app.app_capture[app.front] != .background and app.observations < 12) {
+    if (app.smoke_background_result == null) {
+        if (app.app_capture[app.front] != .background and app.observations < 12) {
+            request();
+            return;
+        }
+        const background_ok = app.page == .processes and app.app_capture[app.front] == .background and
+            app.app_rows[app.front].queried and !app.app_rows[app.front].unavailable and app.app_rows[app.front].count != 0;
+        smokePage(apps_id, app.apps_tab);
+        _ = c.SendMessageW(app.app_background_button, c.BM_SETCHECK, c.BST_UNCHECKED, 0);
+        smokePage(app_background_id, app.app_background_button);
+        const background_off = !app.app_background.load(.acquire);
+        app.smoke_apps_explicit.store(false, .release);
+        smokePage(processes_id, app.processes_tab);
+        app.smoke_background_result = background_ok and background_off;
+        // Page changes have queued a worker request. Let it finish before the
+        // independent paused-refresh case asserts its idle precondition.
         request();
         return;
     }
-    const background_ok = app.page == .processes and app.app_capture[app.front] == .background and
-        app.app_rows[app.front].queried and !app.app_rows[app.front].unavailable and app.app_rows[app.front].count != 0;
-    smokePage(apps_id, app.apps_tab);
-    _ = c.SendMessageW(app.app_background_button, c.BM_SETCHECK, c.BST_UNCHECKED, 0);
-    smokePage(app_background_id, app.app_background_button);
-    const background_off = !app.app_background.load(.acquire);
-    app.smoke_apps_explicit.store(false, .release);
-    smokePage(processes_id, app.processes_tab);
-
+    if (!app.app_rows[app.front].queried and app.observations < 16) {
+        request();
+        return;
+    }
     app.passed = true;
-    smokeExpect(background_ok and background_off, "opt-in desktop app history failed to sample while on another page or failed to disable");
-    if (background_ok and background_off) smokeLog("Native opted-in app history sampled behind another page, then disabled\r\n");
+    smokeExpect(app.smoke_background_result.?, "opt-in desktop app history failed to sample while on another page or failed to disable");
+    if (app.smoke_background_result.?) smokeLog("Native opted-in app history sampled behind another page, then disabled\r\n");
     var names_match = app.accessibility != null;
     for (accessibleLabels()) |label| names_match = c.zt_accessible_name_matches(label.window, label.caption.ptr) != 0 and names_match;
     smokeExpect(names_match, "native accessibility client did not read the expected control names");
