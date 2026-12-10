@@ -2504,8 +2504,8 @@ fn shortcut(msg: *const c.MSG) bool {
 
 pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, command: [*:0]u16, _: c_int) c_int {
     const mode = launch.mode(alloc, std.mem.span(command)) catch return 1;
-    if (mode == .disposable_child) {
-        c.Sleep(15_000);
+    if (mode == .disposable_child or mode == .benchmark_idle) {
+        c.Sleep(if (mode == .benchmark_idle) 60_000 else 15_000);
         return 0;
     }
     initApp();

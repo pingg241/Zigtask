@@ -102,6 +102,37 @@ jobs:
         if: ${{ !cancelled() && matrix.suite == 'history' }}
         run: ./ci/benchmark.ps1
 
+  stress_probe:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'dot/stress-probe'
+    needs: [executable]
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-x64-50ca3194c9ef09d71953928c9418a24b99095f6a
+          run-id: 48465580837
+          github-token: ${{ github.token }}
+          path: own-baseline
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-x64-${{ github.sha }}
+          path: own-candidate
+      - name: Compare the verified #24 baseline and newest candidate
+        run: ./ci/hosted-process-stress.ps1 -Baseline ./own-baseline -Candidate ./own-candidate -Output ./own-ab
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: Zigtask-stress-ab-${{ github.sha }}
+          path: own-ab/
+          if-no-files-found: ignore
+
   release_contract:
     runs-on: ubuntu-latest
     timeout-minutes: 5
