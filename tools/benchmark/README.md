@@ -18,3 +18,32 @@ measurement interval identical. Capture hashes and UI configuration alongside
 the results. A summary belongs to one run, not pooled adjacent or mismatched
 runs. Do not publish any comparison before measuring all three apps on the
 same machine.
+
+## Matched three-tool report
+
+For each run, add `-RecordImageSha` to the collector. It hashes the on-disk
+image for the selected PID before and after collection and stores only the
+hash, not the executable path. Run each tool alone, restart it between trials,
+and write one manifest per matched scenario in the directory above the CSVs:
+
+```json
+{
+  "scenario": "Native Processes view, 1 Hz, 900x600 client, 100% DPI, balanced power, user",
+  "same_desktop_and_settings": true,
+  "trials": [
+    {"order":["zigtask","taskmgr","argus"],"runs":{"zigtask":"zt1.csv","taskmgr":"tm1.csv","argus":"ag1.csv"}},
+    {"order":["taskmgr","argus","zigtask"],"runs":{"zigtask":"zt2.csv","taskmgr":"tm2.csv","argus":"ag2.csv"}},
+    {"order":["argus","zigtask","taskmgr"],"runs":{"zigtask":"zt3.csv","taskmgr":"tm3.csv","argus":"ag3.csv"}},
+    {"order":["argus","taskmgr","zigtask"],"runs":{"zigtask":"zt4.csv","taskmgr":"tm4.csv","argus":"ag4.csv"}},
+    {"order":["taskmgr","zigtask","argus"],"runs":{"zigtask":"zt5.csv","taskmgr":"tm5.csv","argus":"ag5.csv"}}
+  ]
+}
+```
+
+Use the actual order and settings, not the example values. Then run
+`python tools/benchmark/compare_desktop.py .\captures\processes.json`. The
+report checks sampling settings, stable executable hashes per tool, distinct
+runs, rotation, sample coverage and comparable observed system process counts.
+It reports medians of the per-run statistics, plus paired deltas and their
+ranges. It measures one PID per tool; it does not attribute helpers, prove
+equivalent privilege or foreground state, or measure visual latency.

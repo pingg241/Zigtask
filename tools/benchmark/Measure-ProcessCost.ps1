@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)] [string] $Label,
     [ValidateRange(0, 600)] [int] $WarmupSeconds = 60,
     [ValidateRange(2, 3600)] [int] $DurationSeconds = 300,
-    [ValidateRange(250, 10000)] [int] $IntervalMs = 1000
+    [ValidateRange(250, 10000)] [int] $IntervalMs = 1000,
+    [switch] $RecordImageSha
 )
 $ErrorActionPreference = 'Stop'
 $csv = "$OutputPrefix.csv"
@@ -30,7 +31,18 @@ $os = Get-CimInstance Win32_OperatingSystem
 $hostInfo = Get-CimInstance Win32_ComputerSystem
 $cores = [int]$hostInfo.NumberOfLogicalProcessors
 if ($cores -le 0) { throw 'Cannot identify system-wide logical processor count.' }
+function ImageIdentity([long] $expectedStart) {
+    $p = Get-Process -Id $TargetPid
+    try {
+        if ($p.StartTime.ToUniversalTime().Ticks -ne $expectedStart) { throw 'Target identity changed before image hashing.' }
+        $path = $p.MainModule.FileName
+        if ($path -notmatch '^[A-Za-z]:') { throw 'Image hashing requires a readable local executable.' }
+        return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    } finally { $p.Dispose() }
+}
+
 $initial = Observe
+$imageSha = if ($RecordImageSha) { ImageIdentity $initial.start } else { $null }
 $processesBefore = @(Get-Process).Count
 if ($WarmupSeconds) { Start-Sleep -Seconds $WarmupSeconds }
 $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -63,6 +75,7 @@ for ($deadline = $IntervalMs; $deadline -le $limit; ) {
     # Anchor to planned times without creating catch-up bursts after a delay.
     $deadline = [Math]::Max($deadline + $IntervalMs, ([Math]::Floor($now / $IntervalMs) + 1) * $IntervalMs)
 }
+if ($RecordImageSha -and (ImageIdentity $initial.start) -ne $imageSha) { throw 'The executable on disk changed during sampling.' }
 if ($observations.Count -lt 2) { throw 'Need two or more samples. Increase the duration.' }
 
 [ordered]@{
@@ -77,5 +90,6 @@ if ($observations.Count -lt 2) { throw 'Need two or more samples. Increase the d
     total_processes_before = $processesBefore
     total_processes_after = @(Get-Process).Count
     samples = $observations.Count
+    image_sha256 = $imageSha
 } | ConvertTo-Json | Set-Content -LiteralPath $metadata -Encoding UTF8
 $observations | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
