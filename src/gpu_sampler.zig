@@ -31,6 +31,8 @@ pub const Sampler = struct {
         if (detail) |out| {
             out.count = 0;
             out.truncated = false;
+            out.memory.count = 0;
+            out.memory.truncated = false;
         }
         const now = c.GetTickCount64();
         if (self.query == null and (now < self.retry_ms or !self.open())) {
@@ -44,8 +46,10 @@ pub const Sampler = struct {
         const usage = if (self.primed) self.busiest(allocator) else null;
         if (usage != null) if (detail) |out| self.engines.writeTable(out);
         self.primed = true;
-        const dedicated = self.memory(allocator, self.dedicated);
-        const shared = self.memory(allocator, self.shared);
+        const adapter_detail: ?*model.AdapterTable = if (detail) |out| &out.memory else null;
+        const dedicated = self.memory(allocator, self.dedicated, adapter_detail, .dedicated);
+        const shared = self.memory(allocator, self.shared, adapter_detail, .shared);
+        if (adapter_detail) |out| out.sort();
         return .{ .usage = usage, .dedicated = dedicated, .shared = shared };
     }
 
@@ -68,15 +72,17 @@ pub const Sampler = struct {
         return self.engines.busiest(null);
     }
 
-    fn memory(self: *Sampler, allocator: std.mem.Allocator, counter: c.PDH_HCOUNTER) ?u64 {
+    fn memory(self: *Sampler, allocator: std.mem.Allocator, counter: c.PDH_HCOUNTER, detail: ?*model.AdapterTable, comptime kind: model.MemoryKind) ?u64 {
         var total: ?u64 = null;
+        var complete = true;
         for (self.scratch.get(allocator, counter, c.PDH_FMT_LARGE) orelse return null) |*item| {
             const name = self.scratch.name(item) orelse continue;
-            if (model.adapterInstance(name) == null) continue;
-            const bytes = pdh.integer(item.FmtValue) orelse return null;
-            total = (total orelse 0) +| bytes;
+            const key = model.adapterInstance(name) orelse continue;
+            const bytes = pdh.integer(item.FmtValue);
+            if (detail) |out| out.set(key, kind, bytes);
+            if (bytes) |v| total = (total orelse 0) +| v else complete = false;
         }
-        return total;
+        return if (complete) total else null;
     }
 
     fn close(self: *Sampler) void {
