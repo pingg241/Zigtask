@@ -107,7 +107,7 @@ const Page = enum { processes, performance, devices, users, startup, services, a
 const graph_class = w("ZigtaskPerformance");
 const DeviceKey = union(enum) { disk: u32, adapter: u64 };
 const AdapterReading = struct { v4: [16]u16 = undefined, v6: [46]u16 = undefined };
-const DeviceReading = union(enum) { disk: ?disk_metadata.Reading, adapter: ?AdapterReading };
+const DeviceReading = union(enum) { disk: disk_metadata.Details, adapter: ?AdapterReading };
 const view_prefs = @import("view_prefs.zig");
 const PrefsStore = @import("view_prefs_store.zig").Store;
 const Column = view.Column;
@@ -575,7 +575,7 @@ fn worker() void {
             if (core_reader.query != null) core_reader.close();
         }
         app.device_result = if (app.device_work) |key| switch (key) {
-            .disk => |number| .{ .disk = disk_metadata.query(number) },
+            .disk => |number| .{ .disk = disk_metadata.details(number) },
             .adapter => |luid| .{ .adapter = queryAdapter(luid) },
         } else null;
         if (app.gpu_info_work) app.gpu_info_rows.read();
@@ -1098,11 +1098,26 @@ fn updateReadOnlyList(list: c.HWND, count: usize) void {
     _ = c.InvalidateRect(list, null, 0);
 }
 
-fn diskDetailsText(number: u32, reading: ?disk_metadata.Reading, out: []u16) [:0]const u16 {
-    const info = reading orelse return win.decimal("Disk {d}: metadata unavailable.", .{number}, out);
+fn smokeMountedDrives() void {
+    var caption: [180]u16 = undefined;
+    const formatted = diskDetailsText(14, .{
+        .geometry = .{ .bytes = 2 * (1 << 30) + (1 << 29), .sector_bytes = 4096 },
+        .letters = .{ .matched = 4, .complete = true },
+    }, &caption);
+    smokeExpect(std.mem.eql(u16, formatted, w("Disk 14: 2.5 GiB  |  4096 B/sector  |  Drives: C:")), "disk metadata or mounted-letter caption was incorrect");
+    if (disk_metadata.systemMountProof()) |same| {
+        smokeExpect(same, "native system mount did not map to the reported disk extent");
+        if (same) smokeLog("Native system drive letter matched a real mounted volume disk extent\r\n");
+    } else smokeLog("System volume extent unavailable; unknown and partial mounted-letter states verified in model tests\r\n");
+}
+
+fn diskDetailsText(number: u32, reading: disk_metadata.Details, out: []u16) [:0]const u16 {
     const gib = 1 << 30;
-    return win.decimal("Disk {d}: {d}.{d} GiB  |  {d} B/sector", .{
-        number, info.bytes / gib, info.bytes % gib * 10 / gib, info.sector_bytes,
+    var drives: [80]u8 = undefined;
+    const letters = reading.letters.fmt(&drives);
+    const info = reading.geometry orelse return win.decimal("Disk {d}: size unavailable  |  Drives: {s}", .{ number, letters }, out);
+    return win.decimal("Disk {d}: {d}.{d} GiB  |  {d} B/sector  |  Drives: {s}", .{
+        number, info.bytes / gib, info.bytes % gib * 10 / gib, info.sector_bytes, letters,
     }, out);
 }
 
@@ -1150,7 +1165,7 @@ fn requestDeviceDetails() void {
 fn updateDevices() void {
     const table = &app.device_rows[app.front];
     updateReadOnlyList(app.device_list, table.count);
-    var details: [96]u16 = undefined;
+    var details: [180]u16 = undefined;
     const message = if (app.device_pending != null)
         w("Reading the selected device metadata...")
     else if (app.device_details) |result|
@@ -4267,9 +4282,7 @@ fn smokeCheck() void {
         _ = c.RedrawWindow(app.device_graph, null, null, c.RDW_INVALIDATE | c.RDW_UPDATENOW);
         smokeExpect(app.device_graph_painted, "device history graph did not receive WM_PAINT");
     }
-    var disk_caption: [96]u16 = undefined;
-    const formatting = diskDetailsText(14, .{ .bytes = 2 * (1 << 30) + (1 << 29), .sector_bytes = 4096 }, &disk_caption);
-    smokeExpect(std.mem.eql(u16, formatting, w("Disk 14: 2.5 GiB  |  4096 B/sector")), "disk metadata caption did not retain exact disk and sector values");
+    smokeMountedDrives();
     for (table.items(), 0..) |entry, index| {
         if (entry.kind != .disk) continue;
         setInventorySelection(app.device_list, table.count, index);
