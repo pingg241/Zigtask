@@ -14,12 +14,17 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
     const key_wide = std.unicode.utf8ToUtf16LeAllocZ(allocator, key) catch return 1;
     defer allocator.free(key_wide);
     const action = args.next() orelse return 2;
-    const should_start = std.mem.eql(u8, action, "start");
-    if (!should_start and !std.mem.eql(u8, action, "refuse")) return 2;
+    const mode: services.ControlAction = if (std.mem.eql(u8, action, "start") or std.mem.eql(u8, action, "refuse"))
+        .start
+    else if (std.mem.eql(u8, action, "stop") or std.mem.eql(u8, action, "refuse-stop"))
+        .stop
+    else
+        return 2;
+    const should_apply = !std.mem.startsWith(u8, action, "refuse");
     if (args.skip()) return 2;
-    var plan = services.StartPlan.prepare(key_wide) catch |err| return if (!should_start and (err == error.InvalidService or err == error.NotEligible)) 0 else 3;
+    var plan = services.ControlPlan.prepare(key_wide, mode) catch |err| return if (!should_apply and (err == error.InvalidService or err == error.NotEligible)) 0 else 3;
     defer plan.deinit();
-    if (!should_start) return 4;
+    if (!should_apply) return 4;
     plan.run() catch return 5;
     return 0;
 }
