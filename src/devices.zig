@@ -8,6 +8,8 @@ pub const Row = struct {
     id: u64,
     label: [128:0]u16 = std.mem.zeroes([128:0]u16),
     speed: rates.Pair,
+    active_tenths: ?u16 = null,
+    response_us: ?u64 = null,
 
     pub fn init(kind: Kind, id: u64, label: []const u16, speed: rates.Pair) Row {
         var self: Row = .{ .kind = kind, .id = id, .speed = speed };
@@ -31,6 +33,19 @@ pub fn diskId(name: []const u16) ?u32 {
         result = std.math.add(u32, result, ch - '0') catch return null;
     }
     return if (name.len > 0) result else null;
+}
+
+pub const DiskMetric = enum { idle_percent, transfer_seconds };
+
+pub fn activeTenths(idle: f64) ?u16 {
+    if (!std.math.isFinite(idle) or idle < 0 or idle > 100) return null;
+    return @intFromFloat(@round((100 - idle) * 10));
+}
+
+pub fn responseMicros(seconds: f64) ?u64 {
+    const micros = seconds * std.time.us_per_s;
+    if (!std.math.isFinite(micros) or micros < 0 or micros >= 0x1p64) return null;
+    return @intFromFloat(@round(micros));
 }
 
 pub const Table = struct {
@@ -57,6 +72,17 @@ pub const Table = struct {
             }
         }
         self.add(Row.init(.disk, id, label, if (write) .{ .second = speed } else .{ .first = speed }));
+    }
+
+    pub fn setDiskMetric(self: *Table, id: u32, metric: DiskMetric, value: f64) void {
+        for (self.rows[0..self.count]) |*row| {
+            if (row.kind != .disk or row.id != id) continue;
+            switch (metric) {
+                .idle_percent => row.active_tenths = activeTenths(value),
+                .transfer_seconds => row.response_us = responseMicros(value),
+            }
+            return;
+        }
     }
 
     pub fn items(self: *const Table) []const Row {
@@ -116,4 +142,21 @@ test "device disk join combines directions by numeric instance and excludes tota
     table.addDisk(3, wide("3 X:"), false, 42);
     try std.testing.expectEqual(@as(usize, 2), table.items().len);
     try std.testing.expectEqual(rates.Pair{ .first = 42, .second = 0 }, table.items()[1].speed);
+}
+
+test "disk activity and transfer latency don't overwrite throughput or network rows" {
+    var table: Table = .{};
+    table.add(Row.init(.network, 7, &.{'n'}, .{ .first = 1024 }));
+    table.add(Row.init(.disk, 7, &.{'d'}, .{ .second = 2048 }));
+    table.setDiskMetric(7, .idle_percent, 87.5);
+    table.setDiskMetric(7, .transfer_seconds, 0.002375);
+    try std.testing.expectEqual(@as(?u16, 125), table.items()[1].active_tenths);
+    try std.testing.expectEqual(@as(?u64, 2375), table.items()[1].response_us);
+    try std.testing.expectEqual(@as(?u64, 2048), table.items()[1].speed.second);
+    try std.testing.expectEqual(@as(?u64, null), table.items()[0].response_us);
+    try std.testing.expectEqual(@as(?u16, 0), activeTenths(100));
+    try std.testing.expectEqual(@as(?u64, 0), responseMicros(0));
+    try std.testing.expect(activeTenths(100.01) == null);
+    try std.testing.expect(responseMicros(std.math.inf(f64)) == null);
+    try std.testing.expect(responseMicros(0x1p64) == null);
 }

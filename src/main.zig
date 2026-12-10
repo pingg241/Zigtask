@@ -188,6 +188,7 @@ const App = struct {
     gpu_list: c.HWND = null,
     gpu_summary: c.HWND = null,
     wants_gpu: std.atomic.Value(bool) = .init(false),
+    wants_disk_detail: std.atomic.Value(bool) = .init(false),
     gpu_rows: [2]gpu_model.Table = .{ .{}, .{} },
     wants_cores: std.atomic.Value(bool) = .init(false),
     core_rows: [2]core_model.Table = .{ .{}, .{} },
@@ -246,7 +247,7 @@ fn worker() void {
         const gp = &app.gpu_rows[app.front ^ 1];
         const include_gpu = app.smoke or app.wants_gpu.load(.acquire);
         if (!include_gpu) gp.count = 0;
-        app.io[app.front ^ 1] = collector.collect(alloc, &app.device_rows[app.front ^ 1], if (include_gpu) gp else null);
+        app.io[app.front ^ 1] = collector.collect(alloc, &app.device_rows[app.front ^ 1], if (include_gpu) gp else null, app.smoke or app.wants_disk_detail.load(.acquire));
         app.memory_readings[app.front ^ 1] = if (app.smoke or app.wants_performance.load(.acquire))
             sampleSystemMemory()
         else
@@ -486,7 +487,7 @@ fn controls() !void {
     app.users_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130 }, 4);
     app.device_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
-    app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send" }, .{ 280, 115, 160, 160 }, 2);
+    app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send", "Active %", "Avg response ms" }, .{ 220, 88, 120, 116, 87, 128 }, 2);
     app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
     app.device_graph = try child(graph_class, w("Selected device throughput history"), 0, 0);
     app.system = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
@@ -532,6 +533,7 @@ fn switchPage(page: Page) void {
     app.wants_net.store(page == .endpoints, .release);
     app.wants_cores.store(page == .cores, .release);
     app.wants_gpu.store(page == .gpu_engines, .release);
+    app.wants_disk_detail.store(page == .devices, .release);
     for ([_]c.HWND{ app.label, app.edit, app.list, app.detail, app.tree_toggle }) |h|
         _ = c.ShowWindow(h, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.system, app.memory_summary, app.graph }) |h|
@@ -573,6 +575,7 @@ fn switchPage(page: Page) void {
         .devices => {
             _ = c.SetFocus(app.device_list);
             updateDevices();
+            request();
         },
         .users => {
             _ = c.SetFocus(app.users_list);
@@ -987,6 +990,8 @@ fn deviceCell(row: *const devices.Row, column: i32, text: []u16) []const u16 {
         0 => if (row.label[0] != 0) row.name() else w("(unnamed)"),
         1 => if (row.kind == .disk) w("Physical disk") else w("Network"),
         2, 3 => win.decimal("{s}", .{rates.format(if (column == 2) row.speed.first else row.speed.second, &buf)}, text),
+        4 => if (row.active_tenths) |v| win.decimal("{d}.{d}", .{ v / 10, v % 10 }, text) else w("--"),
+        5 => if (row.response_us) |us| win.decimal("{d}.{d:0>3}", .{ us / 1000, us % 1000 }, text) else w("--"),
         else => w(""),
     };
 }
@@ -1735,6 +1740,19 @@ fn smokeCheck() void {
         smokeExpect(v <= 1000, "GPU usage is outside its range");
     } else smokeLog("GPU counters unavailable on this runner; actual GPU load comparison not exercised\r\n");
     smokeExpect(have_disk, "physical disk wildcard returned no complete per-device rates");
+    var disk_activity = false;
+    var disk_latency = false;
+    for (table.items()) |*entry| {
+        if (entry.active_tenths) |v| {
+            smokeExpect(entry.kind == .disk and v <= 1000, "invalid per-disk active-time data");
+            disk_activity = true;
+        }
+        if (entry.response_us != null) {
+            smokeExpect(entry.kind == .disk, "disk latency present on wrong device type");
+            disk_latency = true;
+        }
+    }
+    if (disk_activity and disk_latency) smokeLog("Live per-disk active time and average response sampled\r\n") else smokeLog("Disk activity or latency unavailable on this runner\r\n");
     if (io.adapters) |n| smokeExpect(table.truncated or net_rows == n, "adapter count disagrees with the device snapshot");
     smokeExpect(c.SendMessageW(app.device_list, c.LVM_GETITEMCOUNT, 0, 0) == table.count, "device list count");
     if (table.count > 0) {
@@ -1972,7 +1990,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
-            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list, app.file_list, app.cores_list, app.gpu_list }, [_]usize{ process_column_count, 4, 8, 3, 4, 8, 5, 3, 3, 5 }) |list, cols| {
+            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list, app.file_list, app.cores_list, app.gpu_list }, [_]usize{ process_column_count, 6, 8, 3, 4, 8, 5, 3, 3, 5 }) |list, cols| {
                 for (0..cols) |i| {
                     const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
                     _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(app.dpi), @intCast(old)));

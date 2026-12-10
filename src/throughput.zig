@@ -18,22 +18,26 @@ pub const Reading = struct {
 // Only the sampling worker owns these handles and baselines.
 pub const Sampler = struct {
     disk: Disk = .{},
+    disk_detail: DiskDetail = .{},
     graphics: gpu.Sampler = .{},
     previous: Interfaces = .empty,
     current: Interfaces = .empty,
 
     pub fn deinit(self: *Sampler, allocator: std.mem.Allocator) void {
         self.disk.close();
+        self.disk_detail.close();
+        self.disk_detail.scratch.deinit(allocator);
         self.graphics.deinit(allocator);
         self.disk.scratch.deinit(allocator);
         self.previous.deinit(allocator);
         self.current.deinit(allocator);
     }
 
-    pub fn collect(self: *Sampler, allocator: std.mem.Allocator, rows: *devices.Table, gpu_detail: ?*gpu_model.Table) Reading {
+    pub fn collect(self: *Sampler, allocator: std.mem.Allocator, rows: *devices.Table, gpu_detail: ?*gpu_model.Table, include_disk_detail: bool) Reading {
         rows.* = .{};
         var result = self.network(allocator, rows);
         result.disk = self.disk.read(allocator, rows);
+        if (include_disk_detail) self.disk_detail.fill(allocator, rows) else self.disk_detail.close();
         result.graphics = self.graphics.read(allocator, gpu_detail);
         rows.sort();
         return result;
@@ -73,6 +77,55 @@ pub const Sampler = struct {
 };
 
 const Interfaces = std.AutoHashMapUnmanaged(u64, rates.Baseline);
+
+const DiskDetail = struct {
+    query: c.PDH_HQUERY = null,
+    idle: c.PDH_HCOUNTER = null,
+    response: c.PDH_HCOUNTER = null,
+    scratch: pdh.Array = .{},
+    primed: bool = false,
+    retry_ms: u64 = 0,
+
+    fn close(self: *DiskDetail) void {
+        if (self.query != null) _ = c.PdhCloseQuery(self.query);
+        self.query = null;
+        self.idle = null;
+        self.response = null;
+        self.primed = false;
+    }
+
+    fn connect(self: *DiskDetail) bool {
+        if (c.PdhOpenQueryW(null, 0, &self.query) != 0) return false;
+        _ = c.PdhAddEnglishCounterW(self.query, w("\\PhysicalDisk(*)\\% Idle Time"), 0, &self.idle);
+        _ = c.PdhAddEnglishCounterW(self.query, w("\\PhysicalDisk(*)\\Avg. Disk sec/Transfer"), 0, &self.response);
+        return self.idle != null or self.response != null;
+    }
+
+    fn fill(self: *DiskDetail, allocator: std.mem.Allocator, table: *devices.Table) void {
+        const now = c.GetTickCount64();
+        if (self.query == null and now < self.retry_ms) return;
+        if ((self.query == null and !self.connect()) or c.PdhCollectQueryData(self.query) != 0) {
+            self.close();
+            self.retry_ms = now +| 30000;
+            return;
+        }
+        if (!self.primed) {
+            self.primed = true;
+            return;
+        }
+        self.apply(allocator, table, self.idle, .idle_percent);
+        self.apply(allocator, table, self.response, .transfer_seconds);
+    }
+
+    fn apply(self: *DiskDetail, allocator: std.mem.Allocator, table: *devices.Table, counter: c.PDH_HCOUNTER, metric: devices.DiskMetric) void {
+        for (self.scratch.get(allocator, counter, c.PDH_FMT_DOUBLE | c.PDH_FMT_NOCAP100) orelse return) |*item| {
+            const name = self.scratch.name(item) orelse continue;
+            const id = devices.diskId(name) orelse continue;
+            const value = pdh.floating(item.FmtValue) orelse continue;
+            table.setDiskMetric(id, metric, value);
+        }
+    }
+};
 
 const Disk = struct {
     query: c.PDH_HQUERY = null,
