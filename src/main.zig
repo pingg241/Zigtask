@@ -26,6 +26,7 @@ const endpoint_model = @import("endpoint_model.zig");
 const endpoints = @import("endpoints.zig");
 const file_usage_model = @import("file_usage_model.zig");
 const file_usage = @import("file_usage.zig");
+const task_launcher = @import("task_launcher.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const list_id = 101;
@@ -51,6 +52,7 @@ const file_id = 119;
 const file_list_id = 120;
 const file_edit_id = 121;
 const file_inspect_id = 122;
+const run_task_id = 123;
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage };
 const graph_class = w("ZigtaskPerformance");
 const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
@@ -61,6 +63,7 @@ const App = struct {
     edit: c.HWND = null,
     label: c.HWND = null,
     summary: c.HWND = null,
+    run_task: c.HWND = null,
     detail: c.HWND = null,
     end_task: c.HWND = null,
     allow_end_task: bool = false,
@@ -259,7 +262,8 @@ fn layout() void {
     const width = r.right;
     const gap = px(12);
     const body_width = width - 2 * gap;
-    move(app.summary, gap, gap, body_width, px(25));
+    move(app.summary, gap, gap, body_width - px(111), px(25));
+    move(app.run_task, width - px(116), gap, px(104), px(28));
 
     var navigation = view_layout.Navigation.init(width, gap, px(42), px(37), px(8));
     const buttons = [_]c.HWND{ app.processes_tab, app.performance_tab, app.devices_tab, app.users_tab, app.startup_tab, app.services_tab, app.apps_tab, app.net_tab, app.file_tab };
@@ -300,7 +304,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail, app.end_task, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.end_task, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -308,6 +312,7 @@ fn fonts() void {
 fn controls() !void {
     @setEvalBranchQuota(3000);
     app.summary = try child(w("STATIC"), w("Sampling processes..."), c.SS_NOPREFIX, 0);
+    app.run_task = try child(w("BUTTON"), w("Run task"), c.WS_TABSTOP, run_task_id);
     app.processes_tab = try child(w("BUTTON"), w("Processes"), c.WS_TABSTOP, processes_id);
     app.performance_tab = try child(w("BUTTON"), w("Performance"), c.WS_TABSTOP, performance_id);
     app.devices_tab = try child(w("BUTTON"), w("Devices"), c.WS_TABSTOP, devices_id);
@@ -961,6 +966,24 @@ fn smokeNavigation() void {
     smokeExpect(last.top > first.top and last.right <= bounds.right, "narrow window did not keep navigation visible");
 }
 
+fn runNewTask() void {
+    var buf: [1024]u16 = undefined;
+    const path = (task_launcher.choose(app.window, &buf) catch {
+        _ = c.MessageBoxW(app.window, w("The file picker did not return a program."), w("Run task"), c.MB_OK);
+        return;
+    }) orelse return;
+    const prompt = std.mem.concatWithSentinel(alloc, u16, &.{ w("Run this program as the current user?\r\n\r\n"), path }, 0) catch return;
+    defer alloc.free(prompt);
+    if (c.MessageBoxW(app.window, prompt.ptr, w("Confirm Run task"), c.MB_YESNO | c.MB_DEFBUTTON2) != c.IDYES) return;
+    const process = task_launcher.spawn(alloc, path, false) catch {
+        _ = c.MessageBoxW(app.window, w("Could not start that local executable."), w("Run task"), c.MB_OK | c.MB_ICONWARNING);
+        return;
+    };
+    _ = c.CloseHandle(process.hThread);
+    _ = c.CloseHandle(process.hProcess);
+    request();
+}
+
 fn smokeEndTask() void {
     var path: [32768]u16 = undefined;
     const len = c.GetModuleFileNameW(null, &path, path.len);
@@ -968,17 +991,10 @@ fn smokeEndTask() void {
         smokeExpect(false, "smoke could not identify its own executable");
         return;
     }
-    const command = std.mem.concatWithSentinel(alloc, u16, &.{ w("\""), path[0..len], w("\" --disposable-child") }, 0) catch {
-        smokeExpect(false, "smoke could not allocate child command line");
+    const child_info = task_launcher.spawn(alloc, path[0..len :0], true) catch {
+        smokeExpect(false, "smoke could not start the disposable executable through the task launcher");
         return;
     };
-    defer alloc.free(command);
-    var start: c.STARTUPINFOW = .{ .cb = @sizeOf(c.STARTUPINFOW) };
-    var child_info: c.PROCESS_INFORMATION = undefined;
-    if (c.CreateProcessW(&path, command.ptr, null, null, 0, 0, null, null, &start, &child_info) == 0) {
-        smokeExpect(false, "smoke could not create disposable child");
-        return;
-    }
     defer _ = c.CloseHandle(child_info.hProcess);
     _ = c.CloseHandle(child_info.hThread);
     var created: c.FILETIME = undefined;
@@ -1265,6 +1281,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == search_id and wp >> 16 == c.EN_CHANGE and app.list != null) refreshView();
             if (id == detail_id and wp >> 16 == c.BN_CLICKED) showDetails();
             if (id == end_id and wp >> 16 == c.BN_CLICKED) confirmEndTask();
+            if (id == run_task_id and wp >> 16 == c.BN_CLICKED) runNewTask();
             if (id == processes_id and wp >> 16 == c.BN_CLICKED) switchPage(.processes);
             if (id == performance_id and wp >> 16 == c.BN_CLICKED) switchPage(.performance);
             if (id == devices_id and wp >> 16 == c.BN_CLICKED) switchPage(.devices);
@@ -1348,6 +1365,10 @@ fn shortcut(msg: *const c.MSG) bool {
                 '8' => .endpoints,
                 else => .file_usage,
             });
+        },
+        'N' => {
+            if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
+            runNewTask();
         },
         'F' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;

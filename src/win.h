@@ -28,3 +28,6 @@ int zt_visit_interfaces(void *context, ZtVisitInterface visit);
 
 /* Registry predefined handles are tagged values rather than aligned pointers. */
 LSTATUS zt_open_startup_run(int current_user, REGSAM view, HKEY *out);
+
+/* Keep the common dialog SDK struct on the C side. */
+int zt_choose_executable(HWND owner, WCHAR *out, DWORD capacity);

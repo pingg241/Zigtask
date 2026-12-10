@@ -1,4 +1,5 @@
 #include "win.h"
+#include <commdlg.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -26,4 +27,18 @@ int zt_visit_interfaces(void *context, ZtVisitInterface visit) {
 LSTATUS zt_open_startup_run(int current_user, REGSAM view, HKEY *out) {
     return RegOpenKeyExW(current_user ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE | view, out);
+}
+
+int zt_choose_executable(HWND owner, WCHAR *out, DWORD capacity) {
+    static const WCHAR filter[] = L"Windows programs (*.exe)\0*.exe\0";
+    OPENFILENAMEW dialog = {0};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = filter;
+    dialog.lpstrFile = out;
+    dialog.nMaxFile = capacity;
+    dialog.lpstrTitle = L"Select a program to run";
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
+    if (GetOpenFileNameW(&dialog)) return 1;
+    return CommDlgExtendedError() == 0 ? 0 : -1;
 }
