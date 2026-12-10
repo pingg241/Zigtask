@@ -22,6 +22,25 @@ try {
         throw 'Read-only collector did not cover the intended two-second diagnostic window'
     }
     Write-Host "PASS: read-only process cost collector ($($samples.Count) samples), elapsed window verified; not a comparison benchmark"
+    $worker = $null
+    try {
+        $exe = Join-Path $PSHOME 'pwsh.exe'
+        $worker = Start-Process -FilePath $exe -ArgumentList @('-NoLogo', '-NoProfile', '-Command', 'Start-Sleep -Seconds 20') -WindowStyle Hidden -PassThru
+        $setPrefix = Join-Path $root 'set'
+        ./tools/benchmark/Measure-ProcessCost.ps1 -TargetPid $PID -ProcessSet -AdditionalPid $worker.Id -OutputPrefix $setPrefix -Label 'Hosted owned process set' -WarmupSeconds 0 -DurationSeconds 2 -IntervalMs 500 -RecordImageSha
+        $set = Get-Content -LiteralPath "$setPrefix.meta.json" -Raw | ConvertFrom-Json
+        $expected = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($set.metric_scope -ne 'explicit-process-set' -or $set.helper_count -ne 1 -or
+            @($set.helper_image_sha256).Count -ne 1 -or $set.helper_image_sha256[0] -ne $expected -or $set.samples -lt 2) {
+            throw 'Explicit set did not verify the owned helper identity'
+        }
+        Write-Host 'PASS: explicit set sampled the owned root and helper; not a comparative benchmark'
+    } finally {
+        if ($null -ne $worker) {
+            if (!$worker.HasExited) { $worker.Kill(); $worker.WaitForExit() }
+            $worker.Dispose()
+        }
+    }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force
 }

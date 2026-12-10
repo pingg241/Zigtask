@@ -37,8 +37,12 @@ def compare(manifest, root, *, diagnostic=False):
         raise ValueError("need at least five matched trials with one run of each app")
     if manifest.get("same_desktop_and_settings") is not True:
         raise ValueError("must confirm same desktop, privilege, power, size, DPI and refresh settings")
+    scope = manifest.get("metric_scope", "root")
+    if scope not in ("root", "explicit-process-set"):
+        raise ValueError("unsupported metric_scope")
     root = root.resolve()
     timing = None
+    helpers_by_app = {}
     versions = {}
     seen = set()
     positions = {name: set() for name in APPS}
@@ -60,6 +64,19 @@ def compare(manifest, root, *, diagnostic=False):
             if not metadata_path.is_relative_to(root):
                 raise ValueError("run metadata must be below the manifest directory")
             md = json_file(metadata_path)
+            if md.get("metric_scope", "root") != scope:
+                raise ValueError("all runs must use the declared metric_scope")
+            if scope == "explicit-process-set" and not {"helper_count", "helper_image_sha256"} <= md.keys():
+                raise ValueError(f"{name}: missing selected helper identities")
+            helpers = md.get("helper_image_sha256", [])
+            count = md.get("helper_count", 0)
+            if (type(count) is not int or not 0 <= count <= 15 or not isinstance(helpers, list)
+                    or len(helpers) != count or any(not isinstance(h, str) or not SHA.fullmatch(h) for h in helpers)
+                    or (scope == "root" and count != 0)):
+                raise ValueError(f"{name}: invalid selected helper identities")
+            fingerprints = tuple(sorted(h.lower() for h in helpers))
+            if helpers_by_app.setdefault(name, fingerprints) != fingerprints:
+                raise ValueError(f"{name}: selected helper executable set changed")
             key = recorded_settings(md)
             if timing is None:
                 timing = key
@@ -118,7 +135,13 @@ def compare(manifest, root, *, diagnostic=False):
     return {
         "scenario": scenario,
         "diagnostic_only": diagnostic,
-        "scope": "one PID per tool; working sets may share memory; excludes helpers and UI latency",
+        "scope": (
+            "one PID per tool; working sets may share memory; excludes helpers and UI latency"
+            if scope == "root"
+            else "explicit stable process sets; may omit unselected or dynamic helpers and excludes UI latency"
+        ),
+        "metric_scope": scope,
+        "selected_helper_counts": {name: len(items) for name, items in helpers_by_app.items()},
         "settings": dict(zip(SETUP, timing)),
         "matched_trials": len(summaries),
         "image_sha256": versions,

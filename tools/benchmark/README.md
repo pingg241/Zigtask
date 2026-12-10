@@ -49,5 +49,16 @@ and verifies that recorded elapsed timestamps cover the stated window.
 Use `--diagnostic` only to test the tooling with shorter runs; those reports are
 marked as diagnostic and are not evidence of comparative performance.
 It reports medians of the per-run statistics, plus paired deltas and their
-ranges. It measures one PID per tool; it does not attribute helpers, prove
-equivalent privilege or foreground state, or measure visual latency.
+ranges. By default it measures one PID and excludes helpers.
+
+For known stable helpers, use `-ProcessSet -AdditionalPid 1235,1236` when
+collecting. Use `-ProcessSet` without helpers on tools with only a root, and
+set `"metric_scope": "explicit-process-set"` in the manifest for all three.
+The collector sums exactly the selected PIDs, verifies creation identities
+before and during sampling, refuses exits and hashes all selected images if
+requested. The report verifies per-tool helper executable multiplicity and
+does not share paths or process identifiers. Do not compare a single PID to
+an aggregate. Record how you chose the helper roles. Unselected, shared,
+reparented or newly spawned helpers are not automatically attributed;
+working sets can share pages. Neither mode proves equivalent privilege or
+foreground state, or measures visual latency.

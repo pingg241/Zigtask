@@ -5,9 +5,16 @@ param(
     [ValidateRange(0, 600)] [int] $WarmupSeconds = 60,
     [ValidateRange(2, 3600)] [int] $DurationSeconds = 300,
     [ValidateRange(250, 10000)] [int] $IntervalMs = 1000,
-    [switch] $RecordImageSha
+    [switch] $RecordImageSha,
+    [switch] $ProcessSet,
+    [ValidateRange(1, 2147483647)] [int[]] $AdditionalPid = @()
 )
 $ErrorActionPreference = 'Stop'
+if (!$ProcessSet -and $AdditionalPid.Count -ne 0) { throw '-AdditionalPid requires -ProcessSet.' }
+$targetIds = @($TargetPid) + @($AdditionalPid)
+if ($targetIds.Count -gt 16 -or @($targetIds | Sort-Object -Unique).Count -ne $targetIds.Count) {
+    throw 'Provide at most 16 distinct selected process IDs including the root.'
+}
 $csv = "$OutputPrefix.csv"
 $metadata = "$OutputPrefix.meta.json"
 if ((Test-Path -LiteralPath $csv) -or (Test-Path -LiteralPath $metadata)) {
@@ -15,24 +22,45 @@ if ((Test-Path -LiteralPath $csv) -or (Test-Path -LiteralPath $metadata)) {
 }
 
 function Observe {
-    $proc = Get-Process -Id $TargetPid
+    $procs = @(Get-Process -Id $targetIds)
     try {
-        [pscustomobject] @{
-            start = $proc.StartTime.ToUniversalTime().Ticks
-            cpu_ms = $proc.TotalProcessorTime.TotalMilliseconds
-            working_set = $proc.WorkingSet64
-            private_bytes = $proc.PrivateMemorySize64
-            handles = $proc.HandleCount
+        if ($procs.Count -ne $targetIds.Count) { throw 'A selected process could not be read.' }
+        $born = [System.Collections.Generic.Dictionary[int,long]]::new()
+        $cpu = 0.0
+        $working = 0L
+        $private = 0L
+        $handles = 0L
+        foreach ($proc in $procs) {
+            $born.Add($proc.Id, $proc.StartTime.ToUniversalTime().Ticks)
+            $cpu += $proc.TotalProcessorTime.TotalMilliseconds
+            $working += $proc.WorkingSet64
+            $private += $proc.PrivateMemorySize64
+            $handles += $proc.HandleCount
         }
-    } finally { $proc.Dispose() }
+        [pscustomobject] @{
+            born = $born
+            cpu_ms = $cpu
+            working_set = $working
+            private_bytes = $private
+            handles = $handles
+        }
+    } finally { foreach ($proc in $procs) { $proc.Dispose() } }
+}
+
+function Assert-SameProcesses($first, $current) {
+    foreach ($id in $targetIds) {
+        if (!$current.born.ContainsKey($id) -or $first.born[$id] -ne $current.born[$id]) {
+            throw 'A selected process exited or its PID was reused.'
+        }
+    }
 }
 
 $os = Get-CimInstance Win32_OperatingSystem
 $hostInfo = Get-CimInstance Win32_ComputerSystem
 $cores = [int]$hostInfo.NumberOfLogicalProcessors
 if ($cores -le 0) { throw 'Cannot identify system-wide logical processor count.' }
-function ImageIdentity([long] $expectedStart) {
-    $p = Get-Process -Id $TargetPid
+function ImageIdentity([int] $id, [long] $expectedStart) {
+    $p = Get-Process -Id $id
     try {
         if ($p.StartTime.ToUniversalTime().Ticks -ne $expectedStart) { throw 'Target identity changed before image hashing.' }
         $path = $p.MainModule.FileName
@@ -42,14 +70,19 @@ function ImageIdentity([long] $expectedStart) {
 }
 
 $initial = Observe
-$imageSha = if ($RecordImageSha) { ImageIdentity $initial.start } else { $null }
+$imageSha = if ($RecordImageSha) { ImageIdentity $TargetPid ($initial.born[$TargetPid]) } else { $null }
+$helperShaById = @{}
+if ($RecordImageSha) {
+    foreach ($id in $AdditionalPid) { $helperShaById[$id] = ImageIdentity $id ($initial.born[$id]) }
+}
+$helperSha = @($helperShaById.Values | Sort-Object)
 $processesBefore = @(Get-Process).Count
 if ($WarmupSeconds) { Start-Sleep -Seconds $WarmupSeconds }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $observations = [System.Collections.Generic.List[object]]::new()
 $previous = Observe
 $previousTime = $clock.Elapsed.TotalMilliseconds
-if ($previous.start -ne $initial.start) { throw 'Target process identity changed during warm-up.' }
+Assert-SameProcesses $initial $previous
 $limit = $DurationSeconds * 1000
 $culture = [Globalization.CultureInfo]::InvariantCulture
 
@@ -58,7 +91,7 @@ for ($deadline = $IntervalMs; $deadline -le $limit; ) {
     if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($remaining)) }
     $current = Observe
     $now = $clock.Elapsed.TotalMilliseconds
-    if ($current.start -ne $previous.start) { throw 'Target process exited or PID was reused.' }
+    Assert-SameProcesses $initial $current
     $elapsed = $now - $previousTime
     $cpuDelta = $current.cpu_ms - $previous.cpu_ms
     if ($elapsed -le 0 -or $cpuDelta -lt 0) { throw 'Counter timestamp or CPU time moved backward.' }
@@ -75,7 +108,14 @@ for ($deadline = $IntervalMs; $deadline -le $limit; ) {
     # Anchor to planned times without creating catch-up bursts after a delay.
     $deadline = [Math]::Max($deadline + $IntervalMs, ([Math]::Floor($now / $IntervalMs) + 1) * $IntervalMs)
 }
-if ($RecordImageSha -and (ImageIdentity $initial.start) -ne $imageSha) { throw 'The executable on disk changed during sampling.' }
+if ($RecordImageSha) {
+    if ((ImageIdentity $TargetPid ($initial.born[$TargetPid])) -ne $imageSha) { throw 'The root executable changed during sampling.' }
+    foreach ($id in $AdditionalPid) {
+        if ((ImageIdentity $id ($initial.born[$id])) -ne $helperShaById[$id]) {
+            throw 'A selected helper executable changed during sampling.'
+        }
+    }
+}
 if ($observations.Count -lt 2) { throw 'Need two or more samples. Increase the duration.' }
 
 [ordered]@{
@@ -91,5 +131,8 @@ if ($observations.Count -lt 2) { throw 'Need two or more samples. Increase the d
     total_processes_after = @(Get-Process).Count
     samples = $observations.Count
     image_sha256 = $imageSha
+    metric_scope = if ($ProcessSet) { 'explicit-process-set' } else { 'root' }
+    helper_count = $AdditionalPid.Count
+    helper_image_sha256 = $helperSha
 } | ConvertTo-Json | Set-Content -LiteralPath $metadata -Encoding UTF8
 $observations | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8

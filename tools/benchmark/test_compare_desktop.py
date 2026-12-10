@@ -74,6 +74,24 @@ class CompareTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "declared measurement window"):
             compare(self.manifest, self.root, diagnostic=True)
 
+    def test_explicit_process_set_requires_consistent_scopes_and_helper_fingerprints(self):
+        self.manifest["metric_scope"] = "explicit-process-set"
+        with self.assertRaisesRegex(ValueError, "declared metric_scope"):
+            compare(self.manifest, self.root, diagnostic=True)
+        for path in self.root.glob("*.meta.json"):
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            helpers = ["a" * 64, "a" * 64] if path.name.startswith("argus") else []
+            meta.update(metric_scope="explicit-process-set", helper_count=len(helpers), helper_image_sha256=helpers)
+            path.write_text(json.dumps(meta), encoding="utf-8")
+        report = compare(self.manifest, self.root, diagnostic=True)
+        self.assertEqual(report["selected_helper_counts"], {"argus": 2, "taskmgr": 0, "zigtask": 0})
+        path = self.root / "argus-4.meta.json"
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        meta["helper_image_sha256"][0] = "b" * 64
+        path.write_text(json.dumps(meta), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "helper executable set changed"):
+            compare(self.manifest, self.root, diagnostic=True)
+
     def test_refuses_reused_run(self):
         self.manifest["trials"][4]["runs"] = self.manifest["trials"][0]["runs"]
         with self.assertRaisesRegex(ValueError, "unique CSV"):
