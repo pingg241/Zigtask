@@ -43,13 +43,16 @@ pub const Snapshot = struct {
         self.rows.deinit(allocator);
     }
 
-    pub fn lookup(self: *const Snapshot, pid: u32) ?*const Row {
-        const i = std.sort.binarySearch(Row, self.rows.items, pid, struct {
+    pub fn lookupIndex(self: *const Snapshot, pid: u32) ?usize {
+        return std.sort.binarySearch(Row, self.rows.items, pid, struct {
             fn cmp(key: u32, row: Row) std.math.Order {
                 return std.math.order(key, row.counters.id.pid);
             }
-        }.cmp) orelse return null;
-        return &self.rows.items[i];
+        }.cmp);
+    }
+
+    pub fn lookup(self: *const Snapshot, pid: u32) ?*const Row {
+        return &self.rows.items[self.lookupIndex(pid) orelse return null];
     }
 
     pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler, order: *std.ArrayList(u64), fields: Fields) !void {
