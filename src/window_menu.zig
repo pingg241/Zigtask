@@ -88,6 +88,7 @@ pub fn attach(window: c.HWND) !Handles {
 }
 
 fn appendColumns(menu: c.HMENU, hidden: ?Column.Hidden) bool {
+    @setEvalBranchQuota(3000); // Two UTF-16 title variants per optional column.
     inline for (Column.fixed_count..Column.count) |index| {
         const column: Column = @fromBackingInt(@as(u8, index));
         const flags: c.UINT = if (hidden) |mask|

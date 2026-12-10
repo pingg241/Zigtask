@@ -12,7 +12,7 @@ pub const Preferences = struct {
     pub const encoded_size: usize = 7;
     const legacy_size: usize = 6;
     const signature = "ZTV";
-    const version = 5;
+    const version = 6;
     comptime {
         if (@bitSizeOf(Column.Hidden) > 14) @compileError("Update the versioned preference format for new process columns");
     }
@@ -31,9 +31,10 @@ pub const Preferences = struct {
         const flags: u16 = @as(u16, data[4]) | if (legacy) @as(u16, 0) else @as(u16, data[5]) << 8;
         const hidden: Column.Hidden = switch (data[3]) {
             1 => if (flags & 0xc0 == 0) @as(u4, @truncate(flags >> 2)) | Column.default_hidden else return null,
-            2 => if (flags & 0x80 == 0) @as(u5, @truncate(flags >> 2)) | Column.cpu_time.bit() | Column.handles.bit() | Column.io_columns else return null,
-            3 => @as(u6, @truncate(flags >> 2)) | Column.handles.bit() | Column.io_columns,
-            4 => (std.math.cast(u7, flags >> 2) orelse return null) | Column.io_columns,
+            2 => if (flags & 0x80 == 0) @as(u5, @truncate(flags >> 2)) | Column.cpu_time.bit() | Column.handles.bit() | Column.io_columns | Column.platform_columns else return null,
+            3 => @as(u6, @truncate(flags >> 2)) | Column.handles.bit() | Column.io_columns | Column.platform_columns,
+            4 => (std.math.cast(u7, flags >> 2) orelse return null) | Column.io_columns | Column.platform_columns,
+            5 => (std.math.cast(u9, flags >> 2) orelse return null) | Column.platform_columns,
             version => std.math.cast(Column.Hidden, flags >> 2) orelse return null,
             else => return null,
         };
@@ -78,7 +79,7 @@ test "version 1 preferences preserve installed columns and hide the new column" 
 
 test "version 2 compatibility preserves visible parent PID and hides CPU time" {
     const migrated = Preferences.decode("ZTV\x02\x04\x01").?;
-    try std.testing.expectEqual(Column.handles.bit() | Column.cpu_time.bit() | Column.cpu.bit() | Column.io_columns, migrated.hidden_columns);
+    try std.testing.expectEqual(Column.handles.bit() | Column.cpu_time.bit() | Column.cpu.bit() | Column.io_columns | Column.platform_columns, migrated.hidden_columns);
     try std.testing.expectEqual(migrated, Preferences.decode(&migrated.encode()).?);
     const parent_hidden = Preferences.decode("ZTV\x02\x44\x01").?;
     try std.testing.expectEqual(migrated.hidden_columns | Column.parent_pid.bit(), parent_hidden.hidden_columns);
@@ -88,14 +89,20 @@ test "version 3 preserves CPU time and hides the new Handles column" {
     const prefs = Preferences.decode("ZTV\x03\x05\x00").?;
     try std.testing.expect(prefs.topmost);
     try std.testing.expectEqual(Speed.high, prefs.speed);
-    try std.testing.expectEqual(Column.cpu.bit() | Column.handles.bit() | Column.io_columns, prefs.hidden_columns);
+    try std.testing.expectEqual(Column.cpu.bit() | Column.handles.bit() | Column.io_columns | Column.platform_columns, prefs.hidden_columns);
     try std.testing.expectEqual(prefs, Preferences.decode(&prefs.encode()).?);
     try std.testing.expect(Preferences.decode("ZTV\x04\x00\x02\x00") == null);
-    try std.testing.expect(Preferences.decode("ZTV\x06\x00\x00\x00") == null);
+    try std.testing.expect(Preferences.decode("ZTV\x07\x00\x00\x00") == null);
 }
 
 test "version 4 retains earlier selections and adds hidden I/O rate columns" {
     const prefs = Preferences.decode("ZTV\x04\x04\x00\x01").?;
-    try std.testing.expectEqual(Column.cpu.bit() | Column.io_columns, prefs.hidden_columns);
+    try std.testing.expectEqual(Column.cpu.bit() | Column.io_columns | Column.platform_columns, prefs.hidden_columns);
+    try std.testing.expectEqual(prefs, Preferences.decode(&prefs.encode()).?);
+}
+
+test "version 5 preserves visible I/O settings and hides new platform columns" {
+    const prefs = Preferences.decode("ZTV\x05\x04\x00\x01").?;
+    try std.testing.expectEqual(Column.cpu.bit() | Column.platform_columns, prefs.hidden_columns);
     try std.testing.expectEqual(prefs, Preferences.decode(&prefs.encode()).?);
 }

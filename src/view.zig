@@ -12,14 +12,17 @@ pub const Column = enum(u8) {
     handles,
     io_read,
     io_write,
+    machine,
+    elevated,
 
-    pub const titles = .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)", "Parent PID", "CPU time", "Handles", "Read I/O rate", "Write I/O rate" };
-    pub const widths = [_]i32{ 220, 78, 82, 145, 84, 155, 104, 112, 92, 122, 122 };
+    pub const titles = .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)", "Parent PID", "CPU time", "Handles", "Read I/O rate", "Write I/O rate", "Architecture", "Elevated" };
+    pub const widths = [_]i32{ 220, 78, 82, 145, 84, 155, 104, 112, 92, 122, 122, 126, 92 };
     pub const count = @typeInfo(Column).@"enum".field_names.len;
     pub const fixed_count = 2;
     pub const Hidden = @Int(.unsigned, count - fixed_count);
     pub const io_columns = Column.io_read.bit() | Column.io_write.bit();
-    pub const default_hidden = Column.parent_pid.bit() | Column.cpu_time.bit() | Column.handles.bit() | io_columns;
+    pub const platform_columns = Column.machine.bit() | Column.elevated.bit();
+    pub const default_hidden = Column.parent_pid.bit() | Column.cpu_time.bit() | Column.handles.bit() | io_columns | platform_columns;
 
     pub fn bit(self: Column) Hidden {
         const shift = @backingInt(self);
@@ -32,7 +35,7 @@ pub const Sort = struct {
 
     pub fn click(self: *Sort, column: Column) void {
         self.descending = if (self.column == column) !self.descending else switch (column) {
-            .cpu, .memory, .threads, .private_commit, .cpu_time, .handles, .io_read, .io_write => true,
+            .cpu, .memory, .threads, .private_commit, .cpu_time, .handles, .io_read, .io_write, .elevated => true,
             else => false,
         };
         self.column = column;
