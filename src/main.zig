@@ -367,6 +367,7 @@ const App = struct {
     smoke_gpu_requested: bool = false,
     smoke_io_written: ?struct { tick: u64, counter: u64 } = null,
     smoke_io_measured: ?bool = null,
+    smoke_io_attempts: u8 = 0,
     smoke_gpu_viewer_ready: bool = false,
     smoke_scheduled_requested: bool = false,
     smoke_scheduled_done: bool = false,
@@ -3111,7 +3112,12 @@ fn smokeIoColumns() bool {
     const other = columnWidth(read) == 0 and columnWidth(written) > 0 and optionalProcessFields().io;
     const own = snapshot().lookup(c.GetCurrentProcessId()) orelse return false;
     var value: [40]u16 = undefined;
-    const has_units = std.mem.indexOf(u16, cell(own, written, &value), w("B/s")) != null;
+    const text = cell(own, written, &value);
+    const can_measure = snapshot().ioRate(own).second != null;
+    const correct_units = if (can_measure)
+        std.mem.indexOf(u16, text, w("B/s")) != null
+    else
+        std.mem.eql(u16, text, w("--"));
     var sorted = true;
     const view_snapshot = snapshot();
     for ([_]bool{ true, false }) |descending| {
@@ -3136,7 +3142,7 @@ fn smokeIoColumns() bool {
         }
     }
     smokePage(column_command + written, null);
-    return one and other and has_units and sorted and columnWidth(written) == 0 and !optionalProcessFields().io;
+    return one and other and correct_units and sorted and columnWidth(written) == 0 and !optionalProcessFields().io;
 }
 
 fn smokeHandlesColumn() bool {
@@ -3481,6 +3487,38 @@ fn smokeProcessPidQuery() void {
     if (exact_pid and exact_rejects) smokeLog("Native exact process PID search isolated one live row even in tree view\r\n");
 }
 
+fn smokeObserveOwnedWrite(row: ?*const sampler.Row, within_budget: bool) bool {
+    if (app.smoke_io_measured != null) return true;
+    if (row) |own| if (snapshot().ioCounts(own)) |point| {
+        const tick = snapshot().io_tick;
+        if (app.smoke_io_written) |before| {
+            if (tick > before.tick and point.written -| before.counter >= 4096 and
+                (snapshot().ioRate(own).second orelse 0) > 0)
+            {
+                app.smoke_io_measured = true;
+                return true;
+            }
+            // A joined, duplicate, or over-long interval may not have a rate.
+            // Keep the last write until a distinct sample arrives, then re-arm
+            // from its real baseline rather than accepting counters alone.
+            if (tick <= before.tick and within_budget) return false;
+        }
+        if (within_budget and app.smoke_io_attempts < 3) {
+            app.smoke_io_attempts += 1;
+            if (process_io.writeOwnedFixture()) {
+                app.smoke_io_written = .{ .tick = tick, .counter = point.written };
+                return false;
+            }
+            smokeLog("Owned process I/O test could not write the disposable 4096-byte file\r\n");
+        }
+        app.smoke_io_measured = false;
+        return true;
+    };
+    if (within_budget) return false;
+    app.smoke_io_measured = false;
+    return true;
+}
+
 fn smokeCheck() void {
     // Native dialogs and window operations can synchronously dispatch messages.
     // Do not reset the result or start a second suite in a nested ready handler.
@@ -3503,20 +3541,7 @@ fn smokeCheck() void {
     const within_warmup_budget = c.GetTickCount64() < app.smoke_deadline;
     if ((!metrics or !current or !sampled_io) and within_warmup_budget) return;
 
-    if (app.smoke_io_measured == null) {
-        const point = if (row) |own| snapshot().ioCounts(own) else null;
-        if (app.smoke_io_written) |before| {
-            if (snapshot().io_tick <= before.tick and within_warmup_budget) return;
-            app.smoke_io_measured = if (point) |p| p.written -| before.counter >= 4096 and
-                (snapshot().ioRate(row.?).second orelse 0) > 0 else false;
-        } else if (point) |p| {
-            if (process_io.writeOwnedFixture()) {
-                app.smoke_io_written = .{ .tick = snapshot().io_tick, .counter = p.written };
-                return;
-            }
-            app.smoke_io_measured = false;
-        } else if (within_warmup_budget) return else app.smoke_io_measured = false;
-    }
+    if (!smokeObserveOwnedWrite(row, within_warmup_budget)) return;
 
     if (!app.smoke_gpu_requested) {
         smokePage(gpu_id, app.gpu_tab);
@@ -3598,7 +3623,8 @@ fn smokeCheck() void {
     if (platform_columns) smokeLog("Native optional process architecture and elevation verified with the actual process\r\n");
     const io_columns = smokeIoColumns();
     const own_write = app.smoke_io_measured == true;
-    smokeExpect(io_columns and own_write, "Optional process I/O columns did not opt in or measure an owned write");
+    smokeExpect(io_columns, "Optional process I/O column visibility, nullable formatting, or sorting failed");
+    smokeExpect(own_write, "Native sampled I/O never measured the 4096-byte owned write in a valid rate interval");
     if (io_columns and own_write) smokeLog("Native process I/O columns measured an owned write with opt-in visibility\r\n");
     const handles_column = smokeHandlesColumn();
     smokeExpect(handles_column and !optionalProcessFields().handles, "Native Handles column did not format or sort live counts, hide, or turn sampling off");
