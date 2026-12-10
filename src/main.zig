@@ -48,7 +48,7 @@ const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const gpu_info_ready = c.WM_APP + 2;
 const startup_scan_ready = c.WM_APP + 3;
-const service_start_ready = c.WM_APP + 4;
+const service_control_ready = c.WM_APP + 4;
 const list_id = 101;
 const search_id = 102;
 const detail_id = 103;
@@ -119,20 +119,21 @@ const StartupScan = struct {
     }
 };
 
-const ServiceStart = struct {
+const ServiceControl = struct {
     owner: c.HWND,
     key: ServiceKey,
+    action: services.ControlAction,
     phase: enum { prepare, submit } = .prepare,
-    plan: ?services.StartPlan = null,
-    failure: ?services.StartError = null,
+    plan: ?services.ControlPlan = null,
+    failure: ?services.ControlError = null,
     completed: std.atomic.Value(bool) = .init(false),
     canceled: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
 
-    fn execute(self: *ServiceStart) void {
+    fn execute(self: *ServiceControl) void {
         if (!self.canceled.load(.acquire)) switch (self.phase) {
             .prepare => {
-                self.plan = services.StartPlan.prepare(self.key.get()) catch |err| blk: {
+                self.plan = services.ControlPlan.prepare(self.key.get(), self.action) catch |err| blk: {
                     self.failure = err;
                     break :blk null;
                 };
@@ -144,10 +145,10 @@ const ServiceStart = struct {
             },
         };
         self.completed.store(true, .release);
-        _ = c.PostMessageW(self.owner, service_start_ready, 0, 0);
+        _ = c.PostMessageW(self.owner, service_control_ready, 0, 0);
     }
 
-    fn destroy(self: *ServiceStart) void {
+    fn destroy(self: *ServiceControl) void {
         if (self.plan) |*plan| plan.deinit();
         alloc.destroy(self);
     }
@@ -184,7 +185,8 @@ const App = struct {
     allow_eco: bool = false,
     allow_affinity: bool = false,
     allow_service_start: bool = false,
-    service_start: ?*ServiceStart = null,
+    allow_service_stop: bool = false,
+    service_control: ?*ServiceControl = null,
     allow_priority: bool = false,
     allow_end_task: bool = false,
     processes_tab: c.HWND = null,
@@ -897,7 +899,7 @@ fn switchPage(page: Page) void {
     if (page != .processes and app.session_scope != null) clearSessionScope();
     if (page != .gpu_engines and app.gpu_info_busy) app.gpu_info_discard = true;
     if (page != .startup) if (app.startup_scan) |scan| scan.canceled.store(true, .release);
-    if (page != .services) if (app.service_start) |job| job.canceled.store(true, .release);
+    if (page != .services) if (app.service_control) |job| job.canceled.store(true, .release);
     app.page = page;
     app.wants_performance.store(page == .performance, .release);
     app.wants_users.store(page == .users, .release);
@@ -1449,7 +1451,7 @@ fn updateServices(keep: ?ServiceKey) void {
     else if (table.unavailable) w("Local service list unavailable to this account.") else if (target) |scope|
         win.decimal("PID {d}: {d} services   |   Esc clears", .{ scope.id.pid, app.service_visible }, &buf)
     else
-        win.decimal("{d}{s} visible Windows services. {s} Drivers excluded.", .{ app.service_visible, if (table.truncated) "+" else "", if (app.allow_service_start) "Manual start with confirmation." else "Read-only." }, &buf);
+        win.decimal("{d}{s} visible Windows services. {s} Drivers excluded.", .{ app.service_visible, if (table.truncated) "+" else "", if (app.allow_service_start or app.allow_service_stop) "Opt-in service controls." else "Read-only." }, &buf);
     _ = c.SetWindowTextW(app.services_summary, status);
 }
 
@@ -2172,8 +2174,12 @@ fn contextService(lp: c.LPARAM) void {
     const row = &entries[at];
     const key = row.key;
     const expected_pid = row.pid;
-    const start: menus.ServiceStartVisibility = if (!app.allow_service_start) .hidden else if (row.key_complete and row.state == .stopped and app.service_start == null) .enabled else .disabled;
-    const menu = menus.createServiceMenu(row.key_complete, expected_pid != null, start) orelse return;
+    const can_control = row.key_complete and app.service_control == null;
+    const service_items: menus.ServiceControlItems = .{
+        .start = if (!app.allow_service_start) .hidden else if (can_control and row.state == .stopped) .enabled else .disabled,
+        .stop = if (!app.allow_service_stop) .hidden else if (can_control and row.state == .running) .enabled else .disabled,
+    };
+    const menu = menus.createServiceMenu(row.key_complete, expected_pid != null, service_items) orelse return;
     defer _ = c.DestroyMenu(menu);
     const command = c.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_NONOTIFY, target.point.x, target.point.y, 0, app.window, null);
     switch (command) {
@@ -2186,7 +2192,8 @@ fn contextService(lp: c.LPARAM) void {
                 }
             }
         },
-        @backingInt(menus.ServiceCommand.start) => if (start == .enabled) requestServiceStart(key),
+        @backingInt(menus.ServiceCommand.start) => if (service_items.start == .enabled) requestServiceControl(key, .start),
+        @backingInt(menus.ServiceCommand.stop) => if (service_items.stop == .enabled) requestServiceControl(key, .stop),
         @backingInt(menus.ServiceCommand.process) => {
             if (expected_pid) |pid| {
                 if (verifiedServiceProcess(key.get(), pid)) |id| if (goToVerifiedProcess(id)) return;
@@ -2197,69 +2204,80 @@ fn contextService(lp: c.LPARAM) void {
     }
 }
 
-fn requestServiceStart(key: ServiceKey) void {
-    if (!app.allow_service_start or app.page != .services or app.service_start != null) return;
-    const job = alloc.create(ServiceStart) catch return;
-    job.* = .{ .owner = app.window, .key = key };
-    job.thread = std.Thread.spawn(.{}, ServiceStart.execute, .{job}) catch {
+fn requestServiceControl(key: ServiceKey, action: services.ControlAction) void {
+    if ((if (action == .start) !app.allow_service_start else !app.allow_service_stop) or app.page != .services or app.service_control != null) return;
+    const job = alloc.create(ServiceControl) catch return;
+    job.* = .{ .owner = app.window, .key = key, .action = action };
+    job.thread = std.Thread.spawn(.{}, ServiceControl.execute, .{job}) catch {
         job.destroy();
         _ = c.SetWindowTextW(app.services_summary, w("Unable to prepare the local service."));
         return;
     };
-    app.service_start = job;
+    app.service_control = job;
 }
 
-fn releaseServiceStart(job: *ServiceStart) void {
-    app.service_start = null;
+fn releaseServiceControl(job: *ServiceControl) void {
+    app.service_control = null;
     job.destroy();
 }
 
-fn finishServiceStart() void {
+fn finishServiceControl() void {
     @setEvalBranchQuota(3000);
-    const job = app.service_start orelse return;
+    const job = app.service_control orelse return;
     if (!job.completed.swap(false, .acquire)) return;
     job.thread.join();
     // The job remains reserved while the native confirmation dialog pumps messages.
     if (job.canceled.load(.acquire) or app.page != .services) {
-        releaseServiceStart(job);
+        releaseServiceControl(job);
         return;
     }
+    const title = if (job.action == .start) w("Start service") else w("Stop service");
     if (job.failure) |err| {
-        releaseServiceStart(job);
+        const eligible = if (job.action == .start)
+            w("Only stopped, manual, own-process services with no dependencies can be started here.")
+        else
+            w("Only running, manual, own-process services that accept stop and have no dependencies or active dependents can be stopped here.");
+        releaseServiceControl(job);
         const message = switch (err) {
-            error.AccessDenied => w("Windows did not grant service start access. No elevation was requested."),
+            error.AccessDenied => w("Windows denied the requested service access. No elevation was requested."),
             error.InvalidService => w("The local service is no longer available."),
-            error.NotEligible => w("Only stopped, manual, own-process services with no dependencies can be started here."),
-            error.Changed => w("The service changed after it was checked. Zigtask did not start it."),
-            error.StartFailed => w("Windows could not start the selected service."),
+            error.NotEligible => eligible,
+            error.Changed => w("The service changed after it was checked. Zigtask did not change it."),
+            error.RequestFailed => w("Windows could not apply the service request."),
         };
-        _ = c.MessageBoxW(app.window, message, w("Start service"), c.MB_OK | c.MB_ICONWARNING);
+        _ = c.MessageBoxW(app.window, message, title, c.MB_OK | c.MB_ICONWARNING);
         return;
     }
     if (job.phase == .submit) {
-        releaseServiceStart(job);
+        releaseServiceControl(job);
         requestServices();
-        _ = c.MessageBoxW(app.window, w("Windows accepted the start request. Refresh to see the current state."), w("Start service"), c.MB_OK | c.MB_ICONINFORMATION);
+        _ = c.MessageBoxW(app.window, w("Windows accepted the request. Refresh to see the current state."), title, c.MB_OK | c.MB_ICONINFORMATION);
         return;
     }
     const plan = if (job.plan) |*value| value else {
-        releaseServiceStart(job);
+        releaseServiceControl(job);
         return;
     };
-    const description = std.mem.concatWithSentinel(alloc, u16, &.{ w("Start this local manual service?\r\n\r\nService: "), job.key.get(), w("\r\nConfigured account: "), plan.account(), w("\r\nConfigured command: "), plan.command(), w("\r\n\r\nThis requests a start without changing its startup settings.") }, 0) catch {
-        releaseServiceStart(job);
+    const question = if (job.action == .start) w("Start this local manual service?") else w("Stop this local manual service? Its features will be interrupted.");
+    var process: [48]u16 = undefined;
+    const host_text = if (plan.host()) |host| win.decimal("\r\nVerified service host PID: {d}", .{host.pid}, &process) else w("");
+    const description = std.mem.concatWithSentinel(alloc, u16, &.{
+        question,                      w("\r\n\r\nService: "), job.key.get(), w("\r\nConfigured account: "),                                                    plan.account(),
+        w("\r\nConfigured command: "), plan.command(),         host_text,     w("\r\n\r\nThis does not change startup settings or operate on other services."),
+    }, 0) catch {
+        releaseServiceControl(job);
         return;
     };
     defer alloc.free(description);
-    const choice = c.MessageBoxW(app.window, description, w("Confirm start service"), c.MB_YESNO | c.MB_DEFBUTTON2 | c.MB_ICONWARNING);
+    const choice = c.MessageBoxW(app.window, description, title, c.MB_YESNO | c.MB_DEFBUTTON2 | c.MB_ICONWARNING);
     if (choice != c.IDYES or app.page != .services or job.canceled.load(.acquire)) {
-        releaseServiceStart(job);
+        releaseServiceControl(job);
         return;
     }
     job.phase = .submit;
-    job.thread = std.Thread.spawn(.{}, ServiceStart.execute, .{job}) catch {
-        releaseServiceStart(job);
-        _ = c.SetWindowTextW(app.services_summary, w("Could not dispatch the service start request."));
+    job.thread = std.Thread.spawn(.{}, ServiceControl.execute, .{job}) catch {
+        releaseServiceControl(job);
+        _ = c.SetWindowTextW(app.services_summary, w("Could not dispatch the service request."));
         return;
     };
 }
@@ -2901,12 +2919,12 @@ fn smokeServiceSorting() bool {
 }
 
 fn smokeServiceToProcess(self: model.Identity, rows: []const service_model.Row) void {
-    const missing_menu = menus.createServiceMenu(true, false, .hidden) orelse {
+    const missing_menu = menus.createServiceMenu(true, false, .{}) orelse {
         smokeExpect(false, "could not create service context menu");
         return;
     };
     defer _ = c.DestroyMenu(missing_menu);
-    const full_menu = menus.createServiceMenu(true, true, .hidden) orelse {
+    const full_menu = menus.createServiceMenu(true, true, .{}) orelse {
         smokeExpect(false, "could not create service context menu with process action");
         return;
     };
@@ -2939,20 +2957,25 @@ fn smokeServiceToProcess(self: model.Identity, rows: []const service_model.Row) 
     switchPage(.services);
 }
 
-fn smokeServiceStartVisibility() bool {
-    const hidden = menus.createServiceMenu(true, false, .hidden) orelse return false;
+fn smokeServiceControlVisibility() bool {
+    const hidden = menus.createServiceMenu(true, false, .{}) orelse return false;
     defer _ = c.DestroyMenu(hidden);
-    const allowed = menus.createServiceMenu(true, false, .enabled) orelse return false;
+    const allowed = menus.createServiceMenu(true, false, .{ .start = .enabled, .stop = .disabled }) orelse return false;
     defer _ = c.DestroyMenu(allowed);
-    const denied = menus.createServiceMenu(true, true, .disabled) orelse return false;
+    const denied = menus.createServiceMenu(true, true, .{ .start = .disabled, .stop = .enabled }) orelse return false;
     defer _ = c.DestroyMenu(denied);
     const action = @backingInt(menus.ServiceCommand.start);
     const missing = std.math.maxInt(c.UINT);
     const hidden_state = c.GetMenuState(hidden, action, c.MF_BYCOMMAND);
     const allowed_state = c.GetMenuState(allowed, action, c.MF_BYCOMMAND);
     const denied_state = c.GetMenuState(denied, action, c.MF_BYCOMMAND);
-    return !app.allow_service_start and hidden_state == missing and allowed_state != missing and denied_state != missing and
-        allowed_state & c.MF_GRAYED == 0 and denied_state & c.MF_GRAYED != 0;
+    const stop = @backingInt(menus.ServiceCommand.stop);
+    const stop_hidden = c.GetMenuState(hidden, stop, c.MF_BYCOMMAND);
+    const stop_allowed = c.GetMenuState(denied, stop, c.MF_BYCOMMAND);
+    const stop_denied = c.GetMenuState(allowed, stop, c.MF_BYCOMMAND);
+    return !app.allow_service_start and !app.allow_service_stop and hidden_state == missing and allowed_state != missing and denied_state != missing and
+        allowed_state & c.MF_GRAYED == 0 and denied_state & c.MF_GRAYED != 0 and stop_hidden == missing and stop_allowed != missing and
+        stop_denied != missing and stop_allowed & c.MF_GRAYED == 0 and stop_denied & c.MF_GRAYED != 0;
 }
 
 fn smokeSavedViewIn(key: c.HKEY) bool {
@@ -3518,9 +3541,9 @@ fn smokeCheck() void {
     if (startup_sort_ok and startup_list.count > 1) smokeLog("Native startup sorting reordered live rows in both directions\r\n");
     smokePage(services_id, app.services_tab);
     const service_rows = &app.service_rows[app.front];
-    const start_visible_ok = smokeServiceStartVisibility();
+    const start_visible_ok = smokeServiceControlVisibility();
     smokeExpect(start_visible_ok, "normal startup exposed a live service action or optional menu states were wrong");
-    if (start_visible_ok) smokeLog("Native service start option hidden by default; menu availability verified\r\n");
+    if (start_visible_ok) smokeLog("Native service start and stop options hidden by default; distinct menu availability verified\r\n");
     smokeExpect(app.page == .services and c.IsWindowVisible(app.services_list) != 0, "switch to services");
     smokeExpect(service_rows.queried and !service_rows.unavailable and service_rows.count > 0, "no live local service rows");
     smokeExpect(c.SendMessageW(app.services_list, c.LVM_GETITEMCOUNT, 0, 0) == service_rows.count, "services list count");
@@ -3961,7 +3984,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         c.WM_NOTIFY => notify(lp),
         gpu_info_ready => finishGpuInfo(),
         startup_scan_ready => finishStartupScan(),
-        service_start_ready => finishServiceStart(),
+        service_control_ready => finishServiceControl(),
         ready => {
             if (!app.completed.swap(false, .acquire)) return 0;
             const gpu_info_complete = app.gpu_info_work and app.gpu_info_busy;
@@ -4042,7 +4065,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         },
         c.WM_DESTROY => {
             if (app.startup_scan) |scan| scan.canceled.store(true, .release);
-            if (app.service_start) |job| job.canceled.store(true, .release);
+            if (app.service_control) |job| job.canceled.store(true, .release);
             clearAccessibleControls();
             c.PostQuitMessage(0);
         },
@@ -4136,6 +4159,7 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
     app.allow_eco = mode == .allow_eco;
     app.allow_affinity = mode == .allow_affinity;
     app.allow_service_start = mode == .allow_service_start;
+    app.allow_service_stop = mode == .allow_service_stop;
     if (app.smoke) smokeLog("Smoke started\r\n");
     run() catch |err| {
         if (app.smoke) {
@@ -4187,7 +4211,7 @@ fn run() !void {
     const thread = try std.Thread.spawn(.{}, worker, .{});
     defer {
         app.stopping.store(true, .release);
-        if (app.service_start) |job| {
+        if (app.service_control) |job| {
             job.canceled.store(true, .release);
             job.thread.join();
             job.destroy();

@@ -35,6 +35,11 @@ try {
         $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(15))
         Run-Probe 'refuse'
         Write-Host 'PASS: prepared and started only the disposable local service, refused missing/disabled/running targets'
+        Run-Probe 'stop'
+        $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(15))
+        Run-Probe 'refuse-stop'
+        Write-Host 'PASS: stopped only the disposable local service, then refused a second stop'
+
     } finally { $service.Dispose() }
 } finally {
     try {

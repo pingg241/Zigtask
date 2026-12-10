@@ -195,6 +195,16 @@ fn queryHandleCount(handle: c.HANDLE) ?u32 {
     return if (c.GetProcessHandleCount(handle, &count) != 0) count else null;
 }
 
+pub fn currentIdentity(pid: u32) ?model.Identity {
+    if (pid == 0) return null;
+    const handle = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return null;
+    defer _ = c.CloseHandle(handle);
+    var code: c.DWORD = 0;
+    if (c.GetExitCodeProcess(handle, &code) == 0 or code != c.STILL_ACTIVE) return null;
+    const counters = processTimes(handle, pid) orelse return null;
+    return if (counters.id.born != 0) counters.id else null;
+}
+
 pub const Architecture = struct {
     machine: u16,
     translated: bool,
