@@ -54,6 +54,15 @@ fn rate(now: u64, old: u64, elapsed: u64) ?u64 {
     return @intCast(@min(bytes * 1000 / elapsed, std.math.maxInt(u64)));
 }
 
+pub fn format(value: ?u64, buf: []u8) []const u8 {
+    const bytes = value orelse return "--";
+    const units = [_][]const u8{ "B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s", "EiB/s" };
+    var divisor: u64 = 1;
+    var unit: usize = 0;
+    while (unit + 1 < units.len and bytes / divisor >= 1024) : (unit += 1) divisor *= 1024;
+    return std.mem.print(buf, "{d}.{d} {s}", .{ bytes / divisor, @as(u64, @intCast(@as(u128, bytes % divisor) * 10 / divisor)), units[unit] }) catch "?";
+}
+
 test "throughput normalizes delayed samples and distinguishes idle" {
     const first: Baseline = .{ .time_ms = 1000, .first = 300, .second = 100 };
     const last: Baseline = .{ .time_ms = 2500, .first = 3300, .second = 100 };
@@ -81,4 +90,11 @@ test "aggregate never presents a partial device total as complete" {
     try std.testing.expectEqual(Pair{}, total.finish(2));
     total.add(.{ .first = 40 });
     try std.testing.expectEqual(Pair{ .first = 60 }, total.finish(2));
+}
+
+test "throughput format renders missing and idle separately with binary units" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("--", format(null, &buf));
+    try std.testing.expectEqualStrings("0.0 B/s", format(0, &buf));
+    try std.testing.expectEqualStrings("1.5 KiB/s", format(1536, &buf));
 }

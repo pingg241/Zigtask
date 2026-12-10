@@ -7,7 +7,7 @@ try {
     $app = Start-Process (Resolve-Path $exe) -ArgumentList '--smoke' -PassThru -RedirectStandardOutput $log
     if (!$app.WaitForExit(30000)) { throw 'Window did not complete live smoke checks within 30 seconds' }
     $result = Get-Content $log -Raw
-    if ($app.ExitCode -ne 0 -or $result -notmatch 'PASS: live process samples, filter, list and painted CPU, memory, disk and network history') {
+    if ($app.ExitCode -ne 0 -or $result -notmatch 'PASS: live process samples, filter, list painted performance history and live device rows') {
         throw "Zigtask smoke exit $($app.ExitCode): expected UI completion marker was absent or checks failed"
     }
 } finally {

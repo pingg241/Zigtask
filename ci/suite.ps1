@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $sources = @("src/$Suite.zig")
 if ($Suite -eq 'model') { $sources += 'src/launch.zig' }
-if ($Suite -eq "history") { $sources += "src/rates.zig" }
+if ($Suite -eq "history") { $sources += @("src/rates.zig", "src/devices.zig") }
 $failed = @()
 foreach ($source in $sources) {
     $cases = @(Select-String -Path $source -Pattern '^test "([^"]+)"' | ForEach-Object { $_.Matches[0].Groups[1].Value })
