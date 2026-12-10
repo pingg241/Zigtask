@@ -7,6 +7,7 @@ const model = @import("model.zig");
 const view = @import("view.zig");
 const view_layout = @import("view_layout.zig");
 const series = @import("history.zig");
+const memory_stats = @import("memory_stats.zig");
 const launch = @import("launch.zig");
 const performance = @import("performance.zig");
 const throughput = @import("throughput.zig");
@@ -171,6 +172,9 @@ const App = struct {
     user_rows: [2]session_model.Table = .{ .{}, .{} },
     graph: c.HWND = null,
     system: c.HWND = null,
+    memory_summary: c.HWND = null,
+    memory_readings: [2]?memory_stats.Bytes = .{ null, null },
+    wants_performance: std.atomic.Value(bool) = .init(false),
     page: Page = .processes,
     history: series.History = .{},
     cpu_count: u32 = 0,
@@ -232,6 +236,10 @@ fn worker() void {
         const include_users = app.smoke or app.wants_users.load(.acquire);
         const ok = if (back.collect(snapshot(), alloc, &cpu_query, include_users)) |_| true else |_| false;
         app.io[app.front ^ 1] = collector.collect(alloc, &app.device_rows[app.front ^ 1]);
+        app.memory_readings[app.front ^ 1] = if (app.smoke or app.wants_performance.load(.acquire))
+            sampleSystemMemory()
+        else
+            null;
         const users = &app.user_rows[app.front ^ 1];
         if (include_users and ok) {
             sessions.collect(users);
@@ -374,8 +382,12 @@ fn layout() void {
     move(app.file_list, gap, file_y, body_width, r.bottom - file_y - gap);
 
     const y = px(121) + shift;
-    for ([_]c.HWND{ app.list, app.graph, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list }) |panel|
+    for ([_]c.HWND{ app.list, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list }) |panel|
         move(panel, gap, y, body_width, r.bottom - y - gap);
+    const memory_y = y - px(7);
+    move(app.memory_summary, gap, memory_y, body_width, px(35));
+    const graph_y = memory_y + px(38);
+    move(app.graph, gap, graph_y, body_width, r.bottom - graph_y - gap);
     move(app.device_summary, gap, px(84) + shift, width - px(174), px(28));
     move(app.device_track_button, width - px(150), px(80) + shift, px(138), px(30));
     const device_body = r.bottom - y - gap;
@@ -388,7 +400,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -464,6 +476,7 @@ fn controls() !void {
     app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
     app.device_graph = try child(graph_class, w("Selected device throughput history"), 0, 0);
     app.system = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.memory_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.graph = try child(graph_class, w("CPU, memory, disk and network history"), 0, 0);
     app.label = try child(w("STATIC"), w("Search"), 0, 0);
     app.edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, search_id);
@@ -498,6 +511,7 @@ fn switchPage(page: Page) void {
         layout();
     }
     app.page = page;
+    app.wants_performance.store(page == .performance, .release);
     app.wants_users.store(page == .users, .release);
     app.services_active.store(page == .services, .release);
     app.wants_apps.store(page == .applications, .release);
@@ -505,7 +519,7 @@ fn switchPage(page: Page) void {
     app.wants_cores.store(page == .cores, .release);
     for ([_]c.HWND{ app.label, app.edit, app.list, app.detail, app.tree_toggle }) |h|
         _ = c.ShowWindow(h, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.system, app.graph }) |h|
+    for ([_]c.HWND{ app.system, app.memory_summary, app.graph }) |h|
         _ = c.ShowWindow(h, if (page == .performance) c.SW_SHOWNA else c.SW_HIDE);
     _ = c.ShowWindow(app.device_graph, if (page == .devices and app.device_track.kind() != null) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.device_list, app.device_summary, app.device_track_button }) |h|
@@ -532,6 +546,7 @@ fn switchPage(page: Page) void {
         .performance => {
             _ = c.SetFocus(app.performance_tab);
             updatePerformance();
+            request();
         },
         .devices => {
             _ = c.SetFocus(app.device_list);
@@ -934,7 +949,35 @@ fn updatePerformance() void {
         app.cpu_count,                          uptime / 86400,                    uptime / 3600 % 24, uptime / 60 % 60, adapters,
         mib(graphics.dedicated, &dedicate_buf), mib(graphics.shared, &shared_buf),
     }, &buf).ptr);
+    if (app.memory_readings[app.front]) |m| {
+        var caption: [240]u16 = undefined;
+        var size_bufs: [6][32]u8 = undefined;
+        _ = c.SetWindowTextW(app.memory_summary, win.decimal(
+            "Memory MiB: committed {s} / {s}   Available {s}   Cache {s}\r\nKernel pools MiB: paged {s}   nonpaged {s}",
+            .{
+                mib(m.commit_used, &size_bufs[0]), mib(m.commit_limit, &size_bufs[1]),
+                mib(m.available, &size_bufs[2]),   mib(m.cache, &size_bufs[3]),
+                mib(m.paged_pool, &size_bufs[4]),  mib(m.nonpaged_pool, &size_bufs[5]),
+            },
+            &caption,
+        ).ptr);
+    } else _ = c.SetWindowTextW(app.memory_summary, w("Waiting for system commit and cache data..."));
     _ = c.InvalidateRect(app.graph, null, 1);
+}
+
+fn sampleSystemMemory() ?memory_stats.Bytes {
+    var data: c.PERFORMANCE_INFORMATION = .{ .cb = @sizeOf(c.PERFORMANCE_INFORMATION) };
+    if (c.GetPerformanceInfo(&data, data.cb) == 0) return null;
+    const pages: memory_stats.Pages = .{
+        .size = data.PageSize,
+        .commit_used = data.CommitTotal,
+        .commit_limit = data.CommitLimit,
+        .available = data.PhysicalAvailable,
+        .cache = data.SystemCache,
+        .paged_pool = data.KernelPaged,
+        .nonpaged_pool = data.KernelNonpaged,
+    };
+    return pages.toBytes();
 }
 
 fn mib(bytes: ?u64, buf: []u8) []const u8 {
@@ -1620,8 +1663,13 @@ fn smokeCheck() void {
     smokePage(performance_id, app.performance_tab);
     smokeExpect(app.page == .performance and c.IsWindowVisible(app.graph) != 0 and c.IsWindowVisible(app.list) == 0, "switch to performance and toggle controls");
     smokeExpect(app.history.count >= 2, "less than two history samples");
+    const mem = app.memory_readings[app.front];
+    smokeExpect(mem != null and mem.?.commit_used != null and mem.?.commit_limit != null and
+        mem.?.available != null and mem.?.cache != null and mem.?.paged_pool != null and mem.?.nonpaged_pool != null, "live system commit, available memory, cache or kernel pools missing");
+    if (mem != null and mem.?.percent() != null) smokeLog("Live system commit and memory breakdown sampled\r\n");
     if (app.history.count > 0) {
         const last = app.history.at(app.history.count - 1);
+        smokeExpect(last.commit != null, "commit reading not added to history");
         smokeExpect(last.cpu != null and last.ram != null and app.cpu_count > 0, "current CPU, RAM or logical processor data missing");
         smokeExpect(last.disk.first != null and (io.adapters == 0 or last.network.first != null), "missing I/O samples in displayed history");
     }
@@ -1927,6 +1975,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                     .disk = app.io[app.front].disk,
                     .network = app.io[app.front].network,
                     .gpu = app.io[app.front].graphics.usage,
+                    .commit = if (app.memory_readings[app.front]) |m| m.percent() else null,
                     .ram = if (s.memory) |m| model.percent(m.ullTotalPhys -| m.ullAvailPhys, m.ullTotalPhys) else null,
                 });
                 if (app.page == .performance) updatePerformance();
