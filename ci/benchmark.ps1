@@ -44,6 +44,14 @@ try {
     if ($summary.samples -ne $samples.Count -or $summary.last_elapsed_ms -lt 1800 -or $summary.last_elapsed_ms -gt 3000) {
         throw 'Read-only collector did not cover the intended two-second diagnostic window'
     }
+    $warmupStart = [DateTime] $meta.warmup_started_utc
+    $sampleStart = [DateTime] $meta.sample_started_utc
+    $sampleEnd = [DateTime] $meta.sample_ended_utc
+    if ($warmupStart -gt $sampleStart -or $sampleEnd -le $sampleStart -or
+        [Math]::Abs(($sampleEnd - $sampleStart).TotalMilliseconds - $summary.last_elapsed_ms) -gt 1000) {
+        throw 'Benchmark UTC measurement window did not match the monotonic samples'
+    }
+    Write-Host 'PASS: UTC benchmark window matched the monotonic collector on Windows'
     Write-Host "PASS: read-only process cost collector ($($samples.Count) samples), elapsed window verified; not a comparison benchmark"
 
 } finally {

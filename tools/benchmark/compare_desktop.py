@@ -1,6 +1,7 @@
 """Compare matched desktop process-cost runs without pooling raw samples."""
 import argparse
 import csv
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ from summarize import summarize
 APPS = ("zigtask", "taskmgr", "argus")
 SETUP = ("os_build", "os_version", "logical_processors", "warmup_s", "duration_s", "interval_ms")
 METRICS = ("machine_cpu_pct", "working_set_bytes", "private_bytes", "handles")
+TIMESTAMPS = ("warmup_started_utc", "sample_started_utc", "sample_ended_utc")
 SHA = re.compile(r"[0-9a-f]{64}\Z", re.IGNORECASE)
 
 
@@ -26,6 +28,29 @@ def recorded_settings(metadata):
     if type(warmup) is not int or warmup < 0:
         raise ValueError("invalid recorded warm-up")
     return tuple(metadata[field] for field in SETUP)
+
+
+def measured_window(metadata, elapsed_ms, *, diagnostic):
+    if diagnostic and not any(key in metadata for key in TIMESTAMPS):
+        return None
+    if not all(key in metadata for key in TIMESTAMPS):
+        raise ValueError("all three recorded UTC run timestamps are required")
+    try:
+        warmup, sample, end = (
+            datetime.fromisoformat(metadata[key].replace("Z", "+00:00"))
+            for key in TIMESTAMPS
+        )
+    except (AttributeError, ValueError):
+        raise ValueError("invalid recorded UTC run timestamps") from None
+    if any(stamp.utcoffset() != timedelta(0) for stamp in (warmup, sample, end)):
+        raise ValueError("recorded run timestamps must specify UTC")
+    wall_warmup = (sample - warmup).total_seconds()
+    wall_sample_ms = (end - sample).total_seconds() * 1000
+    if not warmup <= sample < end or wall_warmup < max(0, metadata["warmup_s"] - 1):
+        raise ValueError("recorded wall-clock warm-up or run order is inconsistent")
+    if abs(wall_sample_ms - elapsed_ms) > max(1000, 2 * metadata["interval_ms"]):
+        raise ValueError("recorded UTC sampling window disagrees with elapsed samples")
+    return warmup, end
 
 
 def compare(manifest, root, *, diagnostic=False):
@@ -47,6 +72,8 @@ def compare(manifest, root, *, diagnostic=False):
     seen = set()
     positions = {name: set() for name in APPS}
     summaries = []
+    previous_end = None
+    have_window = None
     for trial in trials:
         order = trial["order"]
         runs = trial["runs"]
@@ -104,6 +131,16 @@ def compare(manifest, root, *, diagnostic=False):
             declared_end = md["duration_s"] * 1000
             if not declared_end * 0.9 <= data["last_elapsed_ms"] <= declared_end + 2 * md["interval_ms"]:
                 raise ValueError(f"{name}: observed samples do not span the declared measurement window")
+            window = measured_window(md, data["last_elapsed_ms"], diagnostic=diagnostic)
+            if have_window is None:
+                have_window = window is not None
+            if have_window != (window is not None):
+                raise ValueError("cannot mix timestamped and legacy runs")
+            if window is not None:
+                start, end = window
+                if previous_end is not None and start < previous_end:
+                    raise ValueError("run windows overlap or measured launch order differs from the manifest")
+                previous_end = end
             sample[name] = data["metrics"]
         floor = min(host_process_counts)
         if max(host_process_counts) - floor > max(5, floor // 10):
@@ -135,6 +172,7 @@ def compare(manifest, root, *, diagnostic=False):
     return {
         "scenario": scenario,
         "diagnostic_only": diagnostic,
+        "run_chronology_verified": have_window,
         "scope": (
             "one PID per tool; working sets may share memory; excludes helpers and UI latency"
             if scope == "root"

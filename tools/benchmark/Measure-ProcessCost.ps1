@@ -77,7 +77,9 @@ if ($RecordImageSha) {
 }
 $helperSha = @($helperShaById.Values | Sort-Object)
 $processesBefore = @(Get-Process).Count
+$warmupStarted = [DateTime]::UtcNow
 if ($WarmupSeconds) { Start-Sleep -Seconds $WarmupSeconds }
+$sampleStarted = [DateTime]::UtcNow
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $observations = [System.Collections.Generic.List[object]]::new()
 $previous = Observe
@@ -108,6 +110,7 @@ for ($deadline = $IntervalMs; $deadline -le $limit; ) {
     # Anchor to planned times without creating catch-up bursts after a delay.
     $deadline = [Math]::Max($deadline + $IntervalMs, ([Math]::Floor($now / $IntervalMs) + 1) * $IntervalMs)
 }
+$sampleEnded = [DateTime]::UtcNow
 if ($RecordImageSha) {
     if ((ImageIdentity $TargetPid ($initial.born[$TargetPid])) -ne $imageSha) { throw 'The root executable changed during sampling.' }
     foreach ($id in $AdditionalPid) {
@@ -121,6 +124,9 @@ if ($observations.Count -lt 2) { throw 'Need two or more samples. Increase the d
 [ordered]@{
     label = $Label
     utc = [DateTime]::UtcNow.ToString('o')
+    warmup_started_utc = $warmupStarted.ToString('o')
+    sample_started_utc = $sampleStarted.ToString('o')
+    sample_ended_utc = $sampleEnded.ToString('o')
     os_build = $os.BuildNumber
     os_version = $os.Version
     logical_processors = $cores

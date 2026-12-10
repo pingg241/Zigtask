@@ -45,7 +45,10 @@ Use the actual order and settings, not the example values. Then run
 report checks sampling settings, stable executable hashes per tool, distinct
 runs, rotation, sample coverage and comparable observed system process counts.
 It requires at least 60 seconds of warm-up, 300 seconds of samples at 1 Hz,
-and verifies that recorded elapsed timestamps cover the stated window.
+and verifies that recorded elapsed timestamps cover the stated window. Fresh
+formal captures also require the collector's actual UTC warm-up/start/end times
+to match the declared sequential trial order, without overlapping runs.
+Captures from earlier collectors are accepted only in diagnostic mode.
 Use `--diagnostic` only to test the tooling with shorter runs; those reports are
 marked as diagnostic and are not evidence of comparative performance.
 It reports medians of the per-run statistics, plus paired deltas and their
