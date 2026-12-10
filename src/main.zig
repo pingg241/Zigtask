@@ -1408,7 +1408,7 @@ fn showProcessDetails(row: *const sampler.Row) void {
     const elevated = if (live) |d| d.elevated else null;
     const architecture = if (live) |d| d.architecture else null;
     const stats = win.decimal(
-        "Architecture  {s}{s}\r\nElevated  {s}\r\nHandles  {s}\r\nPriority class  {s}\r\nProcess I/O read  {s} bytes\r\nProcess I/O write  {s} bytes\r\n\r\nImage path\r\n",
+        "Architecture  {s}{s}\r\nElevated  {s}\r\nHandles  {s}\r\nPriority class  {s}\r\nProcess I/O read  {s} bytes\r\nProcess I/O write  {s} bytes\r\n",
         .{
             architectureName(architecture),                                    if (architecture != null and architecture.?.translated) " (WOW64)" else "",
             if (elevated) |v| (if (v) "Yes" else "No") else "--",              unitCount(if (handles) |v| @as(u64, v) else null, &handles_buf),
@@ -1417,9 +1417,40 @@ fn showProcessDetails(row: *const sampler.Row) void {
         },
         &metric,
     );
-    const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, image }, 0) catch return;
+    var runtime_buf: [224]u16 = undefined;
+    const runtime = if (live) |d| processRuntimeText(d, &runtime_buf) else w("");
+    const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, runtime, w("\r\nImage path\r\n"), image }, 0) catch return;
     defer alloc.free(text);
     _ = c.MessageBoxW(app.window, text.ptr, w("Process details"), c.MB_OK | c.MB_ICONINFORMATION);
+}
+
+fn processRuntimeText(details: sampler.Details, out: []u16) []const u16 {
+    var date_buf: [32]u8 = undefined;
+    var affinity_buf: [16]u8 = undefined;
+    const started = if (details.started_utc) |date|
+        std.fmt.bufPrint(&date_buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
+            date.wYear, date.wMonth, date.wDay, date.wHour, date.wMinute, date.wSecond,
+        }) catch "--"
+    else
+        "--";
+    const affinity = if (details.affinity) |mask|
+        std.fmt.bufPrint(&affinity_buf, "{d} / {d}", .{ mask.allowed, mask.active }) catch "--"
+    else
+        "--";
+    const ticks_per_second = 10_000_000;
+    const ticks_per_ms = ticks_per_second / 1_000;
+    return win.decimal(
+        "Started (UTC)  {s}\r\nCPU time (user)  {d}.{d:0>3} s\r\nCPU time (kernel)  {d}.{d:0>3} s\r\nAllowed logical CPUs (single group)  {s}\r\n",
+        .{
+            started,
+            details.user_ticks / ticks_per_second,
+            details.user_ticks % ticks_per_second / ticks_per_ms,
+            details.kernel_ticks / ticks_per_second,
+            details.kernel_ticks % ticks_per_second / ticks_per_ms,
+            affinity,
+        },
+        out,
+    );
 }
 
 fn architectureName(architecture: ?sampler.Architecture) []const u8 {
@@ -1937,6 +1968,24 @@ fn smokeCheck() void {
             const verified = details.elevated != null and details.architecture != null and details.architecture.?.machine == expected;
             smokeExpect(verified, "own process architecture or token elevation missing");
             if (verified) smokeLog("Verified read-only process architecture and token elevation on self\r\n");
+            const timing_ok = if (details.started_utc) |date| blk: {
+                var round_trip: c.FILETIME = undefined;
+                if (c.SystemTimeToFileTime(&date, &round_trip) == 0) break :blk false;
+                const milliseconds = win.ticks(round_trip) / 10_000;
+                break :blk milliseconds == self.counters.id.born / 10_000 and
+                    details.user_ticks + details.kernel_ticks >= self.counters.work;
+            } else false;
+            const affinity_ok = if (sampler.hasSingleProcessorGroup())
+                if (details.affinity) |mask| mask.allowed > 0 and mask.allowed <= mask.active else false
+            else
+                details.affinity == null;
+            var runtime_buf: [224]u16 = undefined;
+            const text = processRuntimeText(details, &runtime_buf);
+            const display_ok = std.mem.indexOf(u16, text, w("Started (UTC)")) != null and
+                std.mem.indexOf(u16, text, w("CPU time (kernel)")) != null and
+                std.mem.indexOf(u16, text, w("Allowed logical CPUs")) != null;
+            smokeExpect(timing_ok and affinity_ok and display_ok, "own process runtime detail or processor-group handling missing");
+            if (timing_ok and affinity_ok and display_ok) smokeLog("Native process start, split CPU time and single-group affinity handling verified\r\n");
         }
         smokeExpect(if (detail) |d| d.image != null and d.handles != null and d.io != null and d.priority_class != null else false, "current process restricted details missing");
         smokeExpect(privateCommit(self) != null, "current process private commit missing");
