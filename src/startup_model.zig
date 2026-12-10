@@ -1,7 +1,25 @@
 const std = @import("std");
 const Text = @import("session_model.zig").Text;
 
-pub const Source = enum { current_user_run, machine_run, machine_run_32, current_user_folder, shared_folder };
+pub const Source = enum {
+    current_user_run,
+    machine_run,
+    machine_run_32,
+    current_user_folder,
+    shared_folder,
+    current_user_once,
+    machine_once,
+    machine_once_32,
+
+    pub fn isOneTime(self: Source) bool {
+        return switch (self) {
+            .current_user_once, .machine_once, .machine_once_32 => true,
+            else => false,
+        };
+    }
+};
+
+pub const source_count = @typeInfo(Source).@"enum".field_names.len;
 pub const Row = struct {
     source: Source,
     name: Text(160) = .{},
@@ -78,4 +96,15 @@ test "startup folder filters directories, hidden files and desktop metadata" {
     try std.testing.expect(!visibleFile(w("App.lnk"), 0x2));
     try std.testing.expect(!visibleFile(w("App.lnk"), 0x4));
     try std.testing.expect(!visibleFile(w("App.lnk"), 0x10));
+}
+
+test "one-time startup entries stay distinct from persistent entries, even with same name" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    var table: Table = .{};
+    try std.testing.expect(table.append(.current_user_once, w("Updater"), w("update-once.exe")));
+    try std.testing.expect(table.append(.current_user_run, w("Updater"), w("update-always.exe")));
+    table.sort();
+    try std.testing.expect(!table.items()[0].source.isOneTime());
+    try std.testing.expect(table.items()[1].source.isOneTime());
+    try std.testing.expectEqualSlices(u16, w("update-once.exe"), table.items()[1].target.get());
 }
