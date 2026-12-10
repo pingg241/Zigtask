@@ -1109,7 +1109,7 @@ fn showServiceDetails() void {
     };
     const dialog = inventory_text.serviceDetails(alloc, entry, &info) catch return;
     defer alloc.free(dialog);
-    _ = c.MessageBoxW(app.window, dialog.ptr, w("Service details (read-only)"), c.MB_OK | c.MB_ICONINFORMATION);
+    showReadOnlyDetails(w("Service details (read-only)"), dialog);
 }
 
 fn requestStartup() void {
@@ -1406,7 +1406,12 @@ fn showProcessDetails(row: *const sampler.Row) void {
     const runtime = if (live) |d| processRuntimeText(d, &runtime_buf) else w("");
     const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, runtime, w("\r\nImage path\r\n"), image }, 0) catch return;
     defer alloc.free(text);
-    _ = c.MessageBoxW(app.window, text.ptr, w("Process details"), c.MB_OK | c.MB_ICONINFORMATION);
+    showReadOnlyDetails(w("Process details"), text);
+}
+
+fn showReadOnlyDetails(title: [:0]const u16, text: [:0]const u16) void {
+    if (c.zt_show_readonly_details(app.window, title.ptr, text.ptr) == 0)
+        _ = c.MessageBoxW(app.window, text.ptr, title.ptr, c.MB_OK | c.MB_ICONINFORMATION);
 }
 
 fn processRuntimeText(details: sampler.Details, out: []u16) []const u16 {
@@ -1913,6 +1918,14 @@ fn smokeSavedView() bool {
     return c.RegDeleteKeyW(root, &path) == c.ERROR_SUCCESS and verified;
 }
 
+fn smokeDetailsDialog() bool {
+    const text = alloc.allocSentinel(u16, 36_000, 0) catch return false;
+    defer alloc.free(text);
+    @memset(text, 'x');
+    @memcpy(text[text.len - 5 ..], w(" end!"));
+    return c.zt_test_readonly_details(app.window, text.ptr, @intCast(text.len)) != 0;
+}
+
 fn smokeCheck() void {
     const row = snapshot().lookup(c.GetCurrentProcessId());
     const metrics = if (row) |self| self.counters.id.born != 0 and self.cpu != null and self.memory != null else false;
@@ -1930,6 +1943,9 @@ fn smokeCheck() void {
     if ((!metrics or !current or !sampled_io) and app.observations < 6) return;
 
     app.passed = true;
+    const details_dialog = smokeDetailsDialog();
+    smokeExpect(details_dialog, "native read-only details did not retain or select long text");
+    if (details_dialog) smokeLog("Native read-only details retained and selected 36000 UTF-16 units without clipboard access\r\n");
     smokeExpect(!isTopmost(), "normal launch unexpectedly pinned the window");
     smokePage(topmost_id, null);
     smokeExpect(isTopmost(), "View did not pin the window");

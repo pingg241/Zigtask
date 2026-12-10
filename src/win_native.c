@@ -115,19 +115,24 @@ static void zt_dialog_item(WORD **at, DWORD style, WORD x, WORD y, WORD w, WORD 
     zt_dialog_word(at, 0);
 }
 
-static void zt_argument_template(WORD *p) {
+static WORD *zt_dialog_header(WORD *p, WORD count, WORD width, WORD height, const WCHAR *title) {
     zt_dialog_dword(&p, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT);
     zt_dialog_dword(&p, 0);
-    zt_dialog_word(&p, 4);   /* item count */
+    zt_dialog_word(&p, count);
     zt_dialog_word(&p, 0);
     zt_dialog_word(&p, 0);
-    zt_dialog_word(&p, 236);
-    zt_dialog_word(&p, 78);
+    zt_dialog_word(&p, width);
+    zt_dialog_word(&p, height);
     zt_dialog_word(&p, 0);   /* no menu */
     zt_dialog_word(&p, 0);   /* default dialog class */
-    zt_dialog_string(&p, L"Program arguments");
+    zt_dialog_string(&p, title);
     zt_dialog_word(&p, 9);
     zt_dialog_string(&p, L"Segoe UI");
+    return p;
+}
+
+static void zt_argument_template(WORD *p) {
+    p = zt_dialog_header(p, 4, 236, 78, L"Program arguments");
     zt_dialog_item(&p, SS_LEFT, 8, 8, 220, 15, (WORD)-1, 0x0082, L"Optional arguments for the selected executable:");
     zt_dialog_item(&p, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 8, 28, 220, 14, ZT_ARGUMENT_EDIT, 0x0081, L"");
     zt_dialog_item(&p, WS_TABSTOP | BS_DEFPUSHBUTTON, 112, 56, 54, 14, IDOK, 0x0080, L"Continue");
@@ -157,6 +162,77 @@ int zt_argument_template_valid(HWND owner) {
         GetDlgItem(dialog, IDOK) != NULL && GetDlgItem(dialog, IDCANCEL) != NULL;
     DestroyWindow(dialog);
     return valid;
+}
+
+typedef struct {
+    const WCHAR *title;
+    const WCHAR *text;
+    BOOL initialized;
+} ZtReadOnlyText;
+
+enum { ZT_DETAILS_EDIT = 1001, ZT_DETAILS_COPY = 1002 };
+
+static INT_PTR CALLBACK zt_details_dialog(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INITDIALOG) {
+        ZtReadOnlyText *data = (ZtReadOnlyText *)lp;
+        HWND edit = GetDlgItem(dialog, ZT_DETAILS_EDIT);
+        data->initialized = edit != NULL && SetWindowTextW(dialog, data->title) && SetWindowTextW(edit, data->text);
+        if (data->initialized) SendMessageW(edit, EM_SETSEL, 0, 0);
+        return TRUE;
+    }
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL))) {
+        EndDialog(dialog, 1);
+        return TRUE;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == ZT_DETAILS_COPY) {
+        HWND edit = GetDlgItem(dialog, ZT_DETAILS_EDIT);
+        if (edit) {
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            SendMessageW(edit, WM_COPY, 0, 0);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void zt_details_template(WORD *p) {
+    p = zt_dialog_header(p, 4, 296, 174, L"Details");
+    zt_dialog_item(&p, SS_LEFT, 8, 8, 280, 12, (WORD)-1, 0x0082, L"Read-only details. Select text to copy.");
+    zt_dialog_item(&p, WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_READONLY,
+        8, 22, 280, 124, ZT_DETAILS_EDIT, 0x0081, L"");
+    zt_dialog_item(&p, WS_TABSTOP | BS_PUSHBUTTON, 170, 152, 56, 14, ZT_DETAILS_COPY, 0x0080, L"Copy all");
+    zt_dialog_item(&p, WS_TABSTOP | BS_DEFPUSHBUTTON, 232, 152, 56, 14, IDOK, 0x0080, L"Close");
+}
+
+int zt_show_readonly_details(HWND owner, const WCHAR *title, const WCHAR *text) {
+    ZtReadOnlyText data = {title, text, FALSE};
+    __declspec(align(4)) WORD tpl[512];
+    zt_details_template(tpl);
+    INT_PTR result = DialogBoxIndirectParamW(GetModuleHandleW(NULL), (const DLGTEMPLATE *)tpl, owner,
+        zt_details_dialog, (LPARAM)&data);
+    return result == 1 && data.initialized;
+}
+
+int zt_test_readonly_details(HWND owner, const WCHAR *text, DWORD length) {
+    ZtReadOnlyText data = {L"Read-only fixture", text, FALSE};
+    __declspec(align(4)) WORD tpl[512];
+    zt_details_template(tpl);
+    HWND dialog = CreateDialogIndirectParamW(GetModuleHandleW(NULL), (const DLGTEMPLATE *)tpl, owner,
+        zt_details_dialog, (LPARAM)&data);
+    if (!dialog) return 0;
+    HWND edit = GetDlgItem(dialog, ZT_DETAILS_EDIT);
+    const LONG_PTR expected = ES_MULTILINE | ES_READONLY | WS_VSCROLL;
+    int ok = data.initialized && edit && (GetWindowLongPtrW(edit, GWL_STYLE) & expected) == expected &&
+        (DWORD)GetWindowTextLengthW(edit) == length && GetDlgItem(dialog, ZT_DETAILS_COPY) &&
+        GetDlgItem(dialog, IDOK);
+    if (ok) {
+        DWORD lo = 0, hi = 0;
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+        SendMessageW(edit, EM_GETSEL, (WPARAM)&lo, (LPARAM)&hi);
+        ok = lo == 0 && hi == length;
+    }
+    DestroyWindow(dialog);
+    return ok;
 }
 
 int zt_open_startup_settings(HWND window) {
