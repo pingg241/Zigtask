@@ -1,0 +1,135 @@
+"""Compare matched desktop process-cost runs without pooling raw samples."""
+import argparse
+import csv
+import json
+from pathlib import Path
+import re
+import statistics
+
+from summarize import summarize
+
+APPS = ("zigtask", "taskmgr", "argus")
+SETUP = ("os_build", "os_version", "logical_processors", "warmup_s", "duration_s", "interval_ms")
+METRICS = ("machine_cpu_pct", "working_set_bytes", "private_bytes", "handles")
+SHA = re.compile(r"[0-9a-f]{64}\Z", re.IGNORECASE)
+
+
+def json_file(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def recorded_settings(metadata):
+    required_positive = ("logical_processors", "duration_s", "interval_ms")
+    if any(type(metadata[key]) is not int or metadata[key] <= 0 for key in required_positive):
+        raise ValueError("invalid recorded measurement settings")
+    warmup = metadata["warmup_s"]
+    if type(warmup) is not int or warmup < 0:
+        raise ValueError("invalid recorded warm-up")
+    return tuple(metadata[field] for field in SETUP)
+
+
+def compare(manifest, root):
+    scenario = manifest.get("scenario")
+    if not isinstance(scenario, str) or not scenario.strip():
+        raise ValueError("record the matching desktop view and settings in scenario")
+    trials = manifest.get("trials")
+    if not isinstance(trials, list) or len(trials) < 5:
+        raise ValueError("need at least five matched trials with one run of each app")
+    if manifest.get("same_desktop_and_settings") is not True:
+        raise ValueError("must confirm same desktop, privilege, power, size, DPI and refresh settings")
+    root = root.resolve()
+    timing = None
+    versions = {}
+    seen = set()
+    positions = {name: set() for name in APPS}
+    summaries = []
+    for trial in trials:
+        order = trial["order"]
+        runs = trial["runs"]
+        if sorted(order) != sorted(APPS) or set(runs) != set(APPS):
+            raise ValueError("every trial must record each app and its actual launch order")
+        sample = {}
+        host_process_counts = []
+        for pos, name in enumerate(order):
+            positions[name].add(pos)
+            path = (root / runs[name]).resolve()
+            if not path.is_relative_to(root) or path.suffix != ".csv" or path in seen:
+                raise ValueError("each run must have a unique CSV below the manifest directory")
+            seen.add(path)
+            metadata_path = path.with_suffix(".meta.json").resolve()
+            if not metadata_path.is_relative_to(root):
+                raise ValueError("run metadata must be below the manifest directory")
+            md = json_file(metadata_path)
+            key = recorded_settings(md)
+            if timing is None:
+                timing = key
+            if key != timing:
+                raise ValueError("OS, CPU or sampling settings differ")
+            for field in ("total_processes_before", "total_processes_after"):
+                count = md[field]
+                if type(count) is not int or count <= 0:
+                    raise ValueError("invalid host process count")
+                host_process_counts.append(count)
+            digest = md.get("image_sha256")
+            if not isinstance(digest, str) or not SHA.fullmatch(digest):
+                raise ValueError(f"{name}: missing measured executable SHA-256")
+            if versions.setdefault(name, digest.lower()) != digest.lower():
+                raise ValueError(f"{name}: measured binary changed")
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                data = summarize(csv.DictReader(stream))
+            if data["samples"] != md.get("samples"):
+                raise ValueError(f"{name}: CSV and metadata sample count differ")
+            expected = md["duration_s"] * 1000 // md["interval_ms"]
+            if data["samples"] * 10 < expected * 9 or data["samples"] > expected:
+                raise ValueError(f"{name}: incomplete or excessive sample count")
+            sample[name] = data["metrics"]
+        floor = min(host_process_counts)
+        if max(host_process_counts) - floor > max(5, floor // 10):
+            raise ValueError("trial host process counts differ by more than 10% or five processes")
+        summaries.append(sample)
+    if any(len(p) < len(APPS) for p in positions.values()):
+        raise ValueError("rotate all apps through each launch position")
+    if len(set(versions.values())) != len(APPS):
+        raise ValueError("expected three distinct measured executables")
+    report = {}
+    for target in APPS[1:]:
+        report[target] = {}
+        for metric in METRICS:
+            row = {}
+            for stat in ("median", "p95"):
+                a = [trial["zigtask"][metric][stat] for trial in summaries]
+                b = [trial[target][metric][stat] for trial in summaries]
+                delta = [x - y for x, y in zip(a, b)]
+                lower = sum(d < 0 for d in delta)
+                higher = sum(d > 0 for d in delta)
+                row[stat] = {
+                    "zigtask": statistics.median(a),
+                    "other": statistics.median(b),
+                    "median_paired_delta": statistics.median(delta),
+                    "paired_delta_range": [min(delta), max(delta)],
+                    "lower_tie_higher": [lower, len(delta) - lower - higher, higher],
+                }
+            report[target][metric] = row
+    return {
+        "scenario": scenario,
+        "scope": "one PID per tool; working sets may share memory; excludes helpers and UI latency",
+        "settings": dict(zip(SETUP, timing)),
+        "matched_trials": len(summaries),
+        "image_sha256": versions,
+        "comparison": report,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    args = parser.parse_args()
+    try:
+        result = compare(json_file(args.manifest), args.manifest.parent)
+    except (OSError, TypeError, ValueError, KeyError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()
