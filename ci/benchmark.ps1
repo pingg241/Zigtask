@@ -15,7 +15,13 @@ try {
         if ($stamp -le $last -or [int64]$point.working_set_bytes -le 0) { throw 'Benchmark collector produced invalid counters' }
         $last = $stamp
     }
-    Write-Host "PASS: read-only process cost collector ($($samples.Count) samples), not a comparison benchmark"
+    $summaryJson = & python tools/benchmark/summarize.py "$prefix.csv"
+    if ($LASTEXITCODE -ne 0) { throw 'Read-only collector output failed monotonic window validation' }
+    $summary = $summaryJson | ConvertFrom-Json
+    if ($summary.samples -ne $samples.Count -or $summary.last_elapsed_ms -lt 1800 -or $summary.last_elapsed_ms -gt 3000) {
+        throw 'Read-only collector did not cover the intended two-second diagnostic window'
+    }
+    Write-Host "PASS: read-only process cost collector ($($samples.Count) samples), elapsed window verified; not a comparison benchmark"
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force
 }

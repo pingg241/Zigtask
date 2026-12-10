@@ -37,32 +37,62 @@ class CompareTest(unittest.TestCase):
                 )
 
     def test_compares_trial_medians_and_spread_not_pooled_samples(self):
-        report = compare(self.manifest, self.root)
+        report = compare(self.manifest, self.root, diagnostic=True)
         self.assertEqual(report["matched_trials"], 5)
         result = report["comparison"]["argus"]["handles"]["median"]
         self.assertEqual(result["median_paired_delta"], -2)
         self.assertEqual(result["paired_delta_range"], [-2, -2])
         self.assertEqual(result["lower_tie_higher"], [5, 0, 0])
 
+    def test_short_series_is_diagnostic_only(self):
+        with self.assertRaisesRegex(ValueError, "need at least 60 s"):
+            compare(self.manifest, self.root)
+        report = compare(self.manifest, self.root, diagnostic=True)
+        self.assertIs(report["diagnostic_only"], True)
+
+    def test_formal_run_accepts_actual_five_minute_samples(self):
+        for path in self.root.glob("*.csv"):
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=("elapsed_ms", *FIELDS))
+                writer.writeheader()
+                for i in range(1, 301):
+                    writer.writerow({"elapsed_ms": i * 1000, **dict.fromkeys(FIELDS, 1), "interval_ms": 1000})
+            meta_path = path.with_suffix(".meta.json")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta.update(duration_s=300, samples=300)
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        report = compare(self.manifest, self.root)
+        self.assertIs(report["diagnostic_only"], False)
+        self.assertEqual(report["matched_trials"], 5)
+
+    def test_rejects_metadata_window_that_does_not_match_samples(self):
+        path = self.root / "argus-4.csv"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for i in (1, 2):
+            lines[i] = str(10 + (i - 1) * 1000) + "," + lines[i].split(",", 1)[1]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "declared measurement window"):
+            compare(self.manifest, self.root, diagnostic=True)
+
     def test_refuses_reused_run(self):
         self.manifest["trials"][4]["runs"] = self.manifest["trials"][0]["runs"]
         with self.assertRaisesRegex(ValueError, "unique CSV"):
-            compare(self.manifest, self.root)
+            compare(self.manifest, self.root, diagnostic=True)
 
     def test_refuses_different_host_settings(self):
         path = self.root / "argus-4.meta.json"
         metadata = json.loads(path.read_text(encoding="utf-8"))
         path.write_text(json.dumps(dict(metadata, logical_processors=16)), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "settings differ"):
-            compare(self.manifest, self.root)
+            compare(self.manifest, self.root, diagnostic=True)
 
     def test_refuses_missing_sha_and_unrotated_order(self):
         for trial in self.manifest["trials"]:
             trial["order"] = APPS
         with self.assertRaisesRegex(ValueError, "rotate"):
-            compare(self.manifest, self.root)
+            compare(self.manifest, self.root, diagnostic=True)
         path = self.root / "argus-4.meta.json"
         metadata = json.loads(path.read_text(encoding="utf-8"))
         path.write_text(json.dumps(dict(metadata, image_sha256=None)), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "SHA-256"):
-            compare(self.manifest, self.root)
+            compare(self.manifest, self.root, diagnostic=True)

@@ -44,6 +44,10 @@ Use the actual order and settings, not the example values. Then run
 `python tools/benchmark/compare_desktop.py .\captures\processes.json`. The
 report checks sampling settings, stable executable hashes per tool, distinct
 runs, rotation, sample coverage and comparable observed system process counts.
+It requires at least 60 seconds of warm-up, 300 seconds of samples at 1 Hz,
+and verifies that recorded elapsed timestamps cover the stated window.
+Use `--diagnostic` only to test the tooling with shorter runs; those reports are
+marked as diagnostic and are not evidence of comparative performance.
 It reports medians of the per-run statistics, plus paired deltas and their
 ranges. It measures one PID per tool; it does not attribute helpers, prove
 equivalent privilege or foreground state, or measure visual latency.

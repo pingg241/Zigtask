@@ -28,7 +28,7 @@ def recorded_settings(metadata):
     return tuple(metadata[field] for field in SETUP)
 
 
-def compare(manifest, root):
+def compare(manifest, root, *, diagnostic=False):
     scenario = manifest.get("scenario")
     if not isinstance(scenario, str) or not scenario.strip():
         raise ValueError("record the matching desktop view and settings in scenario")
@@ -65,6 +65,8 @@ def compare(manifest, root):
                 timing = key
             if key != timing:
                 raise ValueError("OS, CPU or sampling settings differ")
+            if not diagnostic and (md["warmup_s"] < 60 or md["duration_s"] < 300 or md["interval_ms"] != 1000):
+                raise ValueError("matched desktop runs need at least 60 s warm-up, 300 s sampling and a 1 s interval")
             for field in ("total_processes_before", "total_processes_after"):
                 count = md[field]
                 if type(count) is not int or count <= 0:
@@ -82,6 +84,9 @@ def compare(manifest, root):
             expected = md["duration_s"] * 1000 // md["interval_ms"]
             if data["samples"] * 10 < expected * 9 or data["samples"] > expected:
                 raise ValueError(f"{name}: incomplete or excessive sample count")
+            declared_end = md["duration_s"] * 1000
+            if not declared_end * 0.9 <= data["last_elapsed_ms"] <= declared_end + 2 * md["interval_ms"]:
+                raise ValueError(f"{name}: observed samples do not span the declared measurement window")
             sample[name] = data["metrics"]
         floor = min(host_process_counts)
         if max(host_process_counts) - floor > max(5, floor // 10):
@@ -112,6 +117,7 @@ def compare(manifest, root):
             report[target][metric] = row
     return {
         "scenario": scenario,
+        "diagnostic_only": diagnostic,
         "scope": "one PID per tool; working sets may share memory; excludes helpers and UI latency",
         "settings": dict(zip(SETUP, timing)),
         "matched_trials": len(summaries),
@@ -123,9 +129,10 @@ def compare(manifest, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
+    parser.add_argument("--diagnostic", action="store_true", help="allow a shorter non-comparative tooling check")
     args = parser.parse_args()
     try:
-        result = compare(json_file(args.manifest), args.manifest.parent)
+        result = compare(json_file(args.manifest), args.manifest.parent, diagnostic=args.diagnostic)
     except (OSError, TypeError, ValueError, KeyError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))

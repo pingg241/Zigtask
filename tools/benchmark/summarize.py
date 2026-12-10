@@ -10,11 +10,14 @@ FIELDS = ("machine_cpu_pct", "working_set_bytes", "private_bytes", "handles", "i
 
 def summarize(rows):
     samples = {k: [] for k in FIELDS}
-    previous = -1.0
+    previous = None
     for row in rows:
         stamp = float(row["elapsed_ms"])
-        if not math.isfinite(stamp) or stamp <= previous:
+        if not math.isfinite(stamp) or stamp < 0 or (previous is not None and stamp <= previous):
             raise ValueError("expected increasing finite elapsed_ms")
+        span = float(row["interval_ms"])
+        if previous is not None and not math.isclose(stamp - previous, span, rel_tol=0, abs_tol=0.01):
+            raise ValueError("interval_ms disagrees with successive elapsed_ms")
         previous = stamp
         for key, values in samples.items():
             value = float(row[key])
@@ -26,6 +29,7 @@ def summarize(rows):
         raise ValueError("need at least two samples")
     return {
         "samples": count,
+        "last_elapsed_ms": previous,
         "metrics": {
             key: {
                 "median": statistics.median(values),
