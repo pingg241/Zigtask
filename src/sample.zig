@@ -10,7 +10,7 @@ pub const Row = struct {
     name: [260]u16,
     threads: u32,
     parent: u32,
-    memory: ?usize = null,
+    memory: ?Memory = null,
     cpu: ?u16 = null,
     work_delta: ?u64 = null,
     session: ?u32 = null,
@@ -19,6 +19,8 @@ pub const Row = struct {
         return a.counters.id.pid < b.counters.id.pid;
     }
 };
+
+pub const Memory = struct { working_set: u64, private_commit: u64 };
 
 pub const Snapshot = struct {
     rows: std.ArrayList(Row) = .empty,
@@ -146,19 +148,39 @@ fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup) void {
             if (c.ProcessIdToSessionId(pid, &session_id) != 0) row.session = session_id;
         }
     }
-    var memory: c.PROCESS_MEMORY_COUNTERS = undefined;
-    if (c.GetProcessMemoryInfo(handle, &memory, @sizeOf(@TypeOf(memory))) != 0) row.memory = memory.WorkingSetSize;
+    var memory: c.PROCESS_MEMORY_COUNTERS_EX = undefined;
+    if (c.GetProcessMemoryInfo(handle, @ptrCast(&memory), @sizeOf(@TypeOf(memory))) != 0) {
+        row.memory = .{ .working_set = memory.WorkingSetSize, .private_commit = memory.PrivateUsage };
+    }
 }
 
-// All live detail queries use the same revalidated handle.
-pub fn pathFor(id: model.Identity, buf: []u16) ?[:0]const u16 {
+pub const Details = struct {
+    image: ?[:0]const u16,
+    handles: ?u32,
+    priority_class: ?u32,
+    io: ?c.IO_COUNTERS,
+};
+
+// All live detail queries use the same revalidated, limited-access handle.
+pub fn detailsFor(id: model.Identity, buf: []u16) ?Details {
     if (id.born == 0) return null;
     const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) orelse return null;
     defer _ = c.CloseHandle(h);
     const current = processTimes(h, id.pid) orelse return null;
     if (!current.id.same(id)) return null;
     var len: u32 = @intCast(buf.len);
-    if (c.QueryFullProcessImageNameW(h, 0, buf.ptr, &len) == 0 or len >= buf.len) return null;
-    buf[len] = 0;
-    return buf[0..len :0];
+    const image: ?[:0]const u16 = if (c.QueryFullProcessImageNameW(h, 0, buf.ptr, &len) != 0 and len < buf.len) blk: {
+        buf[len] = 0;
+        break :blk buf[0..len :0];
+    } else null;
+    var handles: u32 = 0;
+    const count: ?u32 = if (c.GetProcessHandleCount(h, &handles) != 0) handles else null;
+    const priority = c.GetPriorityClass(h);
+    var io: c.IO_COUNTERS = undefined;
+    return .{
+        .image = image,
+        .handles = count,
+        .priority_class = if (priority == 0) null else priority,
+        .io = if (c.GetProcessIoCounters(h, &io) != 0) io else null,
+    };
 }
