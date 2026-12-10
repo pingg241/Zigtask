@@ -88,6 +88,10 @@ const App = struct {
     window_menus: menus.Handles = .{},
     process_column_widths: [process_column_count]i32 = process_widths,
     refresh_mode: Refresh = .normal,
+    pause_minimized: bool = false,
+    minimized: bool = false,
+    timer_ready: bool = false,
+    timer_period: ?u32 = null,
     list: c.HWND = null,
     edit: c.HWND = null,
     label: c.HWND = null,
@@ -460,6 +464,7 @@ fn columnWidth(index: usize) i32 {
 
 fn updateDisplayMenu() void {
     _ = c.CheckMenuItem(app.window_menus.view, topmost_id, if (isTopmost()) c.MF_CHECKED else c.MF_UNCHECKED);
+    _ = c.CheckMenuItem(app.window_menus.view, menus.pause_minimized_id, if (app.pause_minimized) c.MF_CHECKED else c.MF_UNCHECKED);
     for (2..process_column_count) |i|
         _ = c.CheckMenuItem(app.window_menus.view, @intCast(column_command + i), if (columnWidth(i) > 0) c.MF_CHECKED else c.MF_UNCHECKED);
 }
@@ -484,16 +489,41 @@ fn toggleProcessColumn(index: usize) void {
     updateDisplayMenu();
 }
 
-fn setRefresh(mode: Refresh) bool {
-    if (mode.period()) |interval| {
+fn applyTimer(mode: Refresh, pause_minimized: bool) bool {
+    const desired = menus.effectivePeriod(mode, pause_minimized, app.minimized);
+    if (app.timer_period == desired) return true;
+    if (desired) |interval| {
         if (c.SetTimer(app.window, sample_timer, interval, null) == 0) return false;
-    } else if (app.refresh_mode != .paused and c.KillTimer(app.window, sample_timer) == 0) {
-        return false;
-    }
+    } else if (c.KillTimer(app.window, sample_timer) == 0) return false;
+    app.timer_period = desired;
+    return true;
+}
+
+fn setRefresh(mode: Refresh) bool {
+    if (!applyTimer(mode, app.pause_minimized)) return false;
     app.refresh_mode = mode;
     _ = c.CheckMenuRadioItem(app.window_menus.refresh, @backingInt(Refresh.high), @backingInt(Refresh.paused), @backingInt(mode), c.MF_BYCOMMAND);
     updateSummary();
     return true;
+}
+
+fn togglePauseMinimized() void {
+    const enabled = !app.pause_minimized;
+    if (!applyTimer(app.refresh_mode, enabled)) return;
+    app.pause_minimized = enabled;
+    updateDisplayMenu();
+}
+
+fn sizeChanged(minimized: bool) void {
+    const was_minimized = app.minimized;
+    app.minimized = minimized;
+    if (!minimized) layout();
+    if (was_minimized == minimized or !app.timer_ready) return;
+    if (!applyTimer(app.refresh_mode, app.pause_minimized)) {
+        _ = c.SetWindowTextW(app.summary, w("Could not update the refresh timer."));
+        return;
+    }
+    if (was_minimized and app.pause_minimized and app.timer_period != null) request();
 }
 
 fn controls() !void {
@@ -1861,6 +1891,17 @@ fn smokeCheck() void {
     smokeExpect(app.refresh_mode == .high, "high update rate did not resume");
     smokePage(@backingInt(Refresh.normal), null);
     smokeExpect(app.refresh_mode == .normal, "normal update rate not restored");
+    smokePage(menus.pause_minimized_id, null);
+    _ = c.ShowWindow(app.window, c.SW_MINIMIZE);
+    smokeExpect(app.minimized and app.pause_minimized and app.timer_period == null, "minimized refresh was not suspended");
+    const busy_before = app.busy;
+    _ = c.SendMessageW(app.window, c.WM_TIMER, sample_timer, 0);
+    smokeExpect(app.busy == busy_before, "queued timer escaped suspension while minimized");
+    _ = c.ShowWindow(app.window, c.SW_RESTORE);
+    smokeExpect(!app.minimized and app.refresh_mode == .normal and app.timer_period == 1000, "restore did not resume chosen refresh rate");
+    smokePage(menus.pause_minimized_id, null);
+    smokeExpect(!app.pause_minimized, "minimize suspension toggle did not reset");
+    if (app.passed) smokeLog("Native minimized-window sampling pause and resume verified\r\n");
     if (app.passed) smokeLog("Native refresh controls and paused timer suppression checked\r\n");
     smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
     smokeExpect(metrics, "current process identity, CPU or working set missing");
@@ -2236,7 +2277,7 @@ fn notify(lp: c.LPARAM) void {
 
 fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.LRESULT {
     switch (msg) {
-        c.WM_SIZE => layout(),
+        c.WM_SIZE => sizeChanged(wp == c.SIZE_MINIMIZED),
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
@@ -2255,13 +2296,15 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (wp != @intFromPtr(app.window_menus.view)) return c.DefWindowProcW(h, msg, wp, lp);
             updateDisplayMenu();
         },
-        c.WM_TIMER => if (wp == sample_timer and app.refresh_mode != .paused) request(),
+        c.WM_TIMER => if (wp == sample_timer and app.timer_period != null and
+            menus.effectivePeriod(app.refresh_mode, app.pause_minimized, app.minimized) != null) request(),
         c.WM_COMMAND => {
             const id = wp & 0xffff;
             if (lp == 0 and wp >> 16 == 0) {
                 if (menus.command(id)) |action| {
                     switch (action) {
                         .topmost => toggleAlwaysOnTop(),
+                        .pause_minimized => togglePauseMinimized(),
                         .column => |index| toggleProcessColumn(index),
                         .refresh => |mode| if (!setRefresh(mode)) {
                             _ = c.SetWindowTextW(app.summary, w("Could not change the automatic refresh rate."));
@@ -2494,6 +2537,7 @@ fn run() !void {
         _ = c.SetEvent(app.wake);
         thread.join();
     }
+    app.timer_ready = true;
     if (!setRefresh(.normal)) return error.TimerFailed;
     _ = c.ShowWindow(app.window, c.SW_SHOW);
     _ = c.UpdateWindow(app.window);
