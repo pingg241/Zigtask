@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Mode = enum { normal, smoke, disposable_child, disposable_tree_fixture, allow_end_task, allow_end_tree, allow_priority, allow_eco, allow_affinity, allow_service_start, allow_service_stop, allow_service_restart, argument_probe };
+pub const Mode = enum { normal, smoke, disposable_child, disposable_tree_fixture, disposable_history_window, allow_end_task, allow_end_tree, allow_priority, allow_eco, allow_affinity, allow_service_start, allow_service_stop, allow_service_restart, argument_probe };
 
 pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     // Zig's native wWinMain entry receives the full Windows command line.
@@ -13,6 +13,7 @@ pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
         .{ "--smoke", Mode.smoke },
         .{ "--disposable-child", Mode.disposable_child },
         .{ "--disposable-tree-fixture", Mode.disposable_tree_fixture },
+        .{ "--disposable-history-window", Mode.disposable_history_window },
         .{ "--allow-end-task", Mode.allow_end_task },
         .{ "--allow-end-tree", Mode.allow_end_tree },
         .{ "--allow-priority", Mode.allow_priority },
@@ -92,4 +93,10 @@ test "service controls require distinct exact flags alone" {
     try std.testing.expectEqual(Mode.allow_service_restart, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-restart")));
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-start --allow-service-stop")));
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-restart --allow-service-stop")));
+}
+
+test "owned history fixture uses its own exact flag" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expectEqual(Mode.disposable_history_window, try mode(std.testing.allocator, w("Zigtask.exe --disposable-history-window")));
+    try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --disposable-history-window --smoke")));
 }
