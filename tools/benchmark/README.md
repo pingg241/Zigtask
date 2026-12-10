@@ -18,3 +18,16 @@ measurement interval identical. Capture hashes and UI configuration alongside
 the results. A summary belongs to one run, not pooled adjacent or mismatched
 runs. Do not publish any comparison before measuring all three apps on the
 same machine.
+
+
+## Hosted process-list responsiveness
+
+After extracting the ordinary tested x64 package to `dist/smoke`,
+`./ci/filter-probe.ps1` launches precisely that executable in an isolated
+Windows test account. It polls for the first nonempty process list every
+20 ms, then sends the search field 30 measured no-match/clear pairs after
+two warm-up pairs. Each dispatch is timed through synchronous `WM_SETTEXT`
+return; a separate list query confirms no-match produced zero rows and
+clear produced a nonempty list. The runner controls only its own launched
+process. The procedure does not send actual keystrokes or measure paint,
+compositing, end-to-end input latency, or other applications.
