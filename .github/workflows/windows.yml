@@ -118,6 +118,10 @@ jobs:
       - name: Test release rules without accessing GitHub or publishing
         shell: bash
         run: bash ci/test-publish.sh
+      - name: Test paired benchmark reporting
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: python3 -m unittest discover -s tools/benchmark
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

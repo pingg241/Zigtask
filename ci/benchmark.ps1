@@ -3,10 +3,10 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ("zigtask-bench-" + [Guid]::NewGuid
 [void] (New-Item -Path $root -ItemType Directory)
 try {
     $prefix = Join-Path $root 'self'
-    ./tools/benchmark/Measure-ProcessCost.ps1 -TargetPid $PID -OutputPrefix $prefix -Label 'Hosted collector self-test' -WarmupSeconds 0 -DurationSeconds 2 -IntervalMs 500
+    ./tools/benchmark/Measure-ProcessCost.ps1 -TargetPid $PID -OutputPrefix $prefix -Label 'Hosted collector self-test' -WarmupSeconds 0 -DurationSeconds 2 -IntervalMs 500 -RecordImageSha
     $samples = @(Import-Csv -LiteralPath "$prefix.csv")
     $meta = Get-Content -LiteralPath "$prefix.meta.json" -Raw | ConvertFrom-Json
-    if ($samples.Count -lt 2 -or $samples.Count -ne $meta.samples -or $meta.logical_processors -le 0) {
+    if ($samples.Count -lt 2 -or $samples.Count -ne $meta.samples -or $meta.logical_processors -le 0 -or $meta.image_sha256 -notmatch '^[0-9a-f]{64}$') {
         throw 'Benchmark collector returned no usable process samples'
     }
     $last = -1
