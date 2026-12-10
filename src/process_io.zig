@@ -69,7 +69,7 @@ pub fn show(owner: c.HWND, id: Identity) bool {
     return c.zt_show_live_text(owner, title.ptr, &monitor, update) != 0;
 }
 
-fn writeOwnedFixture() bool {
+pub fn writeOwnedFixture() bool {
     var temp: [c.MAX_PATH]u16 = undefined;
     var path: [c.MAX_PATH]u16 = undefined;
     const location = c.GetTempPathW(temp.len, &temp);

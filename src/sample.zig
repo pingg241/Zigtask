@@ -4,6 +4,8 @@ const c = win.c;
 const model = @import("model.zig");
 const cpu_fallback = @import("cpu_fallback.zig");
 const pid_order = @import("pid_order.zig");
+const io_model = @import("process_io_rates.zig");
+const rates = @import("rates.zig");
 pub const limit = 16384;
 
 pub const Row = struct {
@@ -16,6 +18,7 @@ pub const Row = struct {
     work_delta: ?u64 = null,
     session: ?u32 = null,
     handles: ?u32 = null,
+    io_index: ?u16 = null,
 
     fn pid(row: *const Row) u32 {
         return row.counters.id.pid;
@@ -26,11 +29,15 @@ pub const Row = struct {
     }
 };
 
-pub const Fields = packed struct { sessions: bool = false, handles: bool = false };
+pub const Fields = packed struct { sessions: bool = false, handles: bool = false, io: bool = false };
 
 pub const Memory = struct { working_set: u64, private_commit: u64 };
 
+const IoSample = struct { counts: io_model.Counts, speeds: rates.Pair };
+
 pub const Snapshot = struct {
+    io_items: std.ArrayList(IoSample) = .empty,
+    io_tick: u64 = 0,
     rows: std.ArrayList(Row) = .empty,
     times: ?model.SystemTime = null,
     cpu_span: ?model.CapacitySample = null,
@@ -41,6 +48,15 @@ pub const Snapshot = struct {
 
     pub fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
         self.rows.deinit(allocator);
+        self.io_items.deinit(allocator);
+    }
+
+    pub fn ioRate(self: *const Snapshot, row: *const Row) rates.Pair {
+        return if (row.io_index) |i| self.io_items.items[i].speeds else .{};
+    }
+
+    pub fn ioCounts(self: *const Snapshot, row: *const Row) ?io_model.Counts {
+        return if (row.io_index) |i| self.io_items.items[i].counts else null;
     }
 
     pub fn lookupIndex(self: *const Snapshot, pid: u32) ?usize {
@@ -57,6 +73,8 @@ pub const Snapshot = struct {
 
     pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler, order: *std.ArrayList(u64), fields: Fields) !void {
         self.rows.clearRetainingCapacity();
+        self.io_items.clearRetainingCapacity();
+        if (fields.io) self.io_tick = c.GetTickCount64();
         self.truncated = false;
         const groups = c.GetActiveProcessorGroupCount();
         var capacity: ?u64 = null;
@@ -103,7 +121,20 @@ pub const Snapshot = struct {
             };
             row.name[row.name.len - 1] = 0;
             const old = previous.lookup(row.counters.id.pid);
-            readCounters(&row, win.ticks(started), if (fields.sessions) .{ .previous = old } else null, fields.handles);
+            var counts: ?io_model.Counts = null;
+            readCounters(&row, win.ticks(started), if (fields.sessions) .{ .previous = old } else null, fields.handles, if (fields.io) &counts else null);
+            if (counts) |readings| {
+                const point: io_model.Point = .{ .counts = readings, .tick_ms = self.io_tick, .id = row.counters.id };
+                const speed = if (old) |before| if (before.io_index) |previous_index|
+                    io_model.delta(point, .{ .counts = previous.io_items.items[previous_index].counts, .tick_ms = previous.io_tick, .id = before.counters.id })
+                else
+                    rates.Pair{} else rates.Pair{};
+                const index = self.io_items.items.len;
+                // Optional telemetry must not fail the normal process snapshot.
+                if (self.io_items.append(allocator, .{ .counts = readings, .speeds = speed })) |_| {
+                    row.io_index = @intCast(index);
+                } else |_| {}
+            }
             if (old) |before| row.work_delta = row.counters.workDelta(before.counters);
             if (capacity) |span| if (row.work_delta) |work| {
                 row.cpu = model.percent(work, span);
@@ -165,7 +196,7 @@ fn processTimes(handle: c.HANDLE, pid: u32) ?model.Counters {
 
 const SessionLookup = struct { previous: ?*const Row };
 
-fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup, include_handles: bool) void {
+fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup, include_handles: bool, io: ?*?io_model.Counts) void {
     const pid = row.counters.id.pid;
     const handle = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return;
     defer _ = c.CloseHandle(handle);
@@ -174,6 +205,11 @@ fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup, include
     if (times.id.born > snapshot_start) return;
     row.counters = times;
     if (include_handles) row.handles = queryHandleCount(handle);
+    if (io) |out| {
+        var value: c.IO_COUNTERS = undefined;
+        if (c.GetProcessIoCounters(handle, &value) != 0)
+            out.* = .{ .read = value.ReadTransferCount, .written = value.WriteTransferCount };
+    }
     if (session) |lookup| {
         if (lookup.previous) |old| {
             if (times.id.same(old.counters.id)) row.session = old.session;
