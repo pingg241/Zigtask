@@ -81,6 +81,7 @@ const startup_settings_id = 135;
 const net_pid_id = 136;
 const affinity_id = 137;
 const disk_details_id = 138;
+const app_background_id = 139;
 const Refresh = menus.Refresh;
 const sample_timer = menus.sample_timer;
 const topmost_id = menus.topmost_id;
@@ -194,6 +195,11 @@ const App = struct {
     wants_apps: std.atomic.Value(bool) = .init(false),
     group_apps: std.atomic.Value(bool) = .init(false),
     app_group_button: c.HWND = null,
+    app_background_button: c.HWND = null,
+    app_background: std.atomic.Value(bool) = .init(false),
+    app_capture: [2]app_model.Capture = .{ .off, .off },
+    smoke_apps_explicit: std.atomic.Value(bool) = .init(false),
+    smoke_background_wait: bool = false,
     app_rows: [2]app_model.Table = .{ .{}, .{} },
     services_filter: c.HWND = null,
     service_index: [service_model.Table.limit]u16 = undefined,
@@ -280,6 +286,7 @@ fn worker() void {
     var app_history: app_model.History = .{};
     var grouped_history: app_model.GroupHistory = .{};
     var group_stamp: ?u64 = null;
+    var apps_stamp: ?u64 = null;
     var endpoint_sampler: endpoints.Sampler = .{};
     defer endpoint_sampler.deinit(alloc);
     var core_reader: core_sampler.Sampler = .{};
@@ -338,16 +345,21 @@ fn worker() void {
             app.services_revision[back_index] = app.services_revision[app.front];
         }
         const groups = &app.app_rows[back_index];
-        if (ok and (app.smoke or app.wants_apps.load(.acquire))) {
+        const capture = app_model.captureMode(app.wants_apps.load(.acquire), app.app_background.load(.acquire), app.smoke and !app.smoke_apps_explicit.load(.acquire));
+        app.app_capture[back_index] = if (ok) capture else .off;
+        if (ok and capture != .off) {
             const group = app.smoke or app.group_apps.load(.acquire);
             applications.collect(groups, back, app.window, group);
             const stamp = c.GetTickCount64();
             const continuous = group and if (group_stamp) |previous| stamp > previous and
                 stamp - previous <= app_model.GroupHistory.join_limit_ms else false;
+            const process_continuous = if (apps_stamp) |previous| stamp > previous and
+                stamp - previous <= app_model.GroupHistory.join_limit_ms else false;
             app_history.prune(stamp);
             for (groups.rows[0..groups.count]) |*entry| {
                 const process_row = back.lookup(entry.identity.pid) orelse continue;
-                entry.totals = app_history.record(entry.identity, stamp, process_row.work_delta, entry.memory);
+                const previous = if (process_continuous) apps_stamp else null;
+                entry.totals = app_history.record(entry.identity, stamp, previous, process_row.work_delta, entry.memory);
                 if (continuous) entry.observed_group_delta = app_model.observedGroupWork(&app.app_rows[app.front], entry, process_row.work_delta);
             }
             if (group) {
@@ -359,8 +371,10 @@ fn worker() void {
                 }
             }
             group_stamp = if (group and !groups.unavailable) stamp else null;
+            apps_stamp = if (groups.unavailable) null else stamp;
         } else {
             group_stamp = null;
+            apps_stamp = null;
             groups.count = 0;
             groups.queried = false;
             groups.grouped = false;
@@ -458,8 +472,9 @@ fn layout() void {
 
     for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.cores_summary, app.gpu_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
-    move(app.apps_summary, gap, px(84) + shift, width - px(192), px(28));
-    move(app.app_group_button, width - px(167), px(80) + shift, px(155), px(30));
+    move(app.apps_summary, gap, px(82) + shift, body_width, px(23));
+    move(app.app_group_button, gap, px(106) + shift, px(155), px(24));
+    move(app.app_background_button, gap + px(160), px(106) + shift, body_width - px(160), px(24));
     const search_inline = width >= px(550);
     const net_pid_width = px(125);
     const net_pid_x = if (search_inline) width - px(138) else gap + px(42);
@@ -482,8 +497,10 @@ fn layout() void {
     move(app.file_list, gap, file_y, body_width, r.bottom - file_y - gap);
 
     const y = px(121) + shift;
-    for ([_]c.HWND{ app.list, app.users_list, app.apps_list, app.cores_list }) |panel|
+    for ([_]c.HWND{ app.list, app.users_list, app.cores_list }) |panel|
         move(panel, gap, y, body_width, r.bottom - y - gap);
+    const apps_top = y + px(19);
+    move(app.apps_list, gap, apps_top, body_width, r.bottom - apps_top - gap);
     const net_top = y + if (search_inline) @as(i32, 0) else px(23);
     move(app.net_list, gap, net_top, body_width, r.bottom - net_top - gap);
     const startup_top = y + px(24);
@@ -514,7 +531,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.disk_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.disk_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.app_background_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -683,6 +700,7 @@ fn controls() !void {
     app.file_list = try makeList(file_list_id, .{ "Application", "Service name", "PID" }, .{ 310, 260, 100 }, 2);
     app.apps_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.app_group_button = try child(w("BUTTON"), w("Group by app ID"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, app_group_id);
+    app.app_background_button = try child(w("BUTTON"), w("Keep history on other pages"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, app_background_id);
     app.apps_list = try makeList(apps_list_id, .{ "Window title", "Process", "PID", "Windows", "CPU %", "Working set MiB", "Observed CPU time (s)", "Sampled peak MiB" }, .{ 215, 145, 65, 70, 65, 108, 144, 128 }, 2);
     app.services_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.services_filter = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, services_filter_id);
@@ -802,7 +820,7 @@ fn switchPage(page: Page) void {
     if (app.priority != null) _ = c.ShowWindow(app.priority, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.eco != null) _ = c.ShowWindow(app.eco, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.affinity != null) _ = c.ShowWindow(app.affinity, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.apps_list, app.apps_summary, app.app_group_button }) |h|
+    for ([_]c.HWND{ app.apps_list, app.apps_summary, app.app_group_button, app.app_background_button }) |h|
         _ = c.ShowWindow(h, if (page == .applications) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit }) |h|
         _ = c.ShowWindow(h, if (page == .endpoints) c.SW_SHOWNA else c.SW_HIDE);
@@ -1125,6 +1143,14 @@ fn updateApps() void {
     else
         win.decimal("{d}{s} processes with visible windows. History uses sampled intervals.", .{ count, if (rows.truncated) "+" else "" }, &buf);
     _ = c.SetWindowTextW(app.apps_summary, title);
+}
+
+fn updateAppHistoryMode() void {
+    if (app.page != .applications) return;
+    const on = c.SendMessageW(app.app_background_button, c.BM_GETCHECK, 0, 0) == c.BST_CHECKED;
+    app.app_background.store(on, .release);
+    updateApps();
+    request();
 }
 
 fn refreshAppGrouping() void {
@@ -2630,7 +2656,32 @@ fn smokeCheck() void {
     const sampled_io = io.disk.first != null and io.disk.second != null and net_ok and have_disk;
     if ((!metrics or !current or !sampled_io) and app.observations < 6) return;
 
+    if (!app.smoke_background_wait) {
+        smokePage(apps_id, app.apps_tab);
+        _ = c.SendMessageW(app.app_background_button, c.BM_SETCHECK, c.BST_CHECKED, 0);
+        smokePage(app_background_id, app.app_background_button);
+        app.smoke_apps_explicit.store(true, .release);
+        smokePage(processes_id, app.processes_tab);
+        app.smoke_background_wait = true;
+        request();
+        return;
+    }
+    if (app.app_capture[app.front] != .background and app.observations < 12) {
+        request();
+        return;
+    }
+    const background_ok = app.page == .processes and app.app_capture[app.front] == .background and
+        app.app_rows[app.front].queried and !app.app_rows[app.front].unavailable and app.app_rows[app.front].count != 0;
+    smokePage(apps_id, app.apps_tab);
+    _ = c.SendMessageW(app.app_background_button, c.BM_SETCHECK, c.BST_UNCHECKED, 0);
+    smokePage(app_background_id, app.app_background_button);
+    const background_off = !app.app_background.load(.acquire);
+    app.smoke_apps_explicit.store(false, .release);
+    smokePage(processes_id, app.processes_tab);
+
     app.passed = true;
+    smokeExpect(background_ok and background_off, "opt-in desktop app history failed to sample while on another page or failed to disable");
+    if (background_ok and background_off) smokeLog("Native opted-in app history sampled behind another page, then disabled\r\n");
     var names_match = app.accessibility != null;
     for (accessibleLabels()) |label| names_match = c.zt_accessible_name_matches(label.window, label.caption.ptr) != 0 and names_match;
     smokeExpect(names_match, "native accessibility client did not read the expected control names");
@@ -3346,6 +3397,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == services_id and wp >> 16 == c.BN_CLICKED) showServices();
             if (id == apps_id and wp >> 16 == c.BN_CLICKED) switchPage(.applications);
             if (id == app_group_id and wp >> 16 == c.BN_CLICKED) refreshAppGrouping();
+            if (id == app_background_id and wp >> 16 == c.BN_CLICKED) updateAppHistoryMode();
             if (id == net_id and wp >> 16 == c.BN_CLICKED) switchPage(.endpoints);
             if (id == net_pid_id and wp >> 16 == c.EN_CHANGE and app.net_list != null) updateEndpointFilter();
             if (id == file_id and wp >> 16 == c.BN_CLICKED) switchPage(.file_usage);

@@ -127,6 +127,14 @@ test "application windows count once per process without multiplying resources" 
     try std.testing.expectEqual(@as(?u16, 42), list.items()[0].cpu);
 }
 
+pub const Capture = enum { off, tab, background, test_only };
+
+pub fn captureMode(tab_visible: bool, background_enabled: bool, test_override: bool) Capture {
+    if (tab_visible) return .tab;
+    if (background_enabled) return .background;
+    return if (test_override) .test_only else .off;
+}
+
 /// Group CPU only for the same verified process under the same exact app ID at both ends.
 pub fn observedGroupWork(previous: *const Table, row: *const Row, delta: ?u64) ?u64 {
     const current_id = row.app_id.get();
@@ -200,14 +208,16 @@ pub const History = struct {
         self.count = output;
     }
 
-    pub fn record(self: *History, id: Identity, now: u64, work: ?u64, memory: ?u64) Totals {
+    pub fn record(self: *History, id: Identity, now: u64, previous_sample: ?u64, work: ?u64, memory: ?u64) Totals {
         if (id.born == 0) return .{};
         for (self.rows[0..self.count]) |*entry| {
             if (id.same(entry.id)) {
                 // A redraw or duplicate delivery at the same time cannot add work twice.
                 if (now > entry.last_seen) {
+                    if (previous_sample == entry.last_seen) {
+                        if (work) |v| entry.totals.work = (entry.totals.work orelse 0) +| v;
+                    }
                     entry.last_seen = now;
-                    if (work) |v| entry.totals.work = (entry.totals.work orelse 0) +| v;
                     if (memory) |v| entry.totals.peak_memory = @max(entry.totals.peak_memory orelse 0, v);
                 }
                 return entry.totals;
@@ -224,10 +234,10 @@ pub const History = struct {
 test "application history ignores first and duplicate deltas and expires by identity" {
     const id: Identity = .{ .pid = 42, .born = 10 };
     var history: History = .{};
-    try std.testing.expectEqual(History.Totals{ .peak_memory = 50 }, history.record(id, 100, 100, 50));
-    try std.testing.expectEqual(History.Totals{ .peak_memory = 57, .work = 2 }, history.record(id, 200, 2, 57));
-    try std.testing.expectEqual(History.Totals{ .peak_memory = 57, .work = 2 }, history.record(id, 200, 9999, 9999));
-    try std.testing.expectEqual(History.Totals{}, history.record(.{ .pid = 42, .born = 11 }, 201, 99, null));
+    try std.testing.expectEqual(History.Totals{ .peak_memory = 50 }, history.record(id, 100, null, 100, 50));
+    try std.testing.expectEqual(History.Totals{ .peak_memory = 57, .work = 2 }, history.record(id, 200, 100, 2, 57));
+    try std.testing.expectEqual(History.Totals{ .peak_memory = 57, .work = 2 }, history.record(id, 200, 100, 9999, 9999));
+    try std.testing.expectEqual(History.Totals{}, history.record(.{ .pid = 42, .born = 11 }, 201, 200, 99, null));
     history.prune(200 + History.keep_ms + 1);
     try std.testing.expectEqual(@as(usize, 1), history.count);
     try std.testing.expectEqual(@as(u64, 11), history.rows[0].id.born);
@@ -277,4 +287,20 @@ test "observed app history survives new membership but doesn't duplicate work or
     try std.testing.expectEqual(History.Totals{ .work = 15, .peak_memory = 41 }, h.record(key, 100, null, null));
     h.prune(History.keep_ms + 101);
     try std.testing.expectEqual(@as(usize, 0), h.count);
+}
+
+test "app history stays page-only unless background tracking is explicitly enabled" {
+    try std.testing.expectEqual(Capture.off, captureMode(false, false, false));
+    try std.testing.expectEqual(Capture.tab, captureMode(true, false, false));
+    try std.testing.expectEqual(Capture.background, captureMode(false, true, false));
+    try std.testing.expectEqual(Capture.tab, captureMode(true, true, false));
+}
+
+test "ordinary app CPU history excludes unobserved gaps and replaced processes" {
+    const key = Identity{ .pid = 41, .born = 2 };
+    var history: History = .{};
+    try std.testing.expectEqual(@as(?u64, null), history.record(key, 100, null, 25, 1).work);
+    try std.testing.expectEqual(@as(?u64, null), history.record(key, 200, 150, 25, 2).work);
+    try std.testing.expectEqual(@as(?u64, 2), history.record(key, 210, 200, 2, 1).work);
+    try std.testing.expectEqual(@as(?u64, null), history.record(.{ .pid = 41, .born = 3 }, 220, 210, 5, null).work);
 }
