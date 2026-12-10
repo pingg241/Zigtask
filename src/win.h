@@ -22,6 +22,7 @@
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 /* Evaluate unsigned notification constants in the Windows headers. */
 enum { ZT_DISPLAY = LVN_GETDISPINFOW, ZT_COLUMN = LVN_COLUMNCLICK, ZT_DOUBLECLICK = NM_DBLCLK };
