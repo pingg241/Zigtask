@@ -19,9 +19,8 @@ pub const Store = struct {
     pub fn load(self: Store) ?Preferences {
         var bytes: [Preferences.encoded_size]u8 = undefined;
         var len: c.DWORD = bytes.len;
-        if (c.RegGetValueW(self.root, self.path(), name, c.RRF_RT_REG_BINARY, null, &bytes, &len) != c.ERROR_SUCCESS or
-            len != bytes.len) return null;
-        return Preferences.decode(&bytes);
+        if (c.RegGetValueW(self.root, self.path(), name, c.RRF_RT_REG_BINARY, null, &bytes, &len) != c.ERROR_SUCCESS or len > bytes.len) return null;
+        return Preferences.decode(bytes[0..len]);
     }
 
     pub fn save(self: Store, prefs: Preferences) bool {

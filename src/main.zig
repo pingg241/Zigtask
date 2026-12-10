@@ -218,6 +218,7 @@ const App = struct {
     startup_rows: [2]startup_model.Table = .{ .{}, .{} },
     startup_revisions: [2]u64 = .{ 0, 0 },
     wants_users: std.atomic.Value(bool) = .init(false),
+    wants_handles: std.atomic.Value(bool) = .init(false),
     wants_scoped_sessions: std.atomic.Value(bool) = .init(false),
     session_scope: ?session_model.Scope = null,
     user_rows: [2]session_model.Table = .{ .{}, .{} },
@@ -303,7 +304,11 @@ fn worker() void {
         if (app.stopping.load(.acquire)) return;
         const back = &app.snapshots[app.front ^ 1];
         const include_users = app.smoke or app.wants_users.load(.acquire);
-        const ok = if (back.collect(snapshot(), alloc, &cpu_query, &pid_order, include_users or app.wants_scoped_sessions.load(.acquire))) |_| true else |_| false;
+        const fields: sampler.Fields = .{
+            .sessions = include_users or app.wants_scoped_sessions.load(.acquire),
+            .handles = app.smoke or app.wants_handles.load(.acquire),
+        };
+        const ok = if (back.collect(snapshot(), alloc, &cpu_query, &pid_order, fields)) |_| true else |_| false;
         const gp = &app.gpu_rows[app.front ^ 1];
         const include_gpu = app.smoke or app.wants_gpu.load(.acquire);
         if (!include_gpu) {
@@ -572,6 +577,7 @@ fn toggleProcessColumn(index: usize) void {
     const hide = before > 0;
     const width = if (hide) @as(i32, 0) else px(app.process_column_widths[index]);
     if (c.SendMessageW(app.list, c.LVM_SETCOLUMNWIDTH, index, width) == 0) return;
+    if (index == @backingInt(Column.handles)) setHandleSampling(app.page);
     if (hide) {
         app.process_column_widths[index] = @max(1, c.MulDiv(before, 96, @intCast(app.dpi)));
         if (@backingInt(app.sort.column) == index) {
@@ -581,6 +587,10 @@ fn toggleProcessColumn(index: usize) void {
         }
     }
     updateDisplayMenu();
+}
+
+fn setHandleSampling(page: Page) void {
+    app.wants_handles.store(page == .processes and columnWidth(@backingInt(Column.handles)) > 0, .release);
 }
 
 fn viewPreferences() view_prefs.Preferences {
@@ -608,6 +618,7 @@ fn restoreView(prefs: view_prefs.Preferences) Refresh {
     _ = c.zt_set_topmost(app.window, @intFromBool(prefs.topmost));
     app.pause_minimized = prefs.pause_minimized;
     applyProcessColumnVisibility(prefs.hidden_columns);
+    setHandleSampling(app.page);
     return switch (prefs.speed) {
         .high => .high,
         .normal => .normal,
@@ -807,6 +818,7 @@ fn switchPage(page: Page) void {
     app.page = page;
     app.wants_performance.store(page == .performance, .release);
     app.wants_users.store(page == .users, .release);
+    setHandleSampling(page);
     app.services_active.store(page == .services, .release);
     app.wants_apps.store(page == .applications, .release);
     app.wants_net.store(page == .endpoints, .release);
@@ -1536,6 +1548,7 @@ fn less(_: void, lhs: u16, rhs: u16) bool {
         .threads => std.math.order(a.threads, b.threads),
         .parent_pid => std.math.order(a.parent, b.parent),
         .cpu_time => return view.metricLess(app.sort, cpuTime(a), cpuTime(b), p, q),
+        .handles => return view.metricLess(app.sort, a.handles, b.handles, p, q),
         .memory => return view.metricLess(app.sort, workingSet(a), workingSet(b), p, q),
         .private_commit => return view.metricLess(app.sort, privateCommit(a), privateCommit(b), p, q),
         .cpu => return view.metricLess(app.sort, a.cpu, b.cpu, p, q),
@@ -1669,6 +1682,7 @@ fn sameOrder(old: *const sampler.Snapshot, new: *const sampler.Snapshot) bool {
             .threads => a.threads != b.threads,
             .parent_pid => a.parent != b.parent,
             .cpu_time => cpuTime(a) != cpuTime(b),
+            .handles => a.handles != b.handles,
         };
         if (changed) return false;
     }
@@ -1718,6 +1732,7 @@ fn cell(row: *const sampler.Row, column: i32, buf: []u16) []const u16 {
         .threads => win.decimal("{d}", .{row.threads}, buf),
         .private_commit => cellMib(privateCommit(row), buf),
         .parent_pid => win.decimal("{d}", .{row.parent}, buf),
+        .handles => if (row.handles) |count| win.decimal("{d}", .{count}, buf) else w("—"),
         .cpu_time => if (cpuTime(row)) |ticks| blk: {
             const time = view.cpuDuration(ticks);
             break :blk win.decimal("{d}:{d:0>2}:{d:0>2}", .{ time.hours, time.minutes, time.seconds }, buf);
@@ -2505,6 +2520,34 @@ fn smokeCpuTimeColumn() bool {
     return columnWidth(index) == 0 and app.sort.column == .name;
 }
 
+fn smokeHandlesColumn() bool {
+    const index = @backingInt(Column.handles);
+    if (columnWidth(index) != 0 or app.order.items.len < 2 or app.wants_handles.load(.acquire)) return false;
+    smokePage(column_command + index, null);
+    defer smokePage(column_command + index, null);
+    if (columnWidth(index) <= 0 or !app.wants_handles.load(.acquire)) return false;
+    const own = snapshot().lookup(c.GetCurrentProcessId()) orelse return false;
+    const count = own.handles orelse return false;
+    if (count == 0) return false;
+    var text: [24]u16 = undefined;
+    var expected: [24]u16 = undefined;
+    if (!std.mem.eql(u16, cell(own, index, &text), win.decimal("{d}", .{count}, &expected))) return false;
+    const rows = snapshot().rows.items;
+    for ([_]bool{ true, false }) |descending| {
+        smokeHeaderClick(app.list, list_id, index);
+        if (!smokeArrow(app.list, index, descending)) return false;
+        for (app.order.items[0 .. app.order.items.len - 1], app.order.items[1..]) |a, b| {
+            const left = rows[a].handles;
+            const right = rows[b].handles;
+            if (right) |next| {
+                const previous = left orelse return false;
+                if (if (descending) previous < next else previous > next) return false;
+            }
+        }
+    }
+    return true;
+}
+
 fn smokeUsersSorting() bool {
     const rows = app.user_rows[app.front].slice();
     if (rows.len == 0) return false;
@@ -2785,6 +2828,9 @@ fn smokeCheck() void {
     smokeExpect(cpu_width > 0 and columnWidth(cpu_index) == 0, "View did not hide the process CPU column");
     smokePage(column_command + cpu_index, null);
     smokeExpect(columnWidth(cpu_index) > 0, "View did not restore the process CPU column");
+    const handles_column = smokeHandlesColumn();
+    smokeExpect(handles_column and !app.wants_handles.load(.acquire), "Native Handles column did not format or sort live counts, hide, or turn sampling off");
+    if (handles_column) smokeLog("Native optional Handles column verified with a positive local handle count\r\n");
     const parent_column = smokeParentColumn();
     smokeExpect(parent_column, "Native process parent column visibility, order or sort marker failed");
     if (parent_column) smokeLog("Native optional parent PID column sorted sampled rows in both directions\r\n");

@@ -15,6 +15,7 @@ pub const Row = struct {
     cpu: ?u16 = null,
     work_delta: ?u64 = null,
     session: ?u32 = null,
+    handles: ?u32 = null,
 
     fn pid(row: *const Row) u32 {
         return row.counters.id.pid;
@@ -24,6 +25,8 @@ pub const Row = struct {
         return a.pid() < b.pid();
     }
 };
+
+pub const Fields = packed struct { sessions: bool = false, handles: bool = false };
 
 pub const Memory = struct { working_set: u64, private_commit: u64 };
 
@@ -49,7 +52,7 @@ pub const Snapshot = struct {
         return &self.rows.items[i];
     }
 
-    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler, order: *std.ArrayList(u64), include_sessions: bool) !void {
+    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler, order: *std.ArrayList(u64), fields: Fields) !void {
         self.rows.clearRetainingCapacity();
         self.truncated = false;
         const groups = c.GetActiveProcessorGroupCount();
@@ -97,7 +100,7 @@ pub const Snapshot = struct {
             };
             row.name[row.name.len - 1] = 0;
             const old = previous.lookup(row.counters.id.pid);
-            readCounters(&row, win.ticks(started), if (include_sessions) .{ .previous = old } else null);
+            readCounters(&row, win.ticks(started), if (fields.sessions) .{ .previous = old } else null, fields.handles);
             if (old) |before| row.work_delta = row.counters.workDelta(before.counters);
             if (capacity) |span| if (row.work_delta) |work| {
                 row.cpu = model.percent(work, span);
@@ -159,7 +162,7 @@ fn processTimes(handle: c.HANDLE, pid: u32) ?model.Counters {
 
 const SessionLookup = struct { previous: ?*const Row };
 
-fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup) void {
+fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup, include_handles: bool) void {
     const pid = row.counters.id.pid;
     const handle = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return;
     defer _ = c.CloseHandle(handle);
@@ -167,6 +170,7 @@ fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup) void {
     // A new holder of a recycled PID cannot supply counters for this snapshot.
     if (times.id.born > snapshot_start) return;
     row.counters = times;
+    if (include_handles) row.handles = queryHandleCount(handle);
     if (session) |lookup| {
         if (lookup.previous) |old| {
             if (times.id.same(old.counters.id)) row.session = old.session;
@@ -181,6 +185,11 @@ fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup) void {
     if (c.GetProcessMemoryInfo(handle, @ptrCast(&memory), @sizeOf(@TypeOf(memory))) != 0) {
         row.memory = .{ .working_set = memory.WorkingSetSize, .private_commit = memory.PrivateUsage };
     }
+}
+
+fn queryHandleCount(handle: c.HANDLE) ?u32 {
+    var count: u32 = undefined;
+    return if (c.GetProcessHandleCount(handle, &count) != 0) count else null;
 }
 
 pub const Architecture = struct {
@@ -277,8 +286,7 @@ pub fn detailsFor(id: model.Identity, buf: []u16, package: ?*PackageBuffer) ?Det
         buf[len] = 0;
         break :blk buf[0..len :0];
     } else null;
-    var handles: u32 = 0;
-    const count: ?u32 = if (c.GetProcessHandleCount(h, &handles) != 0) handles else null;
+    const count = queryHandleCount(h);
     const priority = c.GetPriorityClass(h);
     var io: c.IO_COUNTERS = undefined;
     var started: c.SYSTEMTIME = undefined;
