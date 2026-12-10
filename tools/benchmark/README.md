@@ -18,3 +18,18 @@ measurement interval identical. Capture hashes and UI configuration alongside
 the results. A summary belongs to one run, not pooled adjacent or mismatched
 runs. Do not publish any comparison before measuring all three apps on the
 same machine.
+
+
+## Native process sampler phase
+
+`zig build sampling-probe -Doptimize=ReleaseSmall` builds a separate console
+executable; it is not part of the portable package. `./ci/sampling-probe.ps1`
+runs both modes against the current Windows host and saves raw CSV and a JSON
+summary in `sampling-results/`. It warms each mode three times, then records
+30 samples with a 500 ms delay between calls. The snapshot contains live
+processes; the second mode also requests their session IDs. The QPC interval
+starts immediately before `Snapshot.collect` and ends on return, excluding
+sleep, output, device/GPU sampling, WTS session inventory and painting. The
+median and nearest-rank p95 establish a Zigtask-only phase baseline, not
+overall CPU usage, input latency or an Argus/Task Manager comparison. Record
+the exact tested commit and process count range with any result.
