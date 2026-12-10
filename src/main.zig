@@ -752,6 +752,7 @@ fn controls() !void {
     app.label = try child(w("STATIC"), w("Search"), 0, 0);
     app.edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, search_id);
     _ = c.SendMessageW(app.edit, c.EM_LIMITTEXT, 255, 0);
+    _ = c.SendMessageW(app.edit, c.EM_SETCUEBANNER, 1, @bitCast(@intFromPtr(w("Name or PID; pid:123 for exact match"))));
     app.detail = try child(w("BUTTON"), w("Details"), c.WS_TABSTOP, detail_id);
     app.tree_toggle = try child(w("BUTTON"), w("Tree"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, tree_id);
     if (app.allow_end_task) app.end_task = try child(w("BUTTON"), w("End task"), c.WS_TABSTOP, end_id);
@@ -1613,12 +1614,12 @@ fn observeSessionScope() bool {
     return false;
 }
 
-fn matchesProcess(row: *const sampler.Row, query: []const u16) bool {
+fn matchesProcess(row: *const sampler.Row, query: view.ProcessQuery) bool {
     if (app.session_scope) |scope| {
         if (!scope.includes(row.session)) return false;
     }
-    return query.len == 0 or view.pidMatches(row.counters.id.pid, query) or
-        c.FindStringOrdinal(c.FIND_FROMSTART, &row.name, @intCast(name(row).len), query.ptr, @intCast(query.len), 1) >= 0;
+    return query.matchesWithoutName(row.counters.id.pid) or
+        (!query.exact_pid and containsOrdinal(name(row), query.term));
 }
 
 fn updateTreeMode() void {
@@ -1630,11 +1631,11 @@ fn updateTreeMode() void {
 fn rebuild(keep: ?model.Identity) void {
     var buf: [256]u16 = undefined;
     const n: usize = @intCast(c.GetWindowTextW(app.edit, &buf, buf.len));
-    const query = buf[0..n];
+    const query = view.ProcessQuery.parse(buf[0..n]);
     const rows = snapshot().rows.items;
     app.order.clearRetainingCapacity();
     // The row index buffer is reserved before the worker starts.
-    if (treeEnabled()) {
+    if (treeEnabled() and !query.exact_pid) {
         for (rows, 0..) |*row, i| {
             app.tree_nodes[i] = .{ .pid = row.counters.id.pid, .parent = row.parent, .born = row.counters.id.born };
             app.tree_enabled_rows[i] = matchesProcess(row, query);
@@ -1645,6 +1646,14 @@ fn rebuild(keep: ?model.Identity) void {
             app.tree_depth[place.index] = place.depth;
             if (app.tree_enabled_rows[place.index]) app.order.appendAssumeCapacity(place.index);
         }
+    } else if (query.exact_pid) {
+        // The snapshot is already ordered by PID: exact search needs no scan or sort.
+        if (query.pid) |pid| if (snapshot().lookupIndex(pid)) |index| {
+            if (matchesProcess(&rows[index], query)) {
+                app.tree_depth[index] = 0;
+                app.order.appendAssumeCapacity(@intCast(index));
+            }
+        };
     } else {
         for (rows, 0..) |*row, i| {
             if (matchesProcess(row, query)) app.order.appendAssumeCapacity(@intCast(i));
@@ -2803,6 +2812,19 @@ fn smokeAdapterDetails(table: *const devices.Table) void {
     } else smokeLog("Windows loopback interface was not available to the address fixture\r\n");
 }
 
+fn smokeProcessPidQuery() void {
+    const own_pid = c.GetCurrentProcessId();
+    var pid_query: [24]u16 = undefined;
+    _ = c.SetWindowTextW(app.edit, win.decimal("PiD:{d}", .{own_pid}, &pid_query));
+    const exact_pid = app.order.items.len == 1 and snapshot().rows.items[app.order.items[0]].counters.id.pid == own_pid and
+        app.tree_depth[app.order.items[0]] == 0;
+    _ = c.SetWindowTextW(app.edit, w("pid:4294967296"));
+    const exact_rejects = app.order.items.len == 0;
+    _ = c.SetWindowTextW(app.edit, w(""));
+    smokeExpect(exact_pid and exact_rejects, "native pid: search leaked ancestors or accepted invalid input");
+    if (exact_pid and exact_rejects) smokeLog("Native exact process PID search isolated one live row even in tree view\r\n");
+}
+
 fn smokeCheck() void {
     // Native dialogs and window operations can synchronously dispatch messages.
     // Do not reset the result or start a second suite in a nested ready handler.
@@ -3337,6 +3359,7 @@ fn smokeCheck() void {
     _ = c.SendMessageW(app.tree_toggle, c.BM_SETCHECK, c.BST_CHECKED, 0);
     smokePage(tree_id, app.tree_toggle);
     smokeExpect(app.show_tree and app.order.items.len == snapshot().rows.items.len, "tree view lost unfiltered process rows");
+    smokeProcessPidQuery();
     _ = c.SendMessageW(app.tree_toggle, c.BM_SETCHECK, c.BST_UNCHECKED, 0);
     smokePage(tree_id, app.tree_toggle);
     smokeExpect(!app.show_tree, "process list did not leave tree mode");

@@ -66,9 +66,21 @@ pub fn parsePid(term: []const u16) ?u32 {
     return num;
 }
 
-pub fn pidMatches(pid: u32, term: []const u16) bool {
-    return term.len == 0 or parsePid(term) == pid;
-}
+pub const ProcessQuery = struct {
+    term: []const u16,
+    pid: ?u32,
+    exact_pid: bool,
+
+    pub fn parse(term: []const u16) ProcessQuery {
+        const exact = term.len >= 4 and
+            term[0] | 0x20 == 'p' and term[1] | 0x20 == 'i' and term[2] | 0x20 == 'd' and term[3] == ':';
+        return .{ .term = term, .pid = parsePid(if (exact) term[4..] else term), .exact_pid = exact };
+    }
+
+    pub fn matchesWithoutName(self: ProcessQuery, pid: u32) bool {
+        return self.term.len == 0 or self.pid == pid;
+    }
+};
 
 test "numeric sort puts missing last both ways and uses deterministic ties" {
     var sort = Sort{};
@@ -92,10 +104,10 @@ test "private commit defaults to descending then toggles" {
 
 test "PID filter is exact and handles invalid and overflowing input" {
     const w = std.unicode.utf8ToUtf16LeStringLiteral;
-    try std.testing.expect(pidMatches(42, w("42")));
-    try std.testing.expect(!pidMatches(420, w("42")));
-    try std.testing.expect(!pidMatches(1, w("4294967297")));
-    try std.testing.expect(!pidMatches(1, w("x")));
+    try std.testing.expect(ProcessQuery.parse(w("42")).matchesWithoutName(42));
+    try std.testing.expect(!ProcessQuery.parse(w("42")).matchesWithoutName(420));
+    try std.testing.expect(!ProcessQuery.parse(w("4294967297")).matchesWithoutName(1));
+    try std.testing.expect(!ProcessQuery.parse(w("x")).matchesWithoutName(1));
 }
 
 test "CPU time uses total hours without overflow or day wrapping" {
@@ -105,4 +117,18 @@ test "CPU time uses total hours without overflow or day wrapping" {
     try std.testing.expectEqual(@as(u8, 7), day_plus.seconds);
     try std.testing.expectEqual(@as(u64, 0), cpuDuration(9_999_999).hours);
     try std.testing.expectEqual(@as(u64, 512409557), cpuDuration(std.math.maxInt(u64)).hours);
+}
+
+test "explicit PID filter distinguishes malformed input and preserves ordinary name queries" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expect(!ProcessQuery.parse(w("42")).exact_pid);
+    try std.testing.expectEqual(@as(?u32, 42), ProcessQuery.parse(w("42")).pid);
+    const exact = ProcessQuery.parse(w("PiD:42"));
+    try std.testing.expect(exact.exact_pid and exact.matchesWithoutName(42));
+    try std.testing.expect(!exact.matchesWithoutName(420));
+    try std.testing.expect(ProcessQuery.parse(w("")).matchesWithoutName(99));
+    for ([_][]const u16{ w("pid:"), w("pid: 42"), w("pid:4294967296"), w("pid:-1"), w("pid:x") }) |invalid| {
+        const query = ProcessQuery.parse(invalid);
+        try std.testing.expect(query.exact_pid and query.pid == null);
+    }
 }
