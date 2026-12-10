@@ -59,6 +59,9 @@ jobs:
         run: ./ci/zig.ps1
       - name: Run every case independently
         run: ./ci/suite.ps1 ${{ matrix.suite }}
+      - name: Exercise process-cost collector without running a comparison
+        if: ${{ !cancelled() && matrix.suite == 'history' }}
+        run: ./ci/benchmark.ps1
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

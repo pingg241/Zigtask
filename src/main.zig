@@ -22,6 +22,8 @@ const services = @import("services.zig");
 const process_actions = @import("process_actions.zig");
 const app_model = @import("app_model.zig");
 const applications = @import("apps.zig");
+const endpoint_model = @import("endpoint_model.zig");
+const endpoints = @import("endpoints.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const list_id = 101;
@@ -41,7 +43,9 @@ const services_list_id = 113;
 const services_filter_id = 114;
 const apps_id = 115;
 const apps_list_id = 116;
-const Page = enum { processes, performance, devices, users, startup, services, applications };
+const net_id = 117;
+const net_list_id = 118;
+const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints };
 const graph_class = w("ZigtaskPerformance");
 const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
 
@@ -71,6 +75,11 @@ const App = struct {
     apps_tab: c.HWND = null,
     apps_list: c.HWND = null,
     apps_summary: c.HWND = null,
+    net_tab: c.HWND = null,
+    net_list: c.HWND = null,
+    net_summary: c.HWND = null,
+    wants_net: std.atomic.Value(bool) = .init(false),
+    net_rows: [2]endpoint_model.Table = .{ .{}, .{} },
     wants_apps: std.atomic.Value(bool) = .init(false),
     app_rows: [2]app_model.Table = .{ .{}, .{} },
     services_filter: c.HWND = null,
@@ -121,6 +130,8 @@ fn worker() void {
     defer service_reader.deinit(alloc);
     var next_services: u64 = 0;
     var app_history: app_model.History = .{};
+    var endpoint_sampler: endpoints.Sampler = .{};
+    defer endpoint_sampler.deinit(alloc);
     while (true) {
         if (c.WaitForSingleObject(app.wake, c.INFINITE) != c.WAIT_OBJECT_0) return;
         if (app.stopping.load(.acquire)) return;
@@ -174,6 +185,13 @@ fn worker() void {
             groups.unavailable = false;
             groups.truncated = false;
         }
+        const net = &app.net_rows[back_index];
+        if (ok and (app.smoke or app.wants_net.load(.acquire))) endpoint_sampler.collect(alloc, net) else {
+            net.count = 0;
+            net.queried = 0;
+            net.unavailable = 0;
+            net.truncated = false;
+        }
         app.completed.store(true, .release);
         if (c.PostMessageW(app.window, ready, @intFromBool(ok), 0) == 0) return;
     }
@@ -208,8 +226,8 @@ fn layout() void {
     move(app.summary, gap, gap, body_width, px(25));
 
     var navigation = view_layout.Navigation.init(width, gap, px(42), px(37), px(8));
-    const buttons = [_]c.HWND{ app.processes_tab, app.performance_tab, app.devices_tab, app.users_tab, app.startup_tab, app.services_tab, app.apps_tab };
-    for (buttons, [_]i32{ 96, 110, 96, 96, 104, 100, 109 }) |button, dips| {
+    const buttons = [_]c.HWND{ app.processes_tab, app.performance_tab, app.devices_tab, app.users_tab, app.startup_tab, app.services_tab, app.apps_tab, app.net_tab };
+    for (buttons, [_]i32{ 96, 110, 96, 96, 104, 100, 109, 102 }) |button, dips| {
         const p = navigation.button(px(dips));
         move(button, p.x, p.y, p.width, px(29));
     }
@@ -220,7 +238,7 @@ fn layout() void {
     move(app.detail, width - px(108 + extra), px(80) + shift, px(96), px(30));
     move(app.end_task, width - px(108), px(80) + shift, px(96), px(30));
 
-    for ([_]c.HWND{ app.system, app.device_summary, app.users_summary, app.startup_summary, app.apps_summary }) |label|
+    for ([_]c.HWND{ app.system, app.device_summary, app.users_summary, app.startup_summary, app.apps_summary, app.net_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
     const search_inline = width >= px(550);
     if (search_inline) {
@@ -232,7 +250,7 @@ fn layout() void {
     }
 
     const y = px(121) + shift;
-    for ([_]c.HWND{ app.list, app.graph, app.device_list, app.users_list, app.startup_list, app.apps_list }) |panel|
+    for ([_]c.HWND{ app.list, app.graph, app.device_list, app.users_list, app.startup_list, app.apps_list, app.net_list }) |panel|
         move(panel, gap, y, body_width, r.bottom - y - gap);
     const services_y = y + if (search_inline) @as(i32, 0) else px(23);
     move(app.services_list, gap, services_y, body_width, r.bottom - services_y - gap);
@@ -240,7 +258,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail, app.end_task, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail, app.end_task, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -254,6 +272,9 @@ fn controls() !void {
     app.startup_tab = try child(w("BUTTON"), w("Startup"), c.WS_TABSTOP, startup_id);
     app.services_tab = try child(w("BUTTON"), w("Services"), c.WS_TABSTOP, services_id);
     app.apps_tab = try child(w("BUTTON"), w("Applications"), c.WS_TABSTOP, apps_id);
+    app.net_tab = try child(w("BUTTON"), w("Endpoints"), c.WS_TABSTOP, net_id);
+    app.net_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.net_list = try makeList(net_list_id, .{ "Protocol", "Local", "Remote", "State", "PID" }, .{ 80, 265, 265, 105, 75 }, 4);
     app.apps_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.apps_list = try makeList(apps_list_id, .{ "Window title", "Process", "PID", "Windows", "CPU %", "Working set MiB", "Observed CPU time (s)", "Sampled peak MiB" }, .{ 215, 145, 65, 70, 65, 108, 144, 128 }, 2);
     app.services_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
@@ -295,6 +316,7 @@ fn switchPage(page: Page) void {
     app.wants_users.store(page == .users, .release);
     app.services_active.store(page == .services, .release);
     app.wants_apps.store(page == .applications, .release);
+    app.wants_net.store(page == .endpoints, .release);
     for ([_]c.HWND{ app.label, app.edit, app.list, app.detail }) |h|
         _ = c.ShowWindow(h, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.system, app.graph }) |h|
@@ -310,6 +332,8 @@ fn switchPage(page: Page) void {
     if (app.end_task != null) _ = c.ShowWindow(app.end_task, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.apps_list, app.apps_summary }) |h|
         _ = c.ShowWindow(h, if (page == .applications) c.SW_SHOWNA else c.SW_HIDE);
+    for ([_]c.HWND{ app.net_list, app.net_summary }) |h|
+        _ = c.ShowWindow(h, if (page == .endpoints) c.SW_SHOWNA else c.SW_HIDE);
     switch (page) {
         .processes => _ = c.SetFocus(app.list),
         .performance => {
@@ -340,6 +364,11 @@ fn switchPage(page: Page) void {
             updateApps();
             request();
         },
+        .endpoints => {
+            _ = c.SetFocus(app.net_list);
+            updateEndpoints();
+            request();
+        },
     }
 }
 
@@ -354,6 +383,46 @@ fn updateDevices() void {
     updateReadOnlyList(app.device_list, table.count);
     const message = if (table.truncated) w("Showing the first 128 devices. Totals on Performance are not limited.") else if (table.count == 0) w("No device counters received yet. Performance may still show totals.") else w("Current rate   |   -- means unavailable or still warming up");
     _ = c.SetWindowTextW(app.device_summary, message);
+}
+
+fn updateEndpoints() void {
+    const table = &app.net_rows[app.front];
+    updateReadOnlyList(app.net_list, table.count);
+    var buf: [128]u16 = undefined;
+    const message = if (table.queried == 0) w("Reading local endpoint tables...") else win.decimal("{d}{s} endpoints. Unavailable tables: {d}/{d}. No traffic is sent.", .{
+        table.count, if (table.truncated) "+" else "", table.unavailable, table.queried,
+    }, &buf);
+    _ = c.SetWindowTextW(app.net_summary, message);
+}
+
+fn endpointCell(row: *const endpoint_model.Row, column: i32, text: []u16) []const u16 {
+    var buf: [80]u8 = undefined;
+    return switch (column) {
+        0 => switch (row.protocol) {
+            .tcp4 => w("TCP/IPv4"),
+            .tcp6 => w("TCP/IPv6"),
+            .udp4 => w("UDP/IPv4"),
+            .udp6 => w("UDP/IPv6"),
+        },
+        1 => win.decimal("{s}", .{endpoint_model.format(row.local, &buf)}, text),
+        2 => if (row.remote) |remote| win.decimal("{s}", .{endpoint_model.format(remote, &buf)}, text) else w("--"),
+        3 => switch (row.state orelse return w("--")) {
+            c.MIB_TCP_STATE_LISTEN => w("Listen"),
+            c.MIB_TCP_STATE_ESTAB => w("Established"),
+            c.MIB_TCP_STATE_SYN_SENT => w("SYN sent"),
+            c.MIB_TCP_STATE_SYN_RCVD => w("SYN received"),
+            c.MIB_TCP_STATE_FIN_WAIT1 => w("FIN wait 1"),
+            c.MIB_TCP_STATE_FIN_WAIT2 => w("FIN wait 2"),
+            c.MIB_TCP_STATE_CLOSE_WAIT => w("Close wait"),
+            c.MIB_TCP_STATE_CLOSING => w("Closing"),
+            c.MIB_TCP_STATE_LAST_ACK => w("Last ACK"),
+            c.MIB_TCP_STATE_TIME_WAIT => w("Time wait"),
+            c.MIB_TCP_STATE_CLOSED => w("Closed"),
+            else => w("--"),
+        },
+        4 => if (row.pid != 0) win.decimal("{d}", .{row.pid}, text) else w("--"),
+        else => w(""),
+    };
 }
 
 fn updateApps() void {
@@ -713,6 +782,49 @@ fn confirmEndTask() void {
     _ = c.MessageBoxW(app.window, message, w("End task"), c.MB_OK | c.MB_ICONINFORMATION);
 }
 
+fn smokeLoopback() void {
+    var details: c.WSADATA = undefined;
+    if (c.WSAStartup(0x0202, &details) != 0) {
+        smokeExpect(false, "could not initialize sockets for the local probe");
+        return;
+    }
+    defer _ = c.WSACleanup();
+    const socket = c.socket(c.AF_INET, c.SOCK_STREAM, c.IPPROTO_TCP);
+    if (socket == c.INVALID_SOCKET) {
+        smokeExpect(false, "could not allocate a local probe socket");
+        return;
+    }
+    defer _ = c.closesocket(socket);
+    var bind_addr: c.sockaddr_in = .{ .sin_family = c.AF_INET, .sin_addr = .{ .S_un = .{ .S_addr = 0x0100007f } } };
+    if (c.bind(socket, @ptrCast(&bind_addr), @sizeOf(c.sockaddr_in)) != 0 or c.listen(socket, 1) != 0) {
+        smokeExpect(false, "could not bind the local-only ephemeral probe");
+        return;
+    }
+    var size: c_int = @sizeOf(c.sockaddr_in);
+    if (c.getsockname(socket, @ptrCast(&bind_addr), &size) != 0) {
+        smokeExpect(false, "could not determine local probe port");
+        return;
+    }
+    const port = @byteSwap(bind_addr.sin_port);
+    var collector: endpoints.Sampler = .{};
+    defer collector.deinit(alloc);
+    const rows = alloc.create(endpoint_model.Table) catch {
+        smokeExpect(false, "could not reserve the probe table");
+        return;
+    };
+    defer alloc.destroy(rows);
+    collector.collect(alloc, rows);
+    for (rows.peek()) |*row| {
+        if (row.protocol == .tcp4 and row.pid == c.GetCurrentProcessId() and row.local.port == port and
+            row.state == c.MIB_TCP_STATE_LISTEN and row.remote == null)
+        {
+            smokeLog("Read-only endpoint table matched own loopback listener\r\n");
+            return;
+        }
+    }
+    smokeExpect(false, "own loopback listener not found in local endpoint tables");
+}
+
 fn smokeNavigation() void {
     var original: c.RECT = undefined;
     const flags = c.SWP_NOMOVE | c.SWP_NOZORDER | c.SWP_NOACTIVATE;
@@ -933,12 +1045,18 @@ fn smokeCheck() void {
         live_history = true;
     };
     smokeExpect(live_history, "sampled history missing for own visible-window group");
+    smokePage(net_id, app.net_tab);
+    const net = &app.net_rows[app.front];
+    smokeExpect(app.page == .endpoints and c.IsWindowVisible(app.net_list) != 0 and
+        net.queried == 4 and net.unavailable < 4, "endpoint page or tables unavailable");
+    smokeExpect(c.SendMessageW(app.net_list, c.LVM_GETITEMCOUNT, 0, 0) == net.count, "local endpoint list count");
+    smokeLoopback();
     smokePage(processes_id, app.processes_tab);
     smokeExpect(app.page == .processes and c.IsWindowVisible(app.list) != 0 and c.IsWindowVisible(app.graph) == 0, "switch back to processes");
 
     smokeNavigation();
     smokeEndTask();
-    if (app.passed) smokeLog("PASS: live processes, performance, devices, local sessions, startup inventory, services and application groups\r\n");
+    if (app.passed) smokeLog("PASS: live processes, performance, devices, local sessions, startup inventory, services, application groups and local endpoints\r\n");
     _ = c.PostMessageW(app.window, c.WM_CLOSE, 0, 0);
 }
 
@@ -949,7 +1067,8 @@ fn notify(lp: c.LPARAM) void {
     const startup_entry = header.idFrom == startup_list_id;
     const service = header.idFrom == services_list_id;
     const application = header.idFrom == apps_list_id;
-    if (!device and !users and !startup_entry and !service and !application and header.idFrom != list_id) return;
+    const net = header.idFrom == net_list_id;
+    if (!device and !users and !startup_entry and !service and !application and !net and header.idFrom != list_id) return;
     switch (header.code) {
         c.ZT_DISPLAY => {
             const info: *c.NMLVDISPINFOW = @ptrFromInt(@intFromPtr(header));
@@ -961,6 +1080,10 @@ fn notify(lp: c.LPARAM) void {
                 const table = app.device_rows[app.front].items();
                 if (i >= table.len) return;
                 break :blk deviceCell(&table[i], item.iSubItem, &buf);
+            } else if (net) blk: {
+                const entries = app.net_rows[app.front].peek();
+                if (i >= entries.len) return;
+                break :blk endpointCell(&entries[i], item.iSubItem, &buf);
             } else if (application) blk: {
                 const entries = app.app_rows[app.front].items();
                 if (i >= entries.len) return;
@@ -986,14 +1109,14 @@ fn notify(lp: c.LPARAM) void {
             item.pszText[n] = 0;
         },
         c.ZT_COLUMN => {
-            if (device or users or startup_entry or service or application) return;
+            if (device or users or startup_entry or service or application or net) return;
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
             if (info.iSubItem >= 0 and info.iSubItem < process_column_count) {
                 app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
                 refreshView();
             }
         },
-        c.ZT_DOUBLECLICK => if (!device and !users and !startup_entry and !service and !application) showDetails(),
+        c.ZT_DOUBLECLICK => if (!device and !users and !startup_entry and !service and !application and !net) showDetails(),
         else => {},
     }
 }
@@ -1004,7 +1127,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
-            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list }, [_]usize{ process_column_count, 4, 8, 3, 4, 8 }) |list, cols| {
+            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list }, [_]usize{ process_column_count, 4, 8, 3, 4, 8, 5 }) |list, cols| {
                 for (0..cols) |i| {
                     const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
                     _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(app.dpi), @intCast(old)));
@@ -1028,6 +1151,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == startup_id and wp >> 16 == c.BN_CLICKED) switchPage(.startup);
             if (id == services_id and wp >> 16 == c.BN_CLICKED) switchPage(.services);
             if (id == apps_id and wp >> 16 == c.BN_CLICKED) switchPage(.applications);
+            if (id == net_id and wp >> 16 == c.BN_CLICKED) switchPage(.endpoints);
             if (id == services_filter_id and wp >> 16 == c.EN_CHANGE and app.services_list != null) updateServices();
         },
         c.WM_NOTIFY => notify(lp),
@@ -1056,6 +1180,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 if (app.page == .startup) updateStartup();
                 if (app.page == .services and app.services_revision[app.front] != app.services_revision[app.front ^ 1]) updateServices();
                 if (app.page == .applications) updateApps();
+                if (app.page == .endpoints) updateEndpoints();
                 app.observations += 1;
                 if (app.smoke and app.observations >= 3) smokeCheck();
             } else {
@@ -1072,7 +1197,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
 fn shortcut(msg: *const c.MSG) bool {
     if (msg.message != c.WM_KEYDOWN) return false;
     switch (msg.wParam) {
-        '1', '2', '3', '4', '5', '6', '7' => {
+        '1', '2', '3', '4', '5', '6', '7', '8' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
             switchPage(switch (msg.wParam) {
                 '1' => .processes,
@@ -1081,7 +1206,8 @@ fn shortcut(msg: *const c.MSG) bool {
                 '4' => .users,
                 '5' => .startup,
                 '6' => .services,
-                else => .applications,
+                '7' => .applications,
+                else => .endpoints,
             });
         },
         'F' => {

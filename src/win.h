@@ -4,6 +4,8 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <commctrl.h>
 #include <tlhelp32.h>
@@ -12,6 +14,7 @@
 #include <pdhmsg.h>
 #include <wtsapi32.h>
 #include <winsvc.h>
+#include <iphlpapi.h>
 #include <dwmapi.h>
 #include <shlobj.h>
 
