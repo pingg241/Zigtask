@@ -2,6 +2,7 @@ const win = @import("win.zig");
 const c = win.c;
 const w = win.wide;
 const series = @import("history.zig");
+const rates = @import("rates.zig");
 
 const Metric = enum {
     cpu,
@@ -59,27 +60,27 @@ fn chart(dc: c.HDC, r: c.RECT, history: *const series.History, row_height: i32, 
     if (throughput) {
         max = 1024;
         for (0..history.count) |i| {
-            const rates = @field(history.at(i), @tagName(metric));
-            max = @max(max, rates.first orelse 0, rates.second orelse 0);
+            const sample = @field(history.at(i), @tagName(metric));
+            max = @max(max, sample.first orelse 0, sample.second orelse 0);
         }
-        const last: @import("rates.zig").Pair = if (history.count == 0) .{} else @field(history.at(history.count - 1), @tagName(metric));
+        const last: rates.Pair = if (history.count == 0) .{} else @field(history.at(history.count - 1), @tagName(metric));
         const control = c.SaveDC(dc);
         if (control != 0) {
             _ = c.IntersectClipRect(dc, x0, r.top, x1, top);
             var buf: [65]u16 = undefined;
             var rate_buf: [32]u8 = undefined;
-            const a = win.decimal("{s} {s}", .{ if (metric == .disk) "Read" else "Receive", speed(last.first, &rate_buf) }, &buf);
+            const a = win.decimal("{s} {s}", .{ if (metric == .disk) "Read" else "Receive", rates.format(last.first, &rate_buf) }, &buf);
             _ = c.SetTextColor(dc, primary);
             _ = c.TextOutW(dc, x0, r.top + row_height, a.ptr, @intCast(a.len));
             var size: c.SIZE = .{};
             _ = c.GetTextExtentPoint32W(dc, a.ptr, @intCast(a.len), &size);
-            const b = win.decimal("{s} {s}", .{ if (metric == .disk) "Write" else "Send", speed(last.second, &rate_buf) }, &buf);
+            const b = win.decimal("{s} {s}", .{ if (metric == .disk) "Write" else "Send", rates.format(last.second, &rate_buf) }, &buf);
             const bx = x0 + size.cx + 14;
             _ = c.SetTextColor(dc, secondary);
             _ = c.TextOutW(dc, bx, r.top + row_height, b.ptr, @intCast(b.len));
             size = .{};
             _ = c.GetTextExtentPoint32W(dc, b.ptr, @intCast(b.len), &size);
-            const cap = win.decimal("Max axis {s}", .{speed(max, &rate_buf)}, &buf);
+            const cap = win.decimal("Max axis {s}", .{rates.format(max, &rate_buf)}, &buf);
             _ = c.SetTextColor(dc, ink);
             _ = c.TextOutW(dc, bx + size.cx + 14, r.top + row_height, cap.ptr, @intCast(cap.len));
             _ = c.RestoreDC(dc, control);
@@ -96,15 +97,6 @@ fn chart(dc: c.HDC, r: c.RECT, history: *const series.History, row_height: i32, 
     const plot: c.RECT = .{ .left = x0, .right = x1, .top = top, .bottom = bottom };
     trace(dc, plot, history, max, primary, metric, false);
     if (throughput) trace(dc, plot, history, max, secondary, metric, true);
-}
-
-fn speed(value: ?u64, buf: []u8) []const u8 {
-    const bytes = value orelse return "--";
-    const units = [_][]const u8{ "B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s", "EiB/s" };
-    var divisor: u64 = 1;
-    var unit: usize = 0;
-    while (unit + 1 < units.len and bytes / divisor >= 1024) : (unit += 1) divisor *= 1024;
-    return @import("std").mem.print(buf, "{d}.{d} {s}", .{ bytes / divisor, @as(u64, @intCast(@as(u128, bytes % divisor) * 10 / divisor)), units[unit] }) catch "?";
 }
 
 fn trace(dc: c.HDC, r: c.RECT, history: *const series.History, max: u64, color: c.COLORREF, comptime metric: Metric, comptime second: bool) void {

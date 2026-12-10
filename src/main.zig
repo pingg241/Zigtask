@@ -9,6 +9,8 @@ const series = @import("history.zig");
 const launch = @import("launch.zig");
 const performance = @import("performance.zig");
 const throughput = @import("throughput.zig");
+const devices = @import("devices.zig");
+const rates = @import("rates.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const list_id = 101;
@@ -16,7 +18,9 @@ const search_id = 102;
 const detail_id = 103;
 const processes_id = 104;
 const performance_id = 105;
-const Page = enum { processes, performance };
+const devices_id = 106;
+const device_list_id = 107;
+const Page = enum { processes, performance, devices };
 const graph_class = w("ZigtaskPerformance");
 
 const App = struct {
@@ -28,12 +32,16 @@ const App = struct {
     detail: c.HWND = null,
     processes_tab: c.HWND = null,
     performance_tab: c.HWND = null,
+    devices_tab: c.HWND = null,
+    device_list: c.HWND = null,
+    device_summary: c.HWND = null,
     graph: c.HWND = null,
     system: c.HWND = null,
     page: Page = .processes,
     history: series.History = .{},
     cpu_count: u32 = 0,
     io: [2]throughput.Reading = .{ .{}, .{} },
+    device_rows: [2]devices.Table = .{ .{}, .{} },
     graph_painted: bool = false,
     font: c.HFONT = null,
     dpi: u32 = 96,
@@ -63,7 +71,7 @@ fn worker() void {
         if (app.stopping.load(.acquire)) return;
         const back = &app.snapshots[app.front ^ 1];
         const ok = if (back.collect(snapshot(), alloc)) |_| true else |_| false;
-        app.io[app.front ^ 1] = collector.collect(alloc);
+        app.io[app.front ^ 1] = collector.collect(alloc, &app.device_rows[app.front ^ 1]);
         app.completed.store(true, .release);
         if (c.PostMessageW(app.window, ready, @intFromBool(ok), 0) == 0) return;
     }
@@ -93,17 +101,20 @@ fn layout() void {
     _ = c.MoveWindow(app.summary, gap, gap, @max(1, width - 2 * gap), px(25), 1);
     _ = c.MoveWindow(app.processes_tab, gap, px(42), px(96), px(29), 1);
     _ = c.MoveWindow(app.performance_tab, px(116), px(42), px(110), px(29), 1);
+    _ = c.MoveWindow(app.devices_tab, px(234), px(42), px(96), px(29), 1);
     _ = c.MoveWindow(app.label, gap, px(86), px(54), px(24), 1);
     _ = c.MoveWindow(app.edit, px(68), px(81), @max(1, width - px(188)), px(28), 1);
     _ = c.MoveWindow(app.detail, width - px(108), px(80), px(96), px(30), 1);
     _ = c.MoveWindow(app.list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
     _ = c.MoveWindow(app.system, gap, px(84), @max(1, width - 2 * gap), px(28), 1);
     _ = c.MoveWindow(app.graph, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
+    _ = c.MoveWindow(app.device_summary, gap, px(84), @max(1, width - 2 * gap), px(28), 1);
+    _ = c.MoveWindow(app.device_list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
 }
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail, app.processes_tab, app.performance_tab, app.system }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -112,32 +123,69 @@ fn controls() !void {
     app.summary = try child(w("STATIC"), w("Sampling processes..."), c.SS_NOPREFIX, 0);
     app.processes_tab = try child(w("BUTTON"), w("Processes"), c.WS_TABSTOP, processes_id);
     app.performance_tab = try child(w("BUTTON"), w("Performance"), c.WS_TABSTOP, performance_id);
+    app.devices_tab = try child(w("BUTTON"), w("Devices"), c.WS_TABSTOP, devices_id);
+    app.device_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send" }, .{ 280, 115, 160, 160 }, 2);
     app.system = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.graph = try child(graph_class, w("CPU, memory, disk and network history"), 0, 0);
     app.label = try child(w("STATIC"), w("Search"), 0, 0);
     app.edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, search_id);
     _ = c.SendMessageW(app.edit, c.EM_LIMITTEXT, 255, 0);
     app.detail = try child(w("BUTTON"), w("Details"), c.WS_TABSTOP, detail_id);
-    app.list = try child(w("SysListView32"), w(""), c.LVS_REPORT | c.LVS_OWNERDATA | c.LVS_SINGLESEL | c.LVS_SHOWSELALWAYS | c.WS_TABSTOP | c.WS_BORDER, list_id);
-    _ = c.SendMessageW(app.list, c.LVM_SETEXTENDEDLISTVIEWSTYLE, 0, c.LVS_EX_FULLROWSELECT | c.LVS_EX_DOUBLEBUFFER | c.LVS_EX_HEADERDRAGDROP);
-    inline for (.{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads" }, .{ 300, 90, 100, 175, 100 }, 0..) |title, width, i| {
-        var col: c.LVCOLUMNW = .{ .mask = c.LVCF_TEXT | c.LVCF_WIDTH | c.LVCF_FMT, .fmt = if (i == 0) c.LVCFMT_LEFT else c.LVCFMT_RIGHT, .cx = px(width), .pszText = @constCast(w(title)) };
-        if (c.SendMessageW(app.list, c.LVM_INSERTCOLUMNW, i, @intCast(@intFromPtr(&col))) < 0) return error.ColumnFailed;
-    }
+    app.list = try makeList(list_id, .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads" }, .{ 300, 90, 100, 175, 100 }, 1);
     fonts();
     layout();
     switchPage(.processes);
 }
 
+fn makeList(id: usize, comptime titles: anytype, comptime widths: anytype, comptime first_numeric: usize) !c.HWND {
+    const list = try child(w("SysListView32"), w(""), c.LVS_REPORT | c.LVS_OWNERDATA | c.LVS_SINGLESEL | c.LVS_SHOWSELALWAYS | c.WS_TABSTOP | c.WS_BORDER, id);
+    _ = c.SendMessageW(list, c.LVM_SETEXTENDEDLISTVIEWSTYLE, 0, c.LVS_EX_FULLROWSELECT | c.LVS_EX_DOUBLEBUFFER | c.LVS_EX_HEADERDRAGDROP);
+    inline for (titles, widths, 0..) |title, width, i| {
+        var col: c.LVCOLUMNW = .{ .mask = c.LVCF_TEXT | c.LVCF_WIDTH | c.LVCF_FMT, .fmt = if (i < first_numeric) c.LVCFMT_LEFT else c.LVCFMT_RIGHT, .cx = px(width), .pszText = @constCast(w(title)) };
+        if (c.SendMessageW(list, c.LVM_INSERTCOLUMNW, i, @intCast(@intFromPtr(&col))) < 0) return error.ColumnFailed;
+    }
+    return list;
+}
+
 fn switchPage(page: Page) void {
     app.page = page;
-    const process_mode = page == .processes;
     for ([_]c.HWND{ app.label, app.edit, app.list, app.detail }) |h|
-        _ = c.ShowWindow(h, if (process_mode) c.SW_SHOWNA else c.SW_HIDE);
+        _ = c.ShowWindow(h, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.system, app.graph }) |h|
-        _ = c.ShowWindow(h, if (process_mode) c.SW_HIDE else c.SW_SHOWNA);
-    _ = c.SetFocus(if (process_mode) app.list else app.performance_tab);
-    if (!process_mode) updatePerformance();
+        _ = c.ShowWindow(h, if (page == .performance) c.SW_SHOWNA else c.SW_HIDE);
+    for ([_]c.HWND{ app.device_list, app.device_summary }) |h|
+        _ = c.ShowWindow(h, if (page == .devices) c.SW_SHOWNA else c.SW_HIDE);
+    switch (page) {
+        .processes => _ = c.SetFocus(app.list),
+        .performance => {
+            _ = c.SetFocus(app.performance_tab);
+            updatePerformance();
+        },
+        .devices => {
+            _ = c.SetFocus(app.device_list);
+            updateDevices();
+        },
+    }
+}
+
+fn updateDevices() void {
+    const table = &app.device_rows[app.front];
+    const shown = c.SendMessageW(app.device_list, c.LVM_GETITEMCOUNT, 0, 0);
+    if (shown != table.count) _ = c.SendMessageW(app.device_list, c.LVM_SETITEMCOUNT, table.count, c.LVSICF_NOSCROLL);
+    _ = c.InvalidateRect(app.device_list, null, 0);
+    const message = if (table.truncated) w("Showing the first 128 devices. Totals on Performance are not limited.") else if (table.count == 0) w("No device counters received yet. Performance may still show totals.") else w("Current rate   |   -- means unavailable or still warming up");
+    _ = c.SetWindowTextW(app.device_summary, message);
+}
+
+fn deviceCell(row: *const devices.Row, column: i32, text: []u16) []const u16 {
+    var buf: [32]u8 = undefined;
+    return switch (column) {
+        0 => if (row.label[0] != 0) row.name() else w("(unnamed)"),
+        1 => if (row.kind == .disk) w("Physical disk") else w("Network"),
+        2, 3 => win.decimal("{s}", .{rates.format(if (column == 2) row.speed.first else row.speed.second, &buf)}, text),
+        else => w(""),
+    };
 }
 
 fn updatePerformance() void {
@@ -298,7 +346,14 @@ fn smokeCheck() void {
     const current = snapshot().memory != null and snapshot().cpu != null;
     const io = app.io[app.front];
     const net_ok = if (io.adapters) |n| n == 0 or (io.network.first != null and io.network.second != null) else false;
-    const sampled_io = io.disk.first != null and io.disk.second != null and net_ok;
+    const table = &app.device_rows[app.front];
+    var have_disk = false;
+    var net_rows: usize = 0;
+    for (table.items()) |*entry| switch (entry.kind) {
+        .disk => have_disk = have_disk or (entry.speed.first != null and entry.speed.second != null),
+        .network => net_rows += 1,
+    };
+    const sampled_io = io.disk.first != null and io.disk.second != null and net_ok and have_disk;
     if ((!metrics or !current or !sampled_io) and app.observations < 6) return;
 
     app.passed = true;
@@ -333,35 +388,59 @@ fn smokeCheck() void {
     }
     _ = c.RedrawWindow(app.graph, null, null, c.RDW_INVALIDATE | c.RDW_UPDATENOW);
     smokeExpect(app.graph_painted, "performance graph did not receive WM_PAINT");
+    smokePage(devices_id, app.devices_tab);
+    smokeExpect(app.page == .devices and c.IsWindowVisible(app.device_list) != 0 and c.IsWindowVisible(app.graph) == 0, "switch to devices");
+    smokeExpect(have_disk, "physical disk wildcard returned no complete per-device rates");
+    if (io.adapters) |n| smokeExpect(table.truncated or net_rows == n, "adapter count disagrees with the device snapshot");
+    smokeExpect(c.SendMessageW(app.device_list, c.LVM_GETITEMCOUNT, 0, 0) == table.count, "device list count");
+    if (table.count > 0) {
+        var name_buf: [129]u16 = std.mem.zeroes([129]u16);
+        var notification: c.NMLVDISPINFOW = .{
+            .hdr = .{ .hwndFrom = app.device_list, .idFrom = device_list_id, .code = c.ZT_DISPLAY },
+            .item = .{ .mask = c.LVIF_TEXT, .iItem = 0, .iSubItem = 0, .pszText = &name_buf, .cchTextMax = name_buf.len },
+        };
+        _ = c.SendMessageW(app.window, c.WM_NOTIFY, device_list_id, @bitCast(@intFromPtr(&notification)));
+        smokeExpect(name_buf[0] != 0, "device list did not provide visible text");
+    }
     smokePage(processes_id, app.processes_tab);
     smokeExpect(app.page == .processes and c.IsWindowVisible(app.list) != 0 and c.IsWindowVisible(app.graph) == 0, "switch back to processes");
 
-    if (app.passed) smokeLog("PASS: live process samples, filter, list and painted CPU, memory, disk and network history\r\n");
+    if (app.passed) smokeLog("PASS: live process samples, filter, list painted performance history and live device rows\r\n");
     _ = c.PostMessageW(app.window, c.WM_CLOSE, 0, 0);
 }
 
 fn notify(lp: c.LPARAM) void {
     const header: *const c.NMHDR = @ptrFromInt(@as(usize, @bitCast(lp)));
-    if (header.idFrom != list_id) return;
+    const device = header.idFrom == device_list_id;
+    if (!device and header.idFrom != list_id) return;
     switch (header.code) {
         c.ZT_DISPLAY => {
             const info: *c.NMLVDISPINFOW = @ptrFromInt(@intFromPtr(header));
             const item = &info.item;
-            if ((item.mask & c.LVIF_TEXT) == 0 or item.cchTextMax <= 0 or item.pszText == null or item.iItem < 0 or item.iItem >= app.order.items.len) return;
+            if ((item.mask & c.LVIF_TEXT) == 0 or item.cchTextMax <= 0 or item.pszText == null or item.iItem < 0) return;
             var buf: [64]u16 = undefined;
-            const str = cell(&snapshot().rows.items[app.order.items[@intCast(item.iItem)]], item.iSubItem, &buf);
+            const i: usize = @intCast(item.iItem);
+            const str = if (device) blk: {
+                const table = app.device_rows[app.front].items();
+                if (i >= table.len) return;
+                break :blk deviceCell(&table[i], item.iSubItem, &buf);
+            } else blk: {
+                if (i >= app.order.items.len) return;
+                break :blk cell(&snapshot().rows.items[app.order.items[i]], item.iSubItem, &buf);
+            };
             const n = @min(str.len, @as(usize, @intCast(item.cchTextMax - 1)));
             @memcpy(item.pszText[0..n], str[0..n]);
             item.pszText[n] = 0;
         },
         c.ZT_COLUMN => {
+            if (device) return;
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
             if (info.iSubItem >= 0 and info.iSubItem <= 4) {
                 app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
                 refreshView();
             }
         },
-        c.ZT_DOUBLECLICK => showDetails(),
+        c.ZT_DOUBLECLICK => if (!device) showDetails(),
         else => {},
     }
 }
@@ -372,9 +451,11 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
-            for (0..5) |i| {
-                const width = c.SendMessageW(app.list, c.LVM_GETCOLUMNWIDTH, i, 0);
-                _ = c.SendMessageW(app.list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(app.dpi), @intCast(old)));
+            for ([_]c.HWND{ app.list, app.device_list }, [_]usize{ 5, 4 }) |list, cols| {
+                for (0..cols) |i| {
+                    const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
+                    _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(app.dpi), @intCast(old)));
+                }
             }
             const r: *const c.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
             _ = c.SetWindowPos(h, null, r.left, r.top, r.right - r.left, r.bottom - r.top, c.SWP_NOZORDER | c.SWP_NOACTIVATE);
@@ -388,6 +469,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == detail_id and wp >> 16 == c.BN_CLICKED) showDetails();
             if (id == processes_id and wp >> 16 == c.BN_CLICKED) switchPage(.processes);
             if (id == performance_id and wp >> 16 == c.BN_CLICKED) switchPage(.performance);
+            if (id == devices_id and wp >> 16 == c.BN_CLICKED) switchPage(.devices);
         },
         c.WM_NOTIFY => notify(lp),
         ready => {
@@ -409,6 +491,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                     .ram = if (s.memory) |m| model.percent(m.ullTotalPhys -| m.ullAvailPhys, m.ullTotalPhys) else null,
                 });
                 if (app.page == .performance) updatePerformance();
+                if (app.page == .devices) updateDevices();
                 app.observations += 1;
                 if (app.smoke and app.observations >= 2) smokeCheck();
             } else {
@@ -425,9 +508,13 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
 fn shortcut(msg: *const c.MSG) bool {
     if (msg.message != c.WM_KEYDOWN) return false;
     switch (msg.wParam) {
-        '1', '2' => {
+        '1', '2', '3' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
-            switchPage(if (msg.wParam == '1') .processes else .performance);
+            switchPage(switch (msg.wParam) {
+                '1' => .processes,
+                '2' => .performance,
+                else => .devices,
+            });
         },
         'F' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;

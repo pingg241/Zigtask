@@ -15,5 +15,5 @@
 enum { ZT_DISPLAY = LVN_GETDISPINFOW, ZT_COLUMN = LVN_COLUMNCLICK, ZT_DOUBLECLICK = NM_DBLCLK };
 
 /* Translate-C cannot lay out the SDK's network bitfields. */
-typedef int (*ZtVisitInterface)(void *context, UINT64 luid, UINT64 received, UINT64 sent);
+typedef int (*ZtVisitInterface)(void *context, UINT64 luid, const WCHAR *alias, UINT64 received, UINT64 sent);
 int zt_visit_interfaces(void *context, ZtVisitInterface visit);
