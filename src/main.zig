@@ -66,6 +66,7 @@ const device_track_id = 129;
 const gpu_id = 130;
 const gpu_list_id = 131;
 const gpu_memory_list_id = 132;
+const app_group_id = 133;
 const sample_timer = 1;
 const topmost_id = 220;
 const column_command = 230;
@@ -168,6 +169,8 @@ const App = struct {
     wants_net: std.atomic.Value(bool) = .init(false),
     net_rows: [2]endpoint_model.Table = .{ .{}, .{} },
     wants_apps: std.atomic.Value(bool) = .init(false),
+    group_apps: std.atomic.Value(bool) = .init(false),
+    app_group_button: c.HWND = null,
     app_rows: [2]app_model.Table = .{ .{}, .{} },
     services_filter: c.HWND = null,
     service_index: [service_model.Table.limit]u16 = undefined,
@@ -298,7 +301,9 @@ fn worker() void {
         }
         const groups = &app.app_rows[back_index];
         if (ok and (app.smoke or app.wants_apps.load(.acquire))) {
-            applications.collect(groups, back, app.window);
+            const group = app.smoke or app.group_apps.load(.acquire);
+            applications.collect(groups, back, app.window, group);
+            if (group) groups.group();
             const stamp = c.GetTickCount64();
             app_history.prune(stamp);
             for (groups.rows[0..groups.count]) |*entry| {
@@ -308,6 +313,8 @@ fn worker() void {
         } else {
             groups.count = 0;
             groups.queried = false;
+            groups.grouped = false;
+            groups.group_count = 0;
             groups.unavailable = false;
             groups.truncated = false;
         }
@@ -389,8 +396,10 @@ fn layout() void {
     move(app.priority, width - px(108), px(80) + shift, px(96), px(30));
     move(app.eco, width - px(108), px(80) + shift, px(96), px(30));
 
-    for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.apps_summary, app.net_summary, app.cores_summary, app.gpu_summary }) |label|
+    for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.net_summary, app.cores_summary, app.gpu_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
+    move(app.apps_summary, gap, px(84) + shift, width - px(192), px(28));
+    move(app.app_group_button, width - px(167), px(80) + shift, px(155), px(30));
     const search_inline = width >= px(550);
     if (search_inline) {
         move(app.services_summary, gap, px(84) + shift, width - px(238), px(28));
@@ -431,7 +440,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -543,6 +552,7 @@ fn controls() !void {
     app.file_inspect = try child(w("BUTTON"), w("Inspect"), c.WS_TABSTOP, file_inspect_id);
     app.file_list = try makeList(file_list_id, .{ "Application", "Service name", "PID" }, .{ 310, 260, 100 }, 2);
     app.apps_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.app_group_button = try child(w("BUTTON"), w("Group by app ID"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, app_group_id);
     app.apps_list = try makeList(apps_list_id, .{ "Window title", "Process", "PID", "Windows", "CPU %", "Working set MiB", "Observed CPU time (s)", "Sampled peak MiB" }, .{ 215, 145, 65, 70, 65, 108, 144, 128 }, 2);
     app.services_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.services_filter = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, services_filter_id);
@@ -617,7 +627,7 @@ fn switchPage(page: Page) void {
     if (app.end_task != null) _ = c.ShowWindow(app.end_task, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.priority != null) _ = c.ShowWindow(app.priority, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.eco != null) _ = c.ShowWindow(app.eco, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.apps_list, app.apps_summary }) |h|
+    for ([_]c.HWND{ app.apps_list, app.apps_summary, app.app_group_button }) |h|
         _ = c.ShowWindow(h, if (page == .applications) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.net_list, app.net_summary }) |h|
         _ = c.ShowWindow(h, if (page == .endpoints) c.SW_SHOWNA else c.SW_HIDE);
@@ -869,12 +879,42 @@ fn endpointCell(row: *const endpoint_model.Row, column: i32, text: []u16) []cons
 
 fn updateApps() void {
     const rows = &app.app_rows[app.front];
-    updateReadOnlyList(app.apps_list, rows.count);
+    const grouped = app.group_apps.load(.acquire);
+    const count = if (grouped) (if (rows.grouped) rows.group_count else 0) else rows.count;
+    updateReadOnlyList(app.apps_list, count);
     var buf: [128]u16 = undefined;
-    const title = if (!rows.queried) w("Reading visible desktop windows...") else if (rows.unavailable) w("Desktop window enumeration unavailable.") else win.decimal("{d}{s} processes with visible desktop window groups. History counts only sampled intervals.", .{
-        rows.count, if (rows.truncated) "+" else "",
-    }, &buf);
+    const title = if (!rows.queried or (grouped and !rows.grouped)) w("Reading visible desktop windows...") else if (rows.unavailable)
+        w("Desktop window enumeration unavailable.")
+    else if (grouped)
+        win.decimal("{d}{s} groups. Live totals only; unknown app IDs stay separate.", .{ count, if (rows.truncated) "+" else "" }, &buf)
+    else
+        win.decimal("{d}{s} processes with visible windows. History uses sampled intervals.", .{ count, if (rows.truncated) "+" else "" }, &buf);
     _ = c.SetWindowTextW(app.apps_summary, title);
+}
+
+fn refreshAppGrouping() void {
+    const enable = c.SendMessageW(app.app_group_button, c.BM_GETCHECK, 0, 0) == c.BST_CHECKED;
+    app.group_apps.store(enable, .release);
+    const titles = if (enable) [_][:0]const u16{ w("Example window"), w("App ID / Process"), w("Processes") } else [_][:0]const u16{ w("Window title"), w("Process"), w("PID") };
+    for (titles, 0..) |title, i| {
+        var col: c.LVCOLUMNW = .{ .mask = c.LVCF_TEXT, .pszText = @constCast(title) };
+        _ = c.SendMessageW(app.apps_list, c.LVM_SETCOLUMNW, i, @intCast(@intFromPtr(&col)));
+    }
+    updateApps();
+    request();
+}
+
+fn groupCell(rows: *const app_model.Table, g: *const app_model.Group, column: i32, buf: []u16) []const u16 {
+    const first = &rows.rows[g.first];
+    return switch (column) {
+        0 => first.title.get(),
+        1 => if (first.app_id.get().len > 0) first.app_id.get() else first.process.get(),
+        2 => win.decimal("{d}", .{g.processes}, buf),
+        3 => win.decimal("{d}", .{g.windows}, buf),
+        4 => if (g.cpu) |v| win.decimal("{d}.{d}", .{ v / 10, v % 10 }, buf) else w("--"),
+        5 => cellMib(g.memory, buf),
+        else => w("--"),
+    };
 }
 
 fn appCell(row: *const app_model.Row, column: i32, text: []u16) []const u16 {
@@ -2001,6 +2041,17 @@ fn smokeCheck() void {
         live_history = true;
     };
     smokeExpect(live_history, "sampled history missing for own visible-window group");
+    _ = c.SendMessageW(app.app_group_button, c.BM_SETCHECK, c.BST_CHECKED, 0);
+    smokePage(app_group_id, app.app_group_button);
+    smokeExpect(application_rows.grouped and application_rows.group_count > 0 and application_rows.group_count <= application_rows.count and
+        c.SendMessageW(app.apps_list, c.LVM_GETITEMCOUNT, 0, 0) == application_rows.group_count, "app ID grouping toggle did not show the grouped view");
+    const actual_packaged_group = for (application_rows.groups[0..application_rows.group_count]) |g| {
+        if (g.processes > 1) break true;
+    } else false;
+    if (actual_packaged_group) smokeLog("Grouped live processes with matching application identity\r\n") else smokeLog("Application grouping view verified; no multi-process app ID in this hosted sample\r\n");
+    _ = c.SendMessageW(app.app_group_button, c.BM_SETCHECK, c.BST_UNCHECKED, 0);
+    smokePage(app_group_id, app.app_group_button);
+    smokeExpect(c.SendMessageW(app.apps_list, c.LVM_GETITEMCOUNT, 0, 0) == application_rows.count, "ordinary process window groups not restored");
     smokePage(net_id, app.net_tab);
     const net = &app.net_rows[app.front];
     smokeExpect(app.page == .endpoints and c.IsWindowVisible(app.net_list) != 0 and
@@ -2100,7 +2151,12 @@ fn notify(lp: c.LPARAM) void {
                 if (i >= entries.len) return;
                 break :blk endpointCell(&entries[i], item.iSubItem, &buf);
             } else if (application) blk: {
-                const entries = app.app_rows[app.front].items();
+                const table = &app.app_rows[app.front];
+                if (app.group_apps.load(.acquire)) {
+                    if (!table.grouped or i >= table.group_count) return;
+                    break :blk groupCell(table, &table.groups[i], item.iSubItem, &buf);
+                }
+                const entries = table.items();
                 if (i >= entries.len) return;
                 break :blk appCell(&entries[i], item.iSubItem, &buf);
             } else if (service) blk: {
@@ -2193,6 +2249,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == startup_id and wp >> 16 == c.BN_CLICKED) switchPage(.startup);
             if (id == services_id and wp >> 16 == c.BN_CLICKED) showServices();
             if (id == apps_id and wp >> 16 == c.BN_CLICKED) switchPage(.applications);
+            if (id == app_group_id and wp >> 16 == c.BN_CLICKED) refreshAppGrouping();
             if (id == net_id and wp >> 16 == c.BN_CLICKED) switchPage(.endpoints);
             if (id == file_id and wp >> 16 == c.BN_CLICKED) switchPage(.file_usage);
             if (id == cores_id and wp >> 16 == c.BN_CLICKED) switchPage(.cores);

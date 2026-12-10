@@ -6,10 +6,26 @@ pub const Row = struct {
     identity: Identity,
     title: Text(160) = .{},
     process: Text(128) = .{},
+    app_id: Text(160) = .{},
     windows: usize = 1,
     cpu: ?u16,
     memory: ?u64,
     totals: History.Totals = .{},
+};
+
+pub const Group = struct {
+    first: u16,
+    processes: usize = 1,
+    windows: usize,
+    cpu: ?u16,
+    memory: ?u64,
+
+    fn add(self: *Group, row: *const Row) void {
+        self.processes += 1;
+        self.windows +|= row.windows;
+        self.cpu = if (self.cpu != null and row.cpu != null) @min(1000, self.cpu.? +| row.cpu.?) else null;
+        self.memory = if (self.memory != null and row.memory != null) self.memory.? +| row.memory.? else null;
+    }
 };
 
 pub const Table = struct {
@@ -17,10 +33,13 @@ pub const Table = struct {
     rows: [limit]Row = undefined,
     count: usize = 0,
     queried: bool = false,
+    grouped: bool = false,
+    group_count: usize = 0,
+    groups: [limit]Group = undefined,
     unavailable: bool = false,
     truncated: bool = false,
 
-    pub fn add(self: *Table, identity: Identity, title: []const u16, process: []const u16, cpu: ?u16, memory: ?u64) bool {
+    pub fn add(self: *Table, identity: Identity, title: []const u16, process: []const u16, cpu: ?u16, memory: ?u64, app_id: []const u16) bool {
         if (identity.born == 0) return true;
         for (self.rows[0..self.count]) |*row| {
             if (identity.same(row.identity)) {
@@ -37,11 +56,40 @@ pub const Table = struct {
         row.* = .{ .identity = identity, .cpu = cpu, .memory = memory };
         row.title.set(title);
         row.process.set(process);
+        // Never group by a truncated or empty identifier.
+        if (app_id.len > 0 and app_id.len <= row.app_id.data.len) row.app_id.set(app_id);
         return true;
     }
 
     pub fn items(self: *const Table) []const Row {
         return self.rows[0..self.count];
+    }
+
+    pub fn contains(self: *const Table, id: Identity) bool {
+        for (self.items()) |*row| if (id.same(row.identity)) return true;
+        return false;
+    }
+
+    pub fn group(self: *Table) void {
+        self.group_count = 0;
+        self.grouped = true;
+        for (self.items(), 0..) |*row, i| {
+            const key = row.app_id.get();
+            if (key.len > 0) {
+                for (self.groups[0..self.group_count]) |*g| {
+                    if (!std.mem.eql(u16, key, self.rows[g.first].app_id.get())) continue;
+                    g.add(row);
+                    break;
+                } else {
+                    self.appendGroup(i, row);
+                }
+            } else self.appendGroup(i, row);
+        }
+    }
+
+    fn appendGroup(self: *Table, i: usize, row: *const Row) void {
+        self.groups[self.group_count] = .{ .first = @intCast(i), .windows = row.windows, .cpu = row.cpu, .memory = row.memory };
+        self.group_count += 1;
     }
 
     pub fn sort(self: *Table) void {
@@ -58,10 +106,10 @@ test "application windows count once per process without multiplying resources" 
     const w = std.unicode.utf8ToUtf16LeStringLiteral;
     var list: Table = .{};
     const key: Identity = .{ .pid = 14, .born = 7 };
-    try std.testing.expect(list.add(key, w("One"), w("a.exe"), 42, 88));
-    try std.testing.expect(list.add(key, w("Two"), w("a.exe"), 42, 88));
-    try std.testing.expect(list.add(.{ .pid = 14, .born = 9 }, w("Different"), w("b.exe"), null, null));
-    try std.testing.expect(list.add(.{ .pid = 18, .born = 0 }, w("Unknown"), w("unknown.exe"), 5, 3));
+    try std.testing.expect(list.add(key, w("One"), w("a.exe"), 42, 88, &.{}));
+    try std.testing.expect(list.add(key, w("Two"), w("a.exe"), 42, 88, &.{}));
+    try std.testing.expect(list.add(.{ .pid = 14, .born = 9 }, w("Different"), w("b.exe"), null, null, &.{}));
+    try std.testing.expect(list.add(.{ .pid = 18, .born = 0 }, w("Unknown"), w("unknown.exe"), 5, 3, &.{}));
     try std.testing.expectEqual(@as(usize, 2), list.items().len);
     try std.testing.expectEqual(@as(usize, 2), list.items()[0].windows);
     try std.testing.expectEqual(@as(?u64, 88), list.items()[0].memory);
@@ -121,4 +169,21 @@ test "application history ignores first and duplicate deltas and expires by iden
     history.prune(200 + History.keep_ms + 1);
     try std.testing.expectEqual(@as(usize, 1), history.count);
     try std.testing.expectEqual(@as(u64, 11), history.rows[0].id.born);
+}
+
+test "verified app groups merge exact identities only and preserve incomplete totals" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    var table: Table = .{};
+    try std.testing.expect(table.add(.{ .pid = 1, .born = 1 }, w("A"), w("host.exe"), 150, 100, w("Family!A")));
+    try std.testing.expect(table.add(.{ .pid = 2, .born = 2 }, w("A2"), w("host.exe"), 300, null, w("Family!A")));
+    try std.testing.expect(table.add(.{ .pid = 3, .born = 3 }, w("B"), w("host.exe"), 200, 80, w("Family!B")));
+    try std.testing.expect(table.add(.{ .pid = 4, .born = 4 }, w("C"), w("host.exe"), 210, 80, &.{}));
+    try std.testing.expect(table.add(.{ .pid = 5, .born = 5 }, w("C"), w("host.exe"), 200, 80, &.{}));
+    table.group();
+    try std.testing.expectEqual(@as(usize, 4), table.group_count);
+    try std.testing.expectEqual(@as(usize, 2), table.groups[0].processes);
+    try std.testing.expectEqual(@as(usize, 2), table.groups[0].windows);
+    try std.testing.expectEqual(@as(?u16, 450), table.groups[0].cpu);
+    try std.testing.expectEqual(@as(?u64, null), table.groups[0].memory);
+    try std.testing.expectEqual(@as(usize, 1), table.groups[1].processes);
 }

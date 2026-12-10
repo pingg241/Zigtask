@@ -8,14 +8,17 @@ const Context = struct {
     target: *model.Table,
     snap: *const sample.Snapshot,
     our_window: c.HWND,
+    group: bool,
 };
 
-pub fn collect(target: *model.Table, snap: *const sample.Snapshot, our_window: c.HWND) void {
+pub fn collect(target: *model.Table, snap: *const sample.Snapshot, our_window: c.HWND, group: bool) void {
     target.count = 0;
     target.queried = true;
+    target.grouped = false;
+    target.group_count = 0;
     target.unavailable = false;
     target.truncated = false;
-    var ctx: Context = .{ .target = target, .snap = snap, .our_window = our_window };
+    var ctx: Context = .{ .target = target, .snap = snap, .our_window = our_window, .group = group };
     if (c.EnumWindows(callback, @bitCast(@intFromPtr(&ctx))) == 0 and !target.truncated) {
         target.count = 0;
         target.unavailable = true;
@@ -36,7 +39,9 @@ fn callback(h: c.HWND, cookie: c.LPARAM) callconv(.winapi) c.BOOL {
     if (thread == 0) return 1;
     const row = ctx.snap.lookup(pid) orelse return 1;
     const id = row.counters.id;
-    if (!sample.matchesIdentity(id)) return 1;
+    var app_buf: [161]u16 = undefined;
+    const identity = sample.appIdentity(id, if (ctx.group and !ctx.target.contains(id)) &app_buf else null);
+    if (!identity.valid) return 1;
 
     var name: [162]u16 = undefined;
     const title: []const u16 = if (pid == c.GetCurrentProcessId()) blk: {
@@ -52,5 +57,5 @@ fn callback(h: c.HWND, cookie: c.LPARAM) callconv(.winapi) c.BOOL {
     var updated: u32 = 0;
     if (c.GetWindowThreadProcessId(h, &updated) != thread or updated != pid) return 1;
     const memory = if (row.memory) |m| m.working_set else null;
-    return @intFromBool(ctx.target.add(id, title, std.mem.sliceTo(&row.name, 0), row.cpu, memory));
+    return @intFromBool(ctx.target.add(id, title, std.mem.sliceTo(&row.name, 0), row.cpu, memory, identity.app_id));
 }
