@@ -9,6 +9,7 @@ const Metric = enum {
     ram,
     disk,
     network,
+    gpu,
 
     fn label(self: Metric) [:0]const u16 {
         return switch (self) {
@@ -16,6 +17,7 @@ const Metric = enum {
             .ram => w("Physical memory in use (0–100%)"),
             .disk => w("All physical disks"),
             .network => w("Physical Ethernet and Wi-Fi"),
+            .gpu => w("Busiest GPU engine (0–100%)"),
         };
     }
 };
@@ -29,14 +31,14 @@ pub fn draw(dc: c.HDC, bounds: c.RECT, history: *const series.History, dpi: u32,
 
     const scale = c.MulDiv(20, @intCast(dpi), 96);
     const columns: i32 = if (bounds.right >= c.MulDiv(620, @intCast(dpi), 96)) 2 else 1;
-    const rows = @divExact(4, columns);
-    inline for (.{ Metric.cpu, Metric.ram, Metric.disk, Metric.network }, 0..) |metric, i| {
+    const rows = @divTrunc(5 + columns - 1, columns);
+    inline for (.{ Metric.cpu, Metric.ram, Metric.disk, Metric.network, Metric.gpu }, 0..) |metric, i| {
         const col = @mod(@as(i32, i), columns);
         const row = @divTrunc(@as(i32, i), columns);
         chart(dc, .{
             .left = @divTrunc(bounds.right * col, columns),
             .top = @divTrunc(bounds.bottom * row, rows),
-            .right = @divTrunc(bounds.right * (col + 1), columns),
+            .right = @divTrunc(bounds.right * (if (metric == .gpu) columns else col + 1), columns),
             .bottom = @divTrunc(bounds.bottom * (row + 1), rows),
         }, history, scale, metric);
     }

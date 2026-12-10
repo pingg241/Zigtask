@@ -4,21 +4,26 @@ const c = win.c;
 const w = win.wide;
 const rates = @import("rates.zig");
 const devices = @import("devices.zig");
+const pdh = @import("pdh_values.zig");
+const gpu = @import("gpu_sampler.zig");
 
 pub const Reading = struct {
     disk: rates.Pair = .{},
     network: rates.Pair = .{},
     adapters: ?usize = null,
+    graphics: gpu.Reading = .{},
 };
 
 // Only the sampling worker owns these handles and baselines.
 pub const Sampler = struct {
     disk: Disk = .{},
+    graphics: gpu.Sampler = .{},
     previous: Interfaces = .empty,
     current: Interfaces = .empty,
 
     pub fn deinit(self: *Sampler, allocator: std.mem.Allocator) void {
         self.disk.close();
+        self.graphics.deinit(allocator);
         self.disk.scratch.deinit(allocator);
         self.previous.deinit(allocator);
         self.current.deinit(allocator);
@@ -28,6 +33,7 @@ pub const Sampler = struct {
         rows.* = .{};
         var result = self.network(allocator, rows);
         result.disk = self.disk.read(allocator, rows);
+        result.graphics = self.graphics.read(allocator);
         rows.sort();
         return result;
     }
@@ -73,7 +79,7 @@ const Disk = struct {
     write_bytes: c.PDH_HCOUNTER = null,
     each_read: c.PDH_HCOUNTER = null,
     each_write: c.PDH_HCOUNTER = null,
-    scratch: std.ArrayListAligned(u8, .fromByteUnits(@alignOf(c.PDH_FMT_COUNTERVALUE_ITEM_W))) = .empty,
+    scratch: pdh.Array = .{},
     retry_ms: u64 = 0,
     primed: bool = false,
 
@@ -117,27 +123,9 @@ const Disk = struct {
     }
 
     fn appendDisks(self: *Disk, allocator: std.mem.Allocator, rows: *devices.Table, counter: c.PDH_HCOUNTER, write: bool) void {
-        if (counter == null) return;
-        var count: u32 = 0;
-        var bytes: u32 = @intCast(self.scratch.items.len);
-        var rc = if (bytes > 0)
-            c.PdhGetFormattedCounterArrayW(counter, c.PDH_FMT_LARGE, &bytes, &count, @ptrCast(self.scratch.items.ptr))
-        else
-            @as(c_long, @bitCast(@as(u32, c.PDH_MORE_DATA)));
-        if (@as(u32, @bitCast(rc)) == c.PDH_MORE_DATA) {
-            // A too-small nonzero buffer does not reliably return the required size.
-            bytes = 0;
-            rc = c.PdhGetFormattedCounterArrayW(counter, c.PDH_FMT_LARGE, &bytes, &count, null);
-            if (@as(u32, @bitCast(rc)) != c.PDH_MORE_DATA or bytes == 0 or bytes > 1024 * 1024) return;
-            self.scratch.resize(allocator, bytes) catch return;
-            rc = c.PdhGetFormattedCounterArrayW(counter, c.PDH_FMT_LARGE, &bytes, &count, @ptrCast(self.scratch.items.ptr));
-        }
-        if (rc != 0 or count > bytes / @sizeOf(c.PDH_FMT_COUNTERVALUE_ITEM_W)) return;
-        const values: [*]const c.PDH_FMT_COUNTERVALUE_ITEM_W = @ptrCast(self.scratch.items.ptr);
-        for (values[0..count]) |*entry| {
-            if (entry.szName == null) continue;
-            const name = std.mem.span(@as([*:0]const u16, @ptrCast(entry.szName)));
-            if (devices.diskId(name)) |id| rows.addDisk(id, name, write, formatted(entry.FmtValue));
+        for (self.scratch.get(allocator, counter, c.PDH_FMT_LARGE) orelse return) |*entry| {
+            const name = self.scratch.name(entry) orelse continue;
+            if (devices.diskId(name)) |id| rows.addDisk(id, name, write, pdh.integer(entry.FmtValue));
         }
     }
 
@@ -150,11 +138,6 @@ const Disk = struct {
         if (counter == null) return null;
         var output: c.PDH_FMT_COUNTERVALUE = undefined;
         if (c.PdhGetFormattedCounterValue(counter, c.PDH_FMT_LARGE, null, &output) != 0) return null;
-        return formatted(output);
-    }
-
-    fn formatted(output: c.PDH_FMT_COUNTERVALUE) ?u64 {
-        if (output.CStatus != c.PDH_CSTATUS_VALID_DATA and output.CStatus != c.PDH_CSTATUS_NEW_DATA) return null;
-        return std.math.cast(u64, output.unnamed_0.largeValue);
+        return pdh.integer(output);
     }
 };

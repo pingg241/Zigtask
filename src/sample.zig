@@ -2,6 +2,7 @@ const std = @import("std");
 const win = @import("win.zig");
 const c = win.c;
 const model = @import("model.zig");
+const cpu_fallback = @import("cpu_fallback.zig");
 pub const limit = 16384;
 
 pub const Row = struct {
@@ -20,6 +21,7 @@ pub const Row = struct {
 pub const Snapshot = struct {
     rows: std.ArrayList(Row) = .empty,
     times: ?model.SystemTime = null,
+    cpu_span: ?model.CapacitySample = null,
     cpu: ?u16 = null,
     memory: ?c.MEMORYSTATUSEX = null,
     truncated: bool = false,
@@ -37,12 +39,35 @@ pub const Snapshot = struct {
         return &self.rows.items[i];
     }
 
-    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator) !void {
+    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler) !void {
         self.rows.clearRetainingCapacity();
         self.truncated = false;
-        self.times = systemTimes();
-        self.cpu = if (self.times != null and previous.times != null) self.times.?.usage(previous.times.?) else null;
-        const capacity = if (self.times != null and previous.times != null) self.times.?.capacity(previous.times.?) else null;
+        const groups = c.GetActiveProcessorGroupCount();
+        var capacity: ?u64 = null;
+        if (groups > 1) {
+            self.times = null;
+            var clock: u64 = undefined;
+            c.QueryUnbiasedInterruptTimePrecise(&clock);
+            const point: model.CapacitySample = .{
+                .awake_100ns = clock,
+                .processors = c.GetActiveProcessorCount(c.ALL_PROCESSOR_GROUPS),
+                .groups = groups,
+            };
+            self.cpu_span = point;
+            if (previous.cpu_span) |old| capacity = point.span(old);
+            self.cpu = fallback.read();
+        } else {
+            self.cpu_span = null;
+            self.times = systemTimes();
+            self.cpu = null;
+            if (self.times) |now| {
+                if (previous.times) |old| {
+                    self.cpu = now.usage(old);
+                    capacity = now.capacity(old);
+                }
+            }
+            if (fallback.query != null) fallback.close();
+        }
         var mem: c.MEMORYSTATUSEX = .{ .dwLength = @sizeOf(c.MEMORYSTATUSEX) };
         self.memory = if (c.GlobalMemoryStatusEx(&mem) != 0) mem else null;
         var started: c.FILETIME = undefined;
@@ -79,8 +104,6 @@ pub const Snapshot = struct {
 };
 
 fn systemTimes() ?model.SystemTime {
-    // GetSystemTimes reports only the caller's group on multi-group hosts.
-    if (c.GetActiveProcessorGroupCount() > 1) return null;
     var idle: c.FILETIME = undefined;
     var kernel: c.FILETIME = undefined;
     var user: c.FILETIME = undefined;
