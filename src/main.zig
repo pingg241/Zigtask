@@ -650,8 +650,8 @@ fn layout() void {
     move(app.gpu_memory_list, gap, adapter_y, body_width, adapter_height);
     move(app.topology_summary, gap, y - px(9), body_width, px(24));
     const memory_y = y + px(18);
-    move(app.memory_summary, gap, memory_y, body_width, px(35));
-    const graph_y = memory_y + px(38);
+    move(app.memory_summary, gap, memory_y, body_width, px(55));
+    const graph_y = memory_y + px(58);
     move(app.graph, gap, graph_y, body_width, r.bottom - graph_y - gap);
     move(app.device_summary, gap, px(84) + shift, width - px(286), px(28));
     move(app.device_details_button, width - px(265), px(80) + shift, px(106), px(30));
@@ -1684,14 +1684,15 @@ fn updatePerformance() void {
         mib(graphics.dedicated, &dedicate_buf), mib(graphics.shared, &shared_buf),
     }, &buf).ptr);
     if (app.memory_readings[app.front]) |m| {
-        var caption: [240]u16 = undefined;
-        var size_bufs: [6][32]u8 = undefined;
+        var caption: [336]u16 = undefined;
+        var size_bufs: [8][32]u8 = undefined;
         _ = c.SetWindowTextW(app.memory_summary, win.decimal(
-            "Memory MiB: committed {s} / {s}   Available {s}   Cache {s}\r\nKernel pools MiB: paged {s}   nonpaged {s}",
+            "Memory MiB: available {s} / {s}   Cache {s}\r\nCommit MiB: {s} / {s}   Peak {s}     Pool MiB: paged {s} / nonpaged {s}\r\nSystem totals: {d} processes   {d} threads   {d} handles",
             .{
-                mib(m.commit_used, &size_bufs[0]), mib(m.commit_limit, &size_bufs[1]),
-                mib(m.available, &size_bufs[2]),   mib(m.cache, &size_bufs[3]),
-                mib(m.paged_pool, &size_bufs[4]),  mib(m.nonpaged_pool, &size_bufs[5]),
+                mib(m.available, &size_bufs[0]),   mib(m.physical_total, &size_bufs[1]), mib(m.cache, &size_bufs[2]),
+                mib(m.commit_used, &size_bufs[3]), mib(m.commit_limit, &size_bufs[4]),   mib(m.commit_peak, &size_bufs[5]),
+                mib(m.paged_pool, &size_bufs[6]),  mib(m.nonpaged_pool, &size_bufs[7]),  m.totals.processes,
+                m.totals.threads,                  m.totals.handles,
             },
             &caption,
         ).ptr);
@@ -1699,11 +1700,26 @@ fn updatePerformance() void {
     _ = c.InvalidateRect(app.graph, null, 1);
 }
 
+fn smokeSystemTotals(mem: ?memory_stats.Bytes) void {
+    const native_totals = if (mem) |m| m.totals.processes > 0 and m.totals.threads >= m.totals.processes and
+        m.totals.handles > 0 and (m.commit_peak orelse 0) > 0 and (m.physical_total orelse 0) >= (m.available orelse 1) and
+        (m.physical_total orelse 0) > 0 else false;
+    var perf_caption: [336]u16 = undefined;
+    const caption_len = c.GetWindowTextW(app.memory_summary, &perf_caption, perf_caption.len);
+    const displayed_totals = caption_len > 0 and
+        std.mem.find(u16, perf_caption[0..@intCast(caption_len)], w("System totals: ")) != null;
+    smokeExpect(native_totals and displayed_totals, "native system totals, peak commit or physical total missing");
+    if (native_totals and displayed_totals) smokeLog("Native system totals and peak commit displayed\r\n");
+}
+
 fn sampleSystemMemory() ?memory_stats.Bytes {
     var data: c.PERFORMANCE_INFORMATION = .{ .cb = @sizeOf(c.PERFORMANCE_INFORMATION) };
     if (c.GetPerformanceInfo(&data, data.cb) == 0) return null;
     const pages: memory_stats.Pages = .{
         .size = data.PageSize,
+        .totals = .{ .processes = data.ProcessCount, .threads = data.ThreadCount, .handles = data.HandleCount },
+        .commit_peak = data.CommitPeak,
+        .physical_total = data.PhysicalTotal,
         .commit_used = data.CommitTotal,
         .commit_limit = data.CommitLimit,
         .available = data.PhysicalAvailable,
@@ -3722,6 +3738,7 @@ fn smokeCheck() void {
     smokeExpect(mem != null and mem.?.commit_used != null and mem.?.commit_limit != null and
         mem.?.available != null and mem.?.cache != null and mem.?.paged_pool != null and mem.?.nonpaged_pool != null, "live system commit, available memory, cache or kernel pools missing");
     if (mem != null and mem.?.percent() != null) smokeLog("Live system commit and memory breakdown sampled\r\n");
+    smokeSystemTotals(mem);
     if (app.history.count > 0) {
         const last = app.history.at(app.history.count - 1);
         smokeExpect(last.commit != null, "commit reading not added to history");
