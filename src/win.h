@@ -31,3 +31,6 @@ LSTATUS zt_open_startup_run(int current_user, REGSAM view, HKEY *out);
 
 /* Keep the common dialog SDK struct on the C side. */
 int zt_choose_executable(HWND owner, WCHAR *out, DWORD capacity);
+
+/* HWND_TOPMOST/NOTOPMOST are Win32 insertion tokens, not pointers. */
+int zt_set_topmost(HWND window, int enabled);
