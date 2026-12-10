@@ -7,6 +7,7 @@ param(
     [ValidateRange(250, 10000)] [int] $IntervalMs = 1000,
     [switch] $RecordImageSha,
     [switch] $ProcessSet,
+    [switch] $RequireForeground,
     [ValidateRange(1, 2147483647)] [int[]] $AdditionalPid = @()
 )
 $ErrorActionPreference = 'Stop'
@@ -19,6 +20,28 @@ $csv = "$OutputPrefix.csv"
 $metadata = "$OutputPrefix.meta.json"
 if ((Test-Path -LiteralPath $csv) -or (Test-Path -LiteralPath $metadata)) {
     throw 'Output exists; choose a new prefix for each run.'
+}
+
+$windowBaseline = $null
+if ($RequireForeground) {
+    . (Join-Path $PSScriptRoot 'WindowEvidence.ps1')
+    Write-Host 'Switch to the target window within 15 seconds and leave it in front.'
+    for ($attempt = 0; $attempt -le 75; $attempt++) {
+        $windowBaseline = [ZigtaskBenchmark.WindowProbe]::ReadForeground($TargetPid)
+        if ($null -ne $windowBaseline) { break }
+        if ($attempt -lt 75) { Start-Sleep -Milliseconds 200 }
+    }
+    if ($null -eq $windowBaseline) { throw 'The chosen process did not own the foreground window.' }
+}
+
+function Assert-ForegroundWindow {
+    if (!$RequireForeground) { return }
+    $current = [ZigtaskBenchmark.WindowProbe]::ReadForeground($TargetPid)
+    if ($null -eq $current -or $current.Handle -ne $windowBaseline.Handle -or
+        $current.Width -ne $windowBaseline.Width -or $current.Height -ne $windowBaseline.Height -or
+        $current.Dpi -ne $windowBaseline.Dpi) {
+        throw 'The target lost focus, replaced its window or changed client size or reported DPI.'
+    }
 }
 
 function Observe {
@@ -77,8 +100,10 @@ if ($RecordImageSha) {
 }
 $helperSha = @($helperShaById.Values | Sort-Object)
 $processesBefore = @(Get-Process).Count
+Assert-ForegroundWindow
 $warmupStarted = [DateTime]::UtcNow
 if ($WarmupSeconds) { Start-Sleep -Seconds $WarmupSeconds }
+Assert-ForegroundWindow
 $sampleStarted = [DateTime]::UtcNow
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $observations = [System.Collections.Generic.List[object]]::new()
@@ -91,7 +116,9 @@ $culture = [Globalization.CultureInfo]::InvariantCulture
 for ($deadline = $IntervalMs; $deadline -le $limit; ) {
     $remaining = $deadline - $clock.Elapsed.TotalMilliseconds
     if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($remaining)) }
+    Assert-ForegroundWindow
     $current = Observe
+    Assert-ForegroundWindow
     $now = $clock.Elapsed.TotalMilliseconds
     Assert-SameProcesses $initial $current
     $elapsed = $now - $previousTime
@@ -138,6 +165,10 @@ if ($observations.Count -lt 2) { throw 'Need two or more samples. Increase the d
     samples = $observations.Count
     image_sha256 = $imageSha
     metric_scope = if ($ProcessSet) { 'explicit-process-set' } else { 'root' }
+    window_evidence = if ($RequireForeground) {
+        [ordered]@{ mode = 'foreground-at-samples'; client_width = $windowBaseline.Width
+            client_height = $windowBaseline.Height; dpi = $windowBaseline.Dpi }
+    } else { $null }
     helper_count = $AdditionalPid.Count
     helper_image_sha256 = $helperSha
 } | ConvertTo-Json | Set-Content -LiteralPath $metadata -Encoding UTF8

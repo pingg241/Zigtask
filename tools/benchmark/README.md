@@ -19,6 +19,15 @@ the results. A summary belongs to one run, not pooled adjacent or mismatched
 runs. Do not publish any comparison before measuring all three apps on the
 same machine.
 
+For visible foreground comparisons, pass `-RequireForeground` to every
+capture, prepare the same client size/DPI, and switch back to the target app
+when prompted. The collector only observes who owns the foreground at sample
+points. It rejects focus loss observed at a sample point, handle replacement,
+resize or changed reported DPI. The report rejects a mix of checked and
+unchecked runs and setting mismatches. This does not read titles/screens or
+verify pages, monitor identity, work across other processes, or focus between
+samples. Omit the option for minimized tests and describe those separately.
+
 ## Matched three-tool report
 
 For each run, add `-RecordImageSha` to the collector. It hashes the on-disk

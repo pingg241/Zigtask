@@ -73,6 +73,8 @@ def compare(manifest, root, *, diagnostic=False):
     positions = {name: set() for name in APPS}
     summaries = []
     previous_end = None
+    first_window = None
+    window_probe_used = None
     have_window = None
     for trial in trials:
         order = trial["order"]
@@ -104,6 +106,22 @@ def compare(manifest, root, *, diagnostic=False):
             fingerprints = tuple(sorted(h.lower() for h in helpers))
             if helpers_by_app.setdefault(name, fingerprints) != fingerprints:
                 raise ValueError(f"{name}: selected helper executable set changed")
+            evidence = md.get("window_evidence")
+            if window_probe_used is None:
+                window_probe_used = evidence is not None
+            if window_probe_used != (evidence is not None):
+                raise ValueError("cannot mix foreground-verified and unverified captures")
+            if evidence is not None:
+                if not isinstance(evidence, dict) or evidence.get("mode") != "foreground-at-samples":
+                    raise ValueError("invalid foreground capture evidence")
+                fields = ("client_width", "client_height", "dpi")
+                if any(type(evidence.get(field)) is not int or evidence[field] <= 0 for field in fields):
+                    raise ValueError("invalid client size or reported DPI")
+                frame = tuple(evidence[field] for field in fields)
+                if first_window is None:
+                    first_window = frame
+                elif first_window != frame:
+                    raise ValueError("recorded client size or reported DPI differs")
             key = recorded_settings(md)
             if timing is None:
                 timing = key
@@ -173,6 +191,11 @@ def compare(manifest, root, *, diagnostic=False):
         "scenario": scenario,
         "diagnostic_only": diagnostic,
         "run_chronology_verified": have_window,
+        "window_evidence": (
+            dict(mode="foreground-at-samples", client_width=first_window[0],
+                 client_height=first_window[1], dpi=first_window[2])
+            if first_window else None
+        ),
         "scope": (
             "one PID per tool; working sets may share memory; excludes helpers and UI latency"
             if scope == "root"
