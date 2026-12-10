@@ -29,6 +29,7 @@ const endpoint_model = @import("endpoint_model.zig");
 const endpoints = @import("endpoints.zig");
 const file_usage_model = @import("file_usage_model.zig");
 const file_usage = @import("file_usage.zig");
+const image_location = @import("image_location.zig");
 const task_launcher = @import("task_launcher.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
@@ -1430,7 +1431,15 @@ fn architectureName(architecture: ?sampler.Architecture) []const u8 {
     };
 }
 
-const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services };
+fn revealProcessImage(id: model.Identity) void {
+    var path: [32768]u16 = undefined;
+    if (sampler.detailsFor(id, &path)) |details| {
+        if (details.image) |image| if (image_location.reveal(path[0..image.len :0])) return;
+    }
+    _ = c.MessageBoxW(app.window, w("Could not reveal a verified local image for that process."), w("Open file location"), c.MB_OK);
+}
+
+const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal };
 
 fn createProcessMenu(has_identity: bool) ?c.HMENU {
     const menu = c.CreatePopupMenu() orelse return null;
@@ -1438,7 +1447,8 @@ fn createProcessMenu(has_identity: bool) ?c.HMENU {
     if (c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.details), w("&Details")) == 0 or
         c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_pid), w("Copy &PID")) == 0 or
         c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_name), w("Copy &name")) == 0 or
-        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.services), w("Go to &services")) == 0)
+        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.services), w("Go to &services")) == 0 or
+        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.reveal), w("Open file &location")) == 0)
     {
         _ = c.DestroyMenu(menu);
         return null;
@@ -1510,6 +1520,7 @@ fn contextProcess(lp: c.LPARAM) void {
             if (id.same(current.counters.id)) showProcessDetails(current);
         },
         @backingInt(ProcessCommand.services) => showServicesFor(id),
+        @backingInt(ProcessCommand.reveal) => revealProcessImage(id),
         @backingInt(ProcessCommand.copy_pid), @backingInt(ProcessCommand.copy_name) => {
             var buf: [16]u16 = undefined;
             const text = if (selected_command == @backingInt(ProcessCommand.copy_pid))
@@ -1900,7 +1911,9 @@ fn smokeCheck() void {
         defer _ = c.DestroyMenu(menu);
         const unavailable = c.GetMenuState(menu, @backingInt(ProcessCommand.details), c.MF_BYCOMMAND);
         const unavailable_services = c.GetMenuState(menu, @backingInt(ProcessCommand.services), c.MF_BYCOMMAND);
-        smokeExpect(c.GetMenuItemCount(menu) == 4 and unavailable != std.math.maxInt(c.UINT) and
+        const unavailable_location = c.GetMenuState(menu, @backingInt(ProcessCommand.reveal), c.MF_BYCOMMAND);
+        smokeExpect(c.GetMenuItemCount(menu) == 5 and unavailable_location != std.math.maxInt(c.UINT) and
+            unavailable_location & c.MF_GRAYED != 0 and unavailable != std.math.maxInt(c.UINT) and
             unavailable & c.MF_GRAYED != 0 and unavailable_services != std.math.maxInt(c.UINT) and
             unavailable_services & c.MF_GRAYED != 0, "native process menu did not gate unverified details or service scope");
     } else smokeExpect(false, "native process menu creation failed");
@@ -1913,6 +1926,11 @@ fn smokeCheck() void {
         var path: [32768]u16 = undefined;
         const detail = sampler.detailsFor(self.counters.id, &path);
         if (detail) |details| {
+            if (details.image) |image| {
+                const local = image_location.localRegularImage(path[0..image.len :0]);
+                smokeExpect(local, "own ordinary local process image failed file-location safety checks");
+                if (local) smokeLog("Native Explorer file-location input validated on own image without opening Explorer\r\n");
+            }
             const expected: u16 = switch (@import("builtin").cpu.arch) {
                 .x86_64 => c.IMAGE_FILE_MACHINE_AMD64,
                 .aarch64 => c.IMAGE_FILE_MACHINE_ARM64,
