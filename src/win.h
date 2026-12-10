@@ -7,6 +7,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <appmodel.h>
 #include <commctrl.h>
 #include <tlhelp32.h>
 #include <psapi.h>

@@ -218,10 +218,19 @@ pub fn detailsFor(id: model.Identity, buf: []u16) ?Details {
     };
 }
 
-pub fn matchesIdentity(id: model.Identity) bool {
-    if (id.born == 0) return false;
-    const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) orelse return false;
+pub fn appIdentity(id: model.Identity, output: ?[]u16) struct { valid: bool, app_id: []const u16 = &.{} } {
+    if (id.born == 0) return .{ .valid = false };
+    const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) orelse return .{ .valid = false };
     defer _ = c.CloseHandle(h);
-    const current = processTimes(h, id.pid) orelse return false;
-    return current.id.same(id);
+    const current = processTimes(h, id.pid) orelse return .{ .valid = false };
+    if (!current.id.same(id)) return .{ .valid = false };
+    if (output) |buf| {
+        var count: u32 = @intCast(buf.len);
+        if (c.GetApplicationUserModelId(h, &count, buf.ptr) == c.ERROR_SUCCESS and count > 1 and
+            count <= buf.len and buf[count - 1] == 0)
+        {
+            return .{ .valid = true, .app_id = buf[0 .. count - 1] };
+        }
+    }
+    return .{ .valid = true };
 }
