@@ -110,6 +110,7 @@ const cores_list_id = 127;
 const ServiceTarget = struct { id: model.Identity, before_revision: u64 };
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage, cores, gpu_engines };
 const graph_class = w("ZigtaskPerformance");
+const history_fixture_class = w("ZigtaskOwnedHistoryFixture");
 const DeviceKey = union(enum) { disk: u32, adapter: u64 };
 const AdapterReading = struct { v4: [16]u16 = undefined, v6: [46]u16 = undefined };
 const DeviceReading = union(enum) { disk: disk_metadata.Details, adapter: ?AdapterReading };
@@ -341,6 +342,9 @@ const App = struct {
     recent_history_work: ?u32 = null,
     recent_history_result: ?[:0]u16 = null,
     smoke_recent_requested: bool = false,
+    smoke_history_fixture: ?c.PROCESS_INFORMATION = null,
+    smoke_history_fixture_closed: bool = false,
+    smoke_history_fixture_seen: bool = false,
     smoke_recent_ok: ?bool = null,
     app_background_button: c.HWND = null,
     app_history_reset_button: c.HWND = null,
@@ -1591,7 +1595,16 @@ fn showRecentHistory(version: u32, report: ?[:0]u16) void {
     if (app.smoke and app.smoke_recent_requested and app.smoke_recent_ok == null) {
         var pid: [32]u16 = undefined;
         const own = win.decimal(" | PID {d} | ", .{c.GetCurrentProcessId()}, &pid);
-        app.smoke_recent_ok = valid and if (report) |content| std.mem.find(u16, content, own) != null else false;
+        var child_pid: [32]u16 = undefined;
+        app.smoke_recent_ok = valid and app.smoke_history_fixture_closed and if (app.smoke_history_fixture) |fixture| blk: {
+            const content = report orelse break :blk false;
+            const closed = win.decimal(" | PID {d} | ", .{fixture.dwProcessId}, &child_pid);
+            const sampled = &app.app_rows[app.front ^ 1];
+            if (!sampled.queried or sampled.unavailable) break :blk false;
+            for (sampled.items()) |*row| if (row.identity.pid == fixture.dwProcessId) break :blk false;
+            break :blk std.mem.find(u16, content, own) != null and std.mem.find(u16, content, closed) != null and
+                c.WaitForSingleObject(fixture.hProcess, 0) == c.WAIT_OBJECT_0;
+        } else false;
         return;
     }
     if (!valid) return;
@@ -3490,6 +3503,67 @@ fn runNewTask() void {
     request();
 }
 
+fn historyFixtureProc(h: c.HWND, message: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.LRESULT {
+    switch (message) {
+        c.WM_TIMER => {
+            _ = c.DestroyWindow(h);
+            return 0;
+        },
+        c.WM_DESTROY => {
+            c.PostQuitMessage(0);
+            return 0;
+        },
+        else => return c.DefWindowProcW(h, message, wp, lp),
+    }
+}
+
+fn historyWindowFixture() c_int {
+    const instance = c.GetModuleHandleW(null);
+    const wc: c.WNDCLASSW = .{
+        .lpfnWndProc = historyFixtureProc,
+        .hInstance = instance,
+        .lpszClassName = history_fixture_class,
+    };
+    if (c.RegisterClassW(&wc) == 0) return 1;
+    const h = c.CreateWindowExW(0, history_fixture_class, w("Zigtask history fixture"), c.WS_OVERLAPPEDWINDOW, c.CW_USEDEFAULT, c.CW_USEDEFAULT, 240, 120, null, null, instance, null) orelse return 1;
+    if (c.SetTimer(h, 1, 17_000, null) == 0) {
+        _ = c.DestroyWindow(h);
+        return 1;
+    }
+    _ = c.ShowWindow(h, c.SW_SHOWNOACTIVATE);
+    var msg: c.MSG = undefined;
+    while (true) {
+        const result = c.GetMessageW(&msg, null, 0, 0);
+        if (result <= 0) return if (result == 0) 0 else 1;
+        _ = c.DispatchMessageW(&msg);
+    }
+}
+
+fn spawnHistoryFixture() ?c.PROCESS_INFORMATION {
+    var path: [32768]u16 = undefined;
+    const length = c.GetModuleFileNameW(null, &path, path.len);
+    if (length == 0 or length >= path.len) return null;
+    const process = task_launcher.spawn(alloc, path[0..length :0], .{ .user = w("--disposable-history-window") }) catch return null;
+    _ = c.CloseHandle(process.hThread);
+    return process;
+}
+
+fn closeObservedHistoryFixture() bool {
+    const fixture = app.smoke_history_fixture orelse return false;
+    const rows = &app.app_rows[app.front];
+    const observed = for (rows.items()) |*row| {
+        if (fixture.dwProcessId == row.identity.pid) break true;
+    } else false;
+    app.smoke_history_fixture_seen = app.smoke_history_fixture_seen or observed;
+    if (!app.smoke_history_fixture_seen) return false;
+    if (c.WaitForSingleObject(fixture.hProcess, 0) == c.WAIT_OBJECT_0) return true;
+    const hwnd = c.FindWindowW(history_fixture_class, null) orelse return false;
+    var pid: c.DWORD = 0;
+    if (c.GetWindowThreadProcessId(hwnd, &pid) == 0 or pid != fixture.dwProcessId) return false;
+    if (c.PostMessageW(hwnd, c.WM_CLOSE, 0, 0) == 0) return false;
+    return c.WaitForSingleObject(fixture.hProcess, 1000) == c.WAIT_OBJECT_0;
+}
+
 fn disposableTreeFixture() c_int {
     var path: [32768]u16 = undefined;
     const len = c.GetModuleFileNameW(null, &path, path.len);
@@ -4605,8 +4679,10 @@ fn smokeCheck() void {
         return;
     }
     if (!app.smoke_recent_requested) {
+        if (app.page != .applications) smokePage(apps_id, app.apps_tab);
+        app.smoke_history_fixture_closed = closeObservedHistoryFixture();
+        if (!app.smoke_history_fixture_closed and within_warmup_budget) return;
         app.smoke_recent_requested = true;
-        smokePage(apps_id, app.apps_tab);
         smokePage(app_recent_history_id, app.app_recent_history_button);
         return;
     }
@@ -4615,7 +4691,10 @@ fn smokeCheck() void {
     app.smoke_suite_started = true;
     app.passed = true;
     smokeExpect(app.smoke_recent_ok == true, "native recent history report missed the own observation");
-    if (app.smoke_recent_ok == true) smokeLog("Native recent application report included the owned process observation\r\n");
+    if (app.smoke_recent_ok == true) {
+        smokeLog("Native recent application report included the owned process observation\r\n");
+        smokeLog("Native app history retained a real observed fixture after its window closed\r\n");
+    }
     smokeExpect(app.smoke_service_was_lazy, "service inventory allocated before any service request");
     if (app.smoke_service_was_lazy)
         smokeLog("Native default process sampling ran without service inventory buffers until requested\r\n");
@@ -5715,6 +5794,7 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
         return 0;
     }
     if (mode == .disposable_tree_fixture) return disposableTreeFixture();
+    if (mode == .disposable_history_window) return historyWindowFixture();
     initApp();
     if (mode == .argument_probe) return 42;
     app.smoke = mode == .smoke;
@@ -5811,8 +5891,14 @@ fn run() !void {
     updateDisplayMenu();
     _ = c.ShowWindow(app.window, c.SW_SHOW);
     _ = c.UpdateWindow(app.window);
+    defer if (app.smoke_history_fixture) |fixture| {
+        if (c.WaitForSingleObject(fixture.hProcess, 0) == c.WAIT_TIMEOUT)
+            _ = c.TerminateProcess(fixture.hProcess, 1);
+        _ = c.CloseHandle(fixture.hProcess);
+    };
     if (app.smoke) {
-        app.smoke_deadline = c.GetTickCount64() +| 12_000;
+        app.smoke_history_fixture = spawnHistoryFixture();
+        app.smoke_deadline = c.GetTickCount64() +| 14_000;
         smokeLog("Window opened; waiting for live samples\r\n");
     }
     _ = c.SetFocus(app.list);
