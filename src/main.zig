@@ -2550,17 +2550,17 @@ fn smokeCheck() void {
     smokeExpect(metrics, "current process identity, CPU or working set missing");
     if (menus.createProcessMenu(false)) |menu| {
         defer _ = c.DestroyMenu(menu);
-        const unavailable = c.GetMenuState(menu, @backingInt(ProcessCommand.details), c.MF_BYCOMMAND);
-        const unavailable_services = c.GetMenuState(menu, @backingInt(ProcessCommand.services), c.MF_BYCOMMAND);
-        const unavailable_location = c.GetMenuState(menu, @backingInt(ProcessCommand.reveal), c.MF_BYCOMMAND);
-        const unavailable_io = c.GetMenuState(menu, @backingInt(ProcessCommand.io_monitor), c.MF_BYCOMMAND);
-        const unavailable_endpoints = c.GetMenuState(menu, @backingInt(ProcessCommand.endpoints), c.MF_BYCOMMAND);
-        smokeExpect(unavailable_endpoints != std.math.maxInt(c.UINT) and unavailable_endpoints & c.MF_GRAYED != 0, "endpoint navigation stayed enabled for unknown identity");
-        smokeExpect(c.GetMenuItemCount(menu) == 6 and unavailable_io != std.math.maxInt(c.UINT) and
-            unavailable_io & c.MF_GRAYED != 0 and unavailable_location != std.math.maxInt(c.UINT) and
-            unavailable_location & c.MF_GRAYED != 0 and unavailable != std.math.maxInt(c.UINT) and
-            unavailable & c.MF_GRAYED != 0 and unavailable_services != std.math.maxInt(c.UINT) and
-            unavailable_services & c.MF_GRAYED != 0, "native process menu did not gate unverified details or service scope");
+        const commands = @typeInfo(ProcessCommand).@"enum".field_names;
+        smokeExpect(c.GetMenuItemCount(menu) == commands.len, "native process menu lost a command");
+        inline for (commands) |command_name| {
+            const command: ProcessCommand = @field(ProcessCommand, command_name);
+            const enabled = switch (command) {
+                .copy_pid, .copy_name => true,
+                else => false,
+            };
+            const state = c.GetMenuState(menu, @backingInt(command), c.MF_BYCOMMAND);
+            smokeExpect(state != std.math.maxInt(c.UINT) and (state & c.MF_GRAYED == 0) == enabled, "native process menu availability was wrong: " ++ command_name);
+        }
     } else smokeExpect(false, "native process menu creation failed");
     smokeExpect(current, "system CPU or memory missing");
     smokeExpect(io.disk.first != null and io.disk.second != null, "disk read or write rate missing");
