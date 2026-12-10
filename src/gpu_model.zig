@@ -1,4 +1,5 @@
 const std = @import("std");
+const Identity = @import("model.zig").Identity;
 const w = std.unicode.utf8ToUtf16LeStringLiteral;
 
 pub const Adapter = struct { luid: u64, physical: u32 };
@@ -129,8 +130,12 @@ fn more(_: void, a: Row, b: Row) bool {
     return a.key.ordinal < b.key.ordinal;
 }
 
+pub const ScopeState = enum { global, waiting, unavailable, measured, empty };
+
 pub const Table = struct {
     pub const limit = 128;
+    target: ?Identity = null,
+    scope: ScopeState = .global,
     memory: AdapterTable = .{},
     rows: [limit]Row = undefined,
     count: usize = 0,
@@ -167,6 +172,10 @@ pub const Engines = struct {
         const value = dst.value_ptr;
         if (value.class != class) value.class = .mixed;
         value.percent = @min(100, value.percent + percent);
+    }
+
+    pub fn addSelected(self: *Engines, allocator: std.mem.Allocator, selected_pid: u32, sample: Instance, percent: f64) !void {
+        if (sample.pid == selected_pid) try self.add(allocator, sample.engine, sample.class, percent);
     }
 
     pub fn busiest(self: *const Engines, filter: ?Adapter) ?u16 {
@@ -256,4 +265,16 @@ test "adapter memory joins exact physical nodes and distinguishes missing from z
     table.sort();
     try std.testing.expectEqual(AdapterMemory{ .key = a, .dedicated = 0 }, table.items()[0]);
     try std.testing.expectEqual(AdapterMemory{ .key = b, .dedicated = 12, .shared = 73 }, table.items()[1]);
+}
+
+test "focused GPU aggregation excludes other PIDs even on the same engine" {
+    const alloc = std.testing.allocator;
+    var selected: Engines = .{};
+    defer selected.samples.deinit(alloc);
+    const engine: Engine = .{ .adapter = .{ .luid = 12, .physical = 0 }, .ordinal = 2 };
+    try selected.addSelected(alloc, 53, .{ .pid = 54, .engine = engine, .class = .three_d }, 80);
+    try std.testing.expectEqual(@as(?u16, null), selected.busiest(null));
+    try selected.addSelected(alloc, 53, .{ .pid = 53, .engine = engine, .class = .three_d }, 7.2);
+    try selected.addSelected(alloc, 53, .{ .pid = 54, .engine = engine, .class = .three_d }, 42);
+    try std.testing.expectEqual(@as(?u16, 72), selected.busiest(null));
 }

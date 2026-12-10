@@ -376,6 +376,8 @@ const App = struct {
     gpu_info_button: c.HWND = null,
     gpu_info_requested: bool = false,
     gpu_info_work: bool = false,
+    gpu_focus: ?model.Identity = null,
+    gpu_work_focus: ?model.Identity = null,
     gpu_info_busy: bool = false,
     gpu_info_result_ready: bool = false,
     gpu_info_discard: bool = false,
@@ -470,7 +472,7 @@ fn worker() void {
             gp.count = 0;
             gp.memory.count = 0;
         }
-        app.io[app.front ^ 1] = collector.collect(alloc, &app.device_rows[app.front ^ 1], if (include_gpu) gp else null, app.smoke or app.wants_disk_detail.load(.acquire));
+        app.io[app.front ^ 1] = collector.collect(alloc, &app.device_rows[app.front ^ 1], if (include_gpu) gp else null, app.gpu_work_focus, app.smoke or app.wants_disk_detail.load(.acquire));
         app.memory_readings[app.front ^ 1] = if (app.smoke or app.wants_performance.load(.acquire))
             sampleSystemMemory()
         else
@@ -593,6 +595,7 @@ fn request() void {
         app.device_work = app.device_request;
         app.device_request = null;
         app.gpu_info_work = app.gpu_info_requested;
+        app.gpu_work_focus = if (app.page == .gpu_engines) app.gpu_focus else null;
         app.gpu_info_requested = false;
         if (app.file_requested) {
             app.file_work_len = app.file_staged_len;
@@ -981,6 +984,7 @@ fn makeList(id: usize, comptime titles: anytype, comptime widths: anytype, compt
 }
 
 fn switchPage(page: Page) void {
+    const close_gpu_focus = app.page == .gpu_engines and page != .gpu_engines and app.gpu_focus != null;
     const stop_tracking = app.page == .devices and page != .devices;
     if (stop_tracking) {
         app.device_track.clear();
@@ -994,7 +998,10 @@ fn switchPage(page: Page) void {
         app.device_details = null;
     }
     if (page != .processes and app.session_scope != null) clearSessionScope();
-    if (page != .gpu_engines and app.gpu_info_busy) app.gpu_info_discard = true;
+    if (page != .gpu_engines) {
+        if (app.gpu_info_busy) app.gpu_info_discard = true;
+        app.gpu_focus = null;
+    }
     if (page != .startup) if (app.startup_scan) |scan| scan.cancel();
     if (page != .services) if (app.service_control) |job| job.cancel();
     if (page != .processes) {
@@ -1092,6 +1099,7 @@ fn switchPage(page: Page) void {
             request();
         },
     }
+    if (close_gpu_focus) request();
 }
 
 fn updateReadOnlyList(list: c.HWND, count: usize) void {
@@ -1235,10 +1243,35 @@ fn finishGpuInfo() void {
     }
 }
 
+fn sameGpuFocus(a: ?model.Identity, b: ?model.Identity) bool {
+    return if (a) |expected| (if (b) |actual| expected.same(actual) else false) else b == null;
+}
+
+fn gpuScopeMatches(table: *const gpu_model.Table) bool {
+    return sameGpuFocus(app.gpu_focus, table.target);
+}
+
+fn scopedGpuRows() []const gpu_model.Row {
+    const table = &app.gpu_rows[app.front];
+    return if (gpuScopeMatches(table)) table.items() else &.{};
+}
+
 fn updateGpuEngines() void {
     const table = &app.gpu_rows[app.front];
-    updateReadOnlyList(app.gpu_list, table.count);
-    const msg = if (table.count == 0)
+    const rows = scopedGpuRows();
+    updateReadOnlyList(app.gpu_list, rows.len);
+    var summary: [128]u16 = undefined;
+    const msg = if (app.gpu_focus) |target|
+        win.decimal("PID {d} GPU engines: {s} | Esc clears", .{
+            target.pid,
+            if (!gpuScopeMatches(table)) "waiting for this process's sample" else switch (table.scope) {
+                .global, .waiting => "waiting for two samples",
+                .unavailable => "counters or process unavailable",
+                .empty => "no reported counters for this process",
+                .measured => if (table.truncated) "first 128 reported engines" else "reported contributions",
+            },
+        }, &summary)
+    else if (rows.len == 0)
         w("No usable GPU engine counters yet. Some drivers and virtual machines do not supply them.")
     else if (table.truncated)
         w("Showing the 128 busiest reported engines. Values are not summed across engines.")
@@ -1255,7 +1288,7 @@ fn updateGpuAdapterMemory(table: *const gpu_model.AdapterTable) void {
     else if (table.truncated)
         w("Adapter memory: list limited to first 64 nodes")
     else
-        w("Memory by adapter (MiB in use)"));
+        w("System-wide memory by adapter (MiB in use)"));
 }
 
 fn gpuMemoryCell(row: *const gpu_model.AdapterMemory, column: i32, buf: []u16) []const u16 {
@@ -2598,6 +2631,7 @@ fn contextProcess(lp: c.LPARAM) void {
             if (!followProcessEndpoints(id))
                 _ = c.MessageBoxW(app.window, w("The process exited or could not be verified."), w("Show local endpoints"), c.MB_OK);
         },
+        @backingInt(ProcessCommand.gpu_engines) => showProcessGpu(id),
         @backingInt(ProcessCommand.io_monitor) => {
             if (!process_io.show(app.window, id))
                 _ = c.MessageBoxW(app.window, w("The process changed, exited, or could not be monitored."), w("Monitor process I/O"), c.MB_OK);
@@ -2631,6 +2665,18 @@ fn followSampledParent(id: model.Identity, expected: model.Identity) bool {
     if (!id.same(row.counters.id)) return false;
     const parent = sampledParent(row) orelse return false;
     return parent.same(expected) and goToVerifiedProcess(parent);
+}
+
+fn showProcessGpu(id: model.Identity) void {
+    if (!followProcessGpu(id))
+        _ = c.MessageBoxW(app.window, w("That process exited or could not be verified."), w("Show process GPU engines"), c.MB_OK);
+}
+
+fn followProcessGpu(id: model.Identity) bool {
+    if (app.page != .processes or !sampler.stillLive(id)) return false;
+    app.gpu_focus = id;
+    switchPage(.gpu_engines);
+    return true;
 }
 
 fn followProcessEndpoints(id: model.Identity) bool {
@@ -3918,6 +3964,19 @@ fn smokeScheduledStartup() void {
     } else smokeLog("Task Scheduler inventory unavailable on this Windows runner\r\n");
 }
 
+fn smokeGpuProcessFocus(id: model.Identity) void {
+    switchPage(.processes);
+    const stale: model.Identity = .{ .pid = id.pid, .born = id.born +% 1 };
+    const enabled = !followProcessGpu(stale) and followProcessGpu(id);
+    const own_only = if (app.gpu_focus) |actual| id.same(actual) else false;
+    const esc: c.MSG = .{ .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE };
+    const cleared = shortcut(&esc) and app.gpu_focus == null;
+    switchPage(.gpu_engines);
+    const ok = enabled and own_only and cleared;
+    smokeExpect(ok, "focused GPU route did not verify identity or clear the scope");
+    if (ok) smokeLog("Native GPU process scope routed owned identity, refused stale and cleared; no hardware usage assumed\r\n");
+}
+
 fn smokeGpuInventory() void {
     var fixture: gpu_inventory.Inventory = .{ .count = 1 };
     fixture.rows[0] = .{
@@ -4640,6 +4699,7 @@ fn smokeCheck() void {
     smokeExpect(app.page == .file_usage and c.IsWindowVisible(app.file_list) != 0, "switch to file usage");
     smokeFileUsage();
     smokePage(gpu_id, app.gpu_tab);
+    if (row) |own| smokeGpuProcessFocus(own.counters.id);
     smokeGpuInventory();
     const live_engines = &app.gpu_rows[app.front];
     smokeExpect(app.page == .gpu_engines and c.IsWindowVisible(app.gpu_list) != 0 and
@@ -4775,7 +4835,7 @@ fn notify(lp: c.LPARAM) void {
                 if (i >= rows.len) return;
                 break :blk gpuMemoryCell(&rows[i], item.iSubItem, &buf);
             } else if (gpu) blk: {
-                const rows = app.gpu_rows[app.front].items();
+                const rows = scopedGpuRows();
                 if (i >= rows.len) return;
                 break :blk gpuCell(&rows[i], item.iSubItem, &buf);
             } else if (core) blk: {
@@ -5040,7 +5100,9 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                     _ = c.EnableWindow(app.gpu_info_button, 1);
                 }
             }
-            if (app.device_request != null or app.gpu_info_requested) request();
+            const current_gpu_focus = if (app.page == .gpu_engines) app.gpu_focus else null;
+            if (app.device_request != null or app.gpu_info_requested or
+                !sameGpuFocus(current_gpu_focus, app.gpu_work_focus)) request();
         },
         c.WM_DESTROY => {
             if (app.startup_scan) |scan| scan.cancel();
@@ -5133,6 +5195,12 @@ fn shortcut(msg: *const c.MSG) bool {
             focusSearch();
         },
         c.VK_ESCAPE => {
+            if (app.page == .gpu_engines and app.gpu_focus != null) {
+                app.gpu_focus = null;
+                updateGpuEngines();
+                request();
+                return true;
+            }
             if (app.page == .endpoints and app.net_filter != .all) {
                 _ = c.SetWindowTextW(app.net_pid_edit, w(""));
                 _ = c.SetFocus(app.net_list);
