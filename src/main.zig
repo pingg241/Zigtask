@@ -250,6 +250,8 @@ fn snapshot() *sampler.Snapshot {
 fn worker() void {
     var collector: throughput.Sampler = .{};
     defer collector.deinit(alloc);
+    var pid_order: std.ArrayList(u64) = .empty;
+    defer pid_order.deinit(alloc);
     var cpu_query: cpu_fallback.Sampler = .{};
     defer cpu_query.close();
     var service_reader: services.Sampler = .{};
@@ -267,7 +269,7 @@ fn worker() void {
         if (app.stopping.load(.acquire)) return;
         const back = &app.snapshots[app.front ^ 1];
         const include_users = app.smoke or app.wants_users.load(.acquire);
-        const ok = if (back.collect(snapshot(), alloc, &cpu_query, include_users or app.wants_scoped_sessions.load(.acquire))) |_| true else |_| false;
+        const ok = if (back.collect(snapshot(), alloc, &cpu_query, &pid_order, include_users or app.wants_scoped_sessions.load(.acquire))) |_| true else |_| false;
         const gp = &app.gpu_rows[app.front ^ 1];
         const include_gpu = app.smoke or app.wants_gpu.load(.acquire);
         if (!include_gpu) {

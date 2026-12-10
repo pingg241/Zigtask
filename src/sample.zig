@@ -3,6 +3,7 @@ const win = @import("win.zig");
 const c = win.c;
 const model = @import("model.zig");
 const cpu_fallback = @import("cpu_fallback.zig");
+const pid_order = @import("pid_order.zig");
 pub const limit = 16384;
 
 pub const Row = struct {
@@ -15,8 +16,12 @@ pub const Row = struct {
     work_delta: ?u64 = null,
     session: ?u32 = null,
 
+    fn pid(row: *const Row) u32 {
+        return row.counters.id.pid;
+    }
+
     fn byPid(_: void, a: Row, b: Row) bool {
-        return a.counters.id.pid < b.counters.id.pid;
+        return a.pid() < b.pid();
     }
 };
 
@@ -44,7 +49,7 @@ pub const Snapshot = struct {
         return &self.rows.items[i];
     }
 
-    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler, include_sessions: bool) !void {
+    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler, order: *std.ArrayList(u64), include_sessions: bool) !void {
         self.rows.clearRetainingCapacity();
         self.truncated = false;
         const groups = c.GetActiveProcessorGroupCount();
@@ -107,7 +112,16 @@ pub const Snapshot = struct {
                 break;
             }
         }
-        std.sort.pdq(Row, self.rows.items, {}, Row.byPid);
+        const collected = self.rows.items;
+        if (collected.len < 2) return;
+        for (collected[0 .. collected.len - 1], collected[1..]) |*a, *b| {
+            if (a.pid() > b.pid()) break;
+        } else return;
+        order.ensureTotalCapacity(allocator, collected.len) catch {
+            std.sort.pdq(Row, collected, {}, Row.byPid);
+            return;
+        };
+        pid_order.sort(Row, collected, order.allocatedSlice(), Row.pid);
     }
 };
 
