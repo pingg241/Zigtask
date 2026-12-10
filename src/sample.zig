@@ -1,5 +1,6 @@
 const std = @import("std");
 const win = @import("win.zig");
+const integrity_model = @import("integrity_model.zig");
 const c = win.c;
 const model = @import("model.zig");
 const cpu_fallback = @import("cpu_fallback.zig");
@@ -299,6 +300,7 @@ pub const Details = struct {
     io: ?c.IO_COUNTERS,
     architecture: ?Architecture,
     elevated: ?bool,
+    integrity_rid: ?u32,
     started_utc: ?c.SYSTEMTIME,
     user_ticks: u64,
     kernel_ticks: u64,
@@ -357,10 +359,19 @@ pub const ArchitectureQuery = struct {
     }
 };
 
-fn queryElevation(h: c.HANDLE) ?bool {
+fn openQueryToken(h: c.HANDLE) ?c.HANDLE {
     var token: c.HANDLE = null;
     if (c.OpenProcessToken(h, c.TOKEN_QUERY, &token) == 0 or token == null) return null;
+    return token;
+}
+
+fn queryElevation(h: c.HANDLE) ?bool {
+    const token = openQueryToken(h) orelse return null;
     defer _ = c.CloseHandle(token);
+    return tokenElevation(token);
+}
+
+fn tokenElevation(token: c.HANDLE) ?bool {
     var info: c.TOKEN_ELEVATION = undefined;
     var bytes: u32 = 0;
     if (c.GetTokenInformation(token, c.TokenElevation, &info, @sizeOf(c.TOKEN_ELEVATION), &bytes) == 0 or
@@ -369,6 +380,28 @@ fn queryElevation(h: c.HANDLE) ?bool {
 }
 
 // All live detail queries use the same revalidated, limited-access handle.
+fn integrityRid(token: c.HANDLE) ?u32 {
+    const Label = c.TOKEN_MANDATORY_LABEL;
+    var bytes: [@sizeOf(Label) + c.SECURITY_MAX_SID_SIZE]u8 align(@alignOf(Label)) = undefined;
+    var written: u32 = 0;
+    if (c.GetTokenInformation(token, c.TokenIntegrityLevel, &bytes, bytes.len, &written) == 0 or
+        written < @sizeOf(Label) or written > bytes.len) return null;
+    const info: *const Label = @ptrCast(&bytes);
+    const sid = info.Label.Sid orelse return null;
+    const start = @intFromPtr(&bytes);
+    const address = @intFromPtr(sid);
+    if (address < start or address - start < @sizeOf(Label) or address - start >= written) return null;
+    return integrity_model.ridFromSid(bytes[address - start .. written]);
+}
+
+const TokenDetails = struct { elevated: ?bool = null, integrity: ?u32 = null };
+
+fn queryTokenDetails(h: c.HANDLE) TokenDetails {
+    const token = openQueryToken(h) orelse return .{};
+    defer _ = c.CloseHandle(token);
+    return .{ .elevated = tokenElevation(token), .integrity = integrityRid(token) };
+}
+
 pub fn detailsFor(id: model.Identity, buf: []u16, package: ?*PackageBuffer) ?Details {
     if (id.born == 0) return null;
     const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) orelse return null;
@@ -384,6 +417,7 @@ pub fn detailsFor(id: model.Identity, buf: []u16, package: ?*PackageBuffer) ?Det
     const priority = c.GetPriorityClass(h);
     var io: c.IO_COUNTERS = undefined;
     var started: c.SYSTEMTIME = undefined;
+    const token = queryTokenDetails(h);
     return .{
         .image = image,
         .package = if (package) |out| queryPackage(h, out) else .unavailable,
@@ -391,7 +425,8 @@ pub fn detailsFor(id: model.Identity, buf: []u16, package: ?*PackageBuffer) ?Det
         .priority_class = if (priority == 0) null else priority,
         .io = if (c.GetProcessIoCounters(h, &io) != 0) io else null,
         .architecture = ArchitectureQuery.load().read(h),
-        .elevated = queryElevation(h),
+        .elevated = token.elevated,
+        .integrity_rid = token.integrity,
         .started_utc = if (c.FileTimeToSystemTime(&times.created, &started) != 0) started else null,
         .user_ticks = times.user,
         .kernel_ticks = times.kernel,

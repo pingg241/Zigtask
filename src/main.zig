@@ -42,6 +42,7 @@ const gpu_inventory = @import("gpu_inventory.zig");
 const scheduled_startup = @import("scheduled_startup.zig");
 const native_job = @import("native_job.zig");
 const thread_inventory = @import("thread_inventory.zig");
+const integrity_model = @import("integrity_model.zig");
 const affinity_dialog = @import("affinity_dialog.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
@@ -2106,6 +2107,8 @@ fn processDetailsText(row: *const sampler.Row) ![:0]u16 {
         },
         &metric,
     );
+    var integrity_buf: [96]u16 = undefined;
+    const trust = processIntegrityLine(if (live) |d| d.integrity_rid else null, &integrity_buf);
     var runtime_buf: [224]u16 = undefined;
     const runtime = if (live) |d| processRuntimeText(d, &runtime_buf) else w("");
     var scheduling_buf: [544]u16 = undefined;
@@ -2120,10 +2123,44 @@ fn processDetailsText(row: *const sampler.Row) ![:0]u16 {
     const product = if (observed) |*m| m.product.get() else w("");
     const package = packageLabel(if (live) |d| d.package else .unavailable);
     return std.mem.concatWithSentinel(alloc, u16, &.{
-        name(row),                                                                fields,      stats,                                         runtime,                                                           scheduling, version,
-        if (description.len > 0) w("File description (unverified)  ") else w(""), description, if (description.len > 0) w("\r\n") else w(""), if (product.len > 0) w("Product label (unverified)  ") else w(""), product,    if (product.len > 0) w("\r\n") else w(""),
-        w("Windows package  "),                                                   package,     w("\r\n\r\nImage path\r\n"),                   image,
+        name(row),                                                                fields,                      stats,                                         trust,                                                             runtime, scheduling,                                version,
+        if (description.len > 0) w("File description (unverified)  ") else w(""), description,                 if (description.len > 0) w("\r\n") else w(""), if (product.len > 0) w("Product label (unverified)  ") else w(""), product, if (product.len > 0) w("\r\n") else w(""), w("Windows package  "),
+        package,                                                                  w("\r\n\r\nImage path\r\n"), image,
     }, 0);
+}
+
+fn processIntegrityLine(rid: ?u32, out: []u16) []const u16 {
+    const value = rid orelse return w("Token integrity  Unavailable\r\n");
+    return win.decimal("Token integrity  {s} (RID 0x{x})\r\n", .{ integrity_model.exactName(value), value }, out);
+}
+
+fn smokeIntegrityLine(actual: ?u32) void {
+    var token: c.HANDLE = null;
+    if (c.OpenProcessToken(c.GetCurrentProcess(), c.TOKEN_QUERY, &token) == 0 or token == null) {
+        smokeExpect(false, "could not read the native own token for integrity comparison");
+        return;
+    }
+    defer _ = c.CloseHandle(token);
+    const Label = c.TOKEN_MANDATORY_LABEL;
+    var raw: [@sizeOf(Label) + c.SECURITY_MAX_SID_SIZE]u8 align(@alignOf(Label)) = undefined;
+    var count: c.DWORD = 0;
+    const verified = blk: {
+        if (c.GetTokenInformation(token, c.TokenIntegrityLevel, &raw, raw.len, &count) == 0 or count > raw.len or
+            count < @sizeOf(Label) + 12) break :blk false;
+        const label: *const Label = @ptrCast(&raw);
+        const sid = label.Label.Sid orelse break :blk false;
+        const address = @intFromPtr(sid);
+        const base = @intFromPtr(&raw);
+        if (address < base or address - base > count - 12) break :blk false;
+        if (raw[address - base + 1] != 1 or c.IsValidSid(sid) == 0) break :blk false;
+        const direct = c.GetSidSubAuthority(sid, 0) orelse break :blk false;
+        var expected: [40]u16 = undefined;
+        var text: [96]u16 = undefined;
+        const digits = win.decimal("(RID 0x{x})", .{direct.*}, &expected);
+        break :blk actual == direct.* and std.mem.find(u16, processIntegrityLine(actual, &text), digits) != null;
+    };
+    smokeExpect(verified, "read-only process integrity label failed the native own-token comparison");
+    if (verified) smokeLog("Native own token mandatory integrity RID verified separately from elevation\r\n");
 }
 
 fn packageLabel(identity: sampler.PackageIdentity) []const u16 {
@@ -3966,6 +4003,7 @@ fn smokeCheck() void {
             const verified = details.elevated != null and details.architecture != null and details.architecture.?.machine == expected;
             smokeExpect(verified, "own process architecture or token elevation missing");
             if (verified) smokeLog("Verified read-only process architecture and token elevation on self\r\n");
+            smokeIntegrityLine(details.integrity_rid);
             const timing_ok = if (details.started_utc) |date| blk: {
                 var round_trip: c.FILETIME = undefined;
                 if (c.SystemTimeToFileTime(&date, &round_trip) == 0) break :blk false;
