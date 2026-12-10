@@ -3888,6 +3888,7 @@ fn smokeCheck() void {
     smokeExpect(app.startup_visible == 0, "startup filter didn't clear unmatched rows");
     _ = c.SetWindowTextW(app.startup_filter, w(""));
     smokeExpect(app.startup_visible == startup_list.count, "clearing startup filter didn't restore rows");
+    smokeStartupSearch();
     smokeLog("Read-only Run, RunOnce and startup folder sources probed; filtered view verified\r\n");
     smokeScheduledStartup();
     const startup_sort_ok = smokeStartupSorting();
@@ -3895,9 +3896,10 @@ fn smokeCheck() void {
     if (startup_sort_ok and startup_list.count > 1) smokeLog("Native startup sorting reordered live rows in both directions\r\n");
     smokePage(services_id, app.services_tab);
     const service_rows = &app.service_rows[app.front];
+    smokeServiceSearch();
     const start_visible_ok = smokeServiceControlVisibility();
     smokeExpect(start_visible_ok, "normal startup exposed a live service action or optional menu states were wrong");
-    if (start_visible_ok) smokeLog("Native service start and stop options hidden by default; distinct menu availability verified\r\n");
+    if (start_visible_ok) smokeLog("Native service start, stop and restart hidden by default; distinct menu availability verified\r\n");
     smokeExpect(app.page == .services and c.IsWindowVisible(app.services_list) != 0, "switch to services");
     smokeExpect(service_rows.queried and !service_rows.unavailable and service_rows.count > 0, "no live local service rows");
     smokeExpect(c.SendMessageW(app.services_list, c.LVM_GETITEMCOUNT, 0, 0) == service_rows.count, "services list count");
@@ -4430,6 +4432,47 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
     return 0;
 }
 
+fn focusSearch() void {
+    const field = switch (app.page) {
+        .endpoints => app.net_pid_edit,
+        .services => app.services_filter,
+        .startup => app.startup_filter,
+        .processes => app.edit,
+        else => blk: {
+            switchPage(.processes);
+            break :blk app.edit;
+        },
+    };
+    _ = c.SetFocus(field);
+    _ = c.SendMessageW(field, c.EM_SETSEL, 0, -1);
+}
+
+fn smokeStartupSearch() void {
+    const ok = smokeSearchFocus(app.startup_filter);
+    smokeExpect(ok, "find escaped the Startup page or failed to select its filter");
+    if (ok) smokeLog("Native Startup find stays on its page and selects the filter text\r\n");
+}
+
+fn smokeServiceSearch() void {
+    const ok = smokeSearchFocus(app.services_filter);
+    smokeExpect(ok, "find escaped the Services page or failed to select its filter");
+    if (ok) smokeLog("Native Services find stays on its page and selects the filter text\r\n");
+}
+
+fn smokeSearchFocus(field: c.HWND) bool {
+    const page = app.page;
+    const label = w("Zigtask-preview-filter");
+    if (c.GetWindowTextLengthW(field) != 0 or c.SetWindowTextW(field, label) == 0) return false;
+    defer _ = c.SetWindowTextW(field, w(""));
+    const previous = c.GetFocus();
+    defer if (previous != null) {
+        _ = c.SetFocus(previous);
+    };
+    focusSearch();
+    const range: usize = @bitCast(c.SendMessageW(field, c.EM_GETSEL, 0, 0));
+    return app.page == page and c.GetFocus() == field and range == label.len << 16;
+}
+
 fn shortcut(msg: *const c.MSG) bool {
     if (msg.message != c.WM_KEYDOWN) return false;
     switch (msg.wParam) {
@@ -4459,12 +4502,7 @@ fn shortcut(msg: *const c.MSG) bool {
         },
         'F' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
-            const edit = if (app.page == .endpoints) app.net_pid_edit else blk: {
-                if (app.page != .processes) switchPage(.processes);
-                break :blk app.edit;
-            };
-            _ = c.SetFocus(edit);
-            _ = c.SendMessageW(edit, c.EM_SETSEL, 0, -1);
+            focusSearch();
         },
         c.VK_ESCAPE => {
             if (app.page == .endpoints and app.net_filter != .all) {
