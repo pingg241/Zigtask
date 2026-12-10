@@ -36,6 +36,8 @@ LSTATUS zt_open_startup_key(int current_user, int one_time, REGSAM view, HKEY *o
 int zt_choose_executable(HWND owner, WCHAR *out, DWORD capacity);
 int zt_choose_arguments(HWND owner, WCHAR *out, DWORD capacity);
 int zt_argument_template_valid(HWND owner);
+int zt_show_readonly_details(HWND owner, const WCHAR *title, const WCHAR *text);
+int zt_test_readonly_details(HWND owner, const WCHAR *text, DWORD length);
 
 /* HWND_TOPMOST/NOTOPMOST are Win32 insertion tokens, not pointers. */
 int zt_set_topmost(HWND window, int enabled);
