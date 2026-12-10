@@ -895,6 +895,7 @@ fn sizeChanged(minimized: bool) void {
 fn controls() !void {
     @setEvalBranchQuota(3000);
     app.summary = try child(w("STATIC"), w("Sampling processes..."), c.SS_NOPREFIX, 0);
+    // Native tab order follows sibling creation order. Keep page selectors first.
     app.run_task = try child(w("BUTTON"), w("Run task"), c.WS_TABSTOP, run_task_id);
     app.processes_tab = try child(w("BUTTON"), w("Processes"), c.WS_TABSTOP, processes_id);
     app.performance_tab = try child(w("BUTTON"), w("Performance"), c.WS_TABSTOP, performance_id);
@@ -904,17 +905,17 @@ fn controls() !void {
     app.services_tab = try child(w("BUTTON"), w("Services"), c.WS_TABSTOP, services_id);
     app.apps_tab = try child(w("BUTTON"), w("Applications"), c.WS_TABSTOP, apps_id);
     app.net_tab = try child(w("BUTTON"), w("Endpoints"), c.WS_TABSTOP, net_id);
+    app.file_tab = try child(w("BUTTON"), w("File usage"), c.WS_TABSTOP, file_id);
+    app.cores_tab = try child(w("BUTTON"), w("Logical CPU"), c.WS_TABSTOP, cores_id);
+    app.gpu_tab = try child(w("BUTTON"), w("GPU engines"), c.WS_TABSTOP, gpu_id);
     app.net_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.net_pid_label = try child(w("STATIC"), w("Filter"), 0, 0);
     app.net_pid_edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.WS_TABSTOP | c.ES_AUTOHSCROLL, net_pid_id);
     _ = c.SendMessageW(app.net_pid_edit, c.EM_LIMITTEXT, 64, 0);
     _ = c.SendMessageW(app.net_pid_edit, c.EM_SETCUEBANNER, 0, @bitCast(@intFromPtr(w("PID or port:443"))));
     app.net_list = try makeList(net_list_id, .{ "Protocol", "Local", "Remote", "State", "PID" }, .{ 80, 265, 265, 105, 75 }, 4);
-    app.file_tab = try child(w("BUTTON"), w("File usage"), c.WS_TABSTOP, file_id);
-    app.cores_tab = try child(w("BUTTON"), w("Logical CPU"), c.WS_TABSTOP, cores_id);
     app.cores_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.cores_list = try makeList(cores_list_id, .{ "Processor group", "Logical CPU", "Busy time %" }, .{ 200, 180, 170 }, 0);
-    app.gpu_tab = try child(w("BUTTON"), w("GPU engines"), c.WS_TABSTOP, gpu_id);
     app.gpu_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.gpu_list = try makeList(gpu_list_id, .{ "Adapter LUID", "Node", "Engine", "Type", "Busy %" }, .{ 174, 72, 86, 150, 95 }, 4);
     app.gpu_memory_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
@@ -945,9 +946,9 @@ fn controls() !void {
     app.users_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB", "Private commit MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130, 145 }, 4);
     app.device_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
-    app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send", "Active %", "Avg response ms", "Link RX / TX" }, .{ 208, 75, 107, 107, 75, 112, 178 }, 2);
-    app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
     app.device_details_button = try child(w("BUTTON"), w("Device info"), c.WS_TABSTOP, device_details_id);
+    app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
+    app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send", "Active %", "Avg response ms", "Link RX / TX" }, .{ 208, 75, 107, 107, 75, 112, 178 }, 2);
     app.device_graph = try child(graph_class, w("Selected device throughput history"), 0, 0);
     app.system = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.topology_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
@@ -957,8 +958,8 @@ fn controls() !void {
     app.edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, search_id);
     _ = c.SendMessageW(app.edit, c.EM_LIMITTEXT, 255, 0);
     _ = c.SendMessageW(app.edit, c.EM_SETCUEBANNER, 1, @bitCast(@intFromPtr(w("Name or PID; pid:123 for exact match"))));
-    app.detail = try child(w("BUTTON"), w("Details"), c.WS_TABSTOP, detail_id);
     app.tree_toggle = try child(w("BUTTON"), w("Tree"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, tree_id);
+    app.detail = try child(w("BUTTON"), w("Details"), c.WS_TABSTOP, detail_id);
     if (app.allow_end_task) app.end_task = try child(w("BUTTON"), w("End task"), c.WS_TABSTOP, end_id);
     if (app.allow_priority) app.priority = try child(w("BUTTON"), w("Priority"), c.WS_TABSTOP, priority_id);
     if (app.allow_eco) app.eco = try child(w("BUTTON"), w("EcoQoS"), c.WS_TABSTOP, eco_id);
@@ -3148,6 +3149,46 @@ fn smokeNavigation() void {
     smokeLog("Native minimum desktop window preserves wrapped navigation and core control bounds\r\n");
 }
 
+fn advanceTabFocus(reverse: bool) void {
+    if (c.GetNextDlgTabItem(app.window, c.GetFocus(), @intFromBool(reverse))) |next|
+        _ = c.SetFocus(next);
+}
+
+fn smokeTabOrder() void {
+    defer switchPage(.processes);
+    const cases = [_]struct { Page, []const c.HWND }{
+        .{ .endpoints, &.{ app.net_tab, app.file_tab, app.cores_tab, app.gpu_tab, app.net_pid_edit, app.net_list, app.run_task } },
+        .{ .devices, &.{ app.gpu_tab, app.device_details_button, app.device_track_button, app.device_list, app.run_task } },
+        .{ .processes, &.{ app.gpu_tab, app.edit, app.tree_toggle, app.detail, app.list, app.run_task } },
+    };
+    for (cases) |case| {
+        const page, const order = case;
+        switchPage(page);
+        _ = c.SetFocus(order[0]);
+        if (c.GetFocus() != order[0]) {
+            smokeExpect(false, "could not establish desktop tab focus");
+            return;
+        }
+        for (order[1..]) |expected| {
+            advanceTabFocus(false);
+            if (c.GetFocus() != expected) {
+                smokeExpect(false, "forward tab entered the wrong or a hidden control");
+                return;
+            }
+        }
+        var i = order.len - 1;
+        while (i > 0) {
+            i -= 1;
+            advanceTabFocus(true);
+            if (c.GetFocus() != order[i]) {
+                smokeExpect(false, "reverse tab entered the wrong or a hidden control");
+                return;
+            }
+        }
+    }
+    smokeLog("Native forward and reverse tab focus followed navigation and visible page controls\r\n");
+}
+
 fn runNewTask() void {
     var buf: [1024]u16 = undefined;
     const path = (task_launcher.choose(app.window, &buf) catch {
@@ -4801,6 +4842,7 @@ fn smokeCheck() void {
     smokePage(tree_id, app.tree_toggle);
     smokeExpect(!app.show_tree, "process list did not leave tree mode");
     smokeNavigation();
+    smokeTabOrder();
     smokeEndTask();
     const tree_end = smokeEndTree();
     smokeExpect(tree_end, "native guarded tree did not refuse a changed plan or end exactly the owned parent and child");
@@ -5423,8 +5465,7 @@ fn run() !void {
         if (result == 0) break;
         if (shortcut(&msg)) continue;
         if (msg.message == c.WM_KEYDOWN and msg.wParam == c.VK_TAB) {
-            const next = c.GetNextDlgTabItem(app.window, c.GetFocus(), @intFromBool(c.GetKeyState(c.VK_SHIFT) < 0));
-            _ = c.SetFocus(next);
+            advanceTabFocus(c.GetKeyState(c.VK_SHIFT) < 0);
             continue;
         }
         _ = c.TranslateMessage(&msg);
