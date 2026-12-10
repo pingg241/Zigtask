@@ -163,7 +163,17 @@ const App = struct {
     observations: usize = 0,
     passed: bool = false,
 };
-var app = App{};
+// Keep the fixed-capacity backing buffers out of the on-disk image.
+var app: App = undefined;
+
+fn initApp() void {
+    // Whole-struct assignment materializes a large read-only template in PE.
+    // Load the same defaults field by field before the window or worker starts.
+    const shape = @typeInfo(App).@"struct";
+    inline for (shape.field_names, shape.field_types, shape.field_attrs) |field, Field, attrs| {
+        @field(app, field) = attrs.defaultValue(Field).?;
+    }
+}
 
 fn snapshot() *sampler.Snapshot {
     return &app.snapshots[app.front];
@@ -1676,6 +1686,7 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
         c.Sleep(15_000);
         return 0;
     }
+    initApp();
     app.smoke = mode == .smoke;
     app.allow_end_task = mode == .allow_end_task;
     app.allow_priority = mode == .allow_priority;
