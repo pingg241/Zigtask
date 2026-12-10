@@ -63,14 +63,16 @@ pub const Sampler = struct {
         rows: *devices.Table,
         total: rates.Aggregate = .{},
 
-        fn visit(context: ?*anyopaque, key: u64, alias: [*c]const u16, received: u64, sent: u64) callconv(.c) c_int {
+        fn visit(context: ?*anyopaque, key: u64, alias: [*c]const u16, received: u64, sent: u64, receive_link: u64, transmit_link: u64) callconv(.c) c_int {
             const self: *NetworkScan = @ptrCast(@alignCast(context.?));
             const sample: rates.Baseline = .{ .time_ms = self.ms, .first = received, .second = sent };
             self.sampler.current.put(self.allocator, key, sample) catch return 0;
             const speed: rates.Pair = if (self.sampler.previous.get(key)) |old| sample.rates(old) else .{};
             self.total.add(speed);
             const name = std.mem.sliceTo(alias[0..129], 0);
-            self.rows.add(devices.Row.init(.network, key, name, speed));
+            var row = devices.Row.init(.network, key, name, speed);
+            row.link = .{ .first = devices.linkBits(receive_link), .second = devices.linkBits(transmit_link) };
+            self.rows.add(row);
             return 1;
         }
     };

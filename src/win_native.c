@@ -18,7 +18,7 @@ int zt_visit_interfaces(void *context, ZtVisitInterface visit) {
             (row->Type != IF_TYPE_ETHERNET_CSMACD && row->Type != IF_TYPE_IEEE80211) ||
             !row->InterfaceAndOperStatusFlags.HardwareInterface ||
             row->InterfaceAndOperStatusFlags.FilterInterface) continue;
-        if (!visit(context, row->InterfaceLuid.Value, row->Alias, row->InOctets, row->OutOctets)) {
+        if (!visit(context, row->InterfaceLuid.Value, row->Alias, row->InOctets, row->OutOctets, row->ReceiveLinkSpeed, row->TransmitLinkSpeed)) {
             complete = 0;
             break;
         }
