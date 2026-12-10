@@ -80,7 +80,12 @@ const cores_list_id = 127;
 const ServiceTarget = struct { id: model.Identity, before_revision: u64 };
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage, cores, gpu_engines };
 const graph_class = w("ZigtaskPerformance");
+const view_prefs = @import("view_prefs.zig");
+const PrefsStore = @import("view_prefs_store.zig").Store;
 const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
+comptime {
+    if (process_column_count != 6) @compileError("Update view preferences column mapping");
+}
 const process_widths = [process_column_count]i32{ 220, 78, 82, 145, 84, 155 };
 
 const App = struct {
@@ -89,6 +94,9 @@ const App = struct {
     process_column_widths: [process_column_count]i32 = process_widths,
     refresh_mode: Refresh = .normal,
     pause_minimized: bool = false,
+    last_running_speed: view_prefs.Speed = .normal,
+    remember_view: bool = false,
+    prefs_store: ?PrefsStore = null,
     minimized: bool = false,
     timer_ready: bool = false,
     timer_period: ?u32 = null,
@@ -465,6 +473,7 @@ fn columnWidth(index: usize) i32 {
 fn updateDisplayMenu() void {
     _ = c.CheckMenuItem(app.window_menus.view, topmost_id, if (isTopmost()) c.MF_CHECKED else c.MF_UNCHECKED);
     _ = c.CheckMenuItem(app.window_menus.view, menus.pause_minimized_id, if (app.pause_minimized) c.MF_CHECKED else c.MF_UNCHECKED);
+    _ = c.CheckMenuItem(app.window_menus.view, menus.remember_view_id, if (app.remember_view) c.MF_CHECKED else c.MF_UNCHECKED);
     for (2..process_column_count) |i|
         _ = c.CheckMenuItem(app.window_menus.view, @intCast(column_command + i), if (columnWidth(i) > 0) c.MF_CHECKED else c.MF_UNCHECKED);
 }
@@ -489,6 +498,52 @@ fn toggleProcessColumn(index: usize) void {
     updateDisplayMenu();
 }
 
+fn viewPreferences() view_prefs.Preferences {
+    var hidden: u4 = 0;
+    for (2..process_column_count) |i| {
+        if (columnWidth(i) == 0) hidden |= @as(u4, 1) << @as(u2, @intCast(i - 2));
+    }
+    return .{
+        .topmost = isTopmost(),
+        .pause_minimized = app.pause_minimized,
+        .hidden_columns = hidden,
+        .speed = app.last_running_speed,
+    };
+}
+
+fn restoreView(prefs: view_prefs.Preferences) Refresh {
+    _ = c.zt_set_topmost(app.window, @intFromBool(prefs.topmost));
+    app.pause_minimized = prefs.pause_minimized;
+    for (2..process_column_count) |i| {
+        const bit = @as(u4, 1) << @as(u2, @intCast(i - 2));
+        const width = if (prefs.hidden_columns & bit != 0) 0 else px(app.process_column_widths[i]);
+        _ = c.SendMessageW(app.list, c.LVM_SETCOLUMNWIDTH, i, width);
+    }
+    return switch (prefs.speed) {
+        .high => .high,
+        .normal => .normal,
+        .low => .low,
+    };
+}
+
+fn toggleRememberView() void {
+    const store = app.prefs_store orelse return;
+    const enable = !app.remember_view;
+    const ok = if (enable) store.save(viewPreferences()) else store.remove();
+    if (!ok) {
+        _ = c.SetWindowTextW(app.summary, w("Could not change the saved view settings."));
+        return;
+    }
+    app.remember_view = enable;
+    updateDisplayMenu();
+}
+
+fn saveViewIfRequested() void {
+    const store = app.prefs_store orelse return;
+    if (app.remember_view and !store.save(viewPreferences()))
+        _ = c.SetWindowTextW(app.summary, w("Could not save view settings."));
+}
+
 fn applyTimer(mode: Refresh, pause_minimized: bool) bool {
     const desired = menus.effectivePeriod(mode, pause_minimized, app.minimized);
     if (app.timer_period == desired) return true;
@@ -502,6 +557,12 @@ fn applyTimer(mode: Refresh, pause_minimized: bool) bool {
 fn setRefresh(mode: Refresh) bool {
     if (!applyTimer(mode, app.pause_minimized)) return false;
     app.refresh_mode = mode;
+    app.last_running_speed = switch (mode) {
+        .high => .high,
+        .normal => .normal,
+        .low => .low,
+        .paused => app.last_running_speed,
+    };
     _ = c.CheckMenuRadioItem(app.window_menus.refresh, @backingInt(Refresh.high), @backingInt(Refresh.paused), @backingInt(mode), c.MF_BYCOMMAND);
     updateSummary();
     return true;
@@ -1881,6 +1942,53 @@ fn smokePage(id: usize, control: c.HWND) void {
     _ = c.SendMessageW(app.window, c.WM_COMMAND, id | (c.BN_CLICKED << 16), @bitCast(@intFromPtr(control)));
 }
 
+fn smokeSavedViewIn(key: c.HKEY) bool {
+    const original = viewPreferences();
+    const store = PrefsStore{ .root = key, .subkey = null };
+    const cpu = @backingInt(view.Column.cpu);
+    app.prefs_store = store;
+    defer {
+        app.prefs_store = null;
+        app.remember_view = false;
+        _ = setRefresh(restoreView(original));
+        updateDisplayMenu();
+    }
+    if (store.load() != null or app.remember_view) return false;
+    smokePage(menus.remember_view_id, null);
+    if (!app.remember_view or store.load() == null) return false;
+    smokePage(topmost_id, null);
+    smokePage(menus.pause_minimized_id, null);
+    smokePage(column_command + cpu, null);
+    smokePage(@backingInt(Refresh.low), null);
+    smokePage(@backingInt(Refresh.paused), null);
+    const saved = store.load() orelse return false;
+    if (!saved.topmost or !saved.pause_minimized or saved.hidden_columns != 1 or saved.speed != .low) return false;
+    _ = setRefresh(restoreView(original));
+    if (!setRefresh(restoreView(saved)) or app.timer_period != 4000 or !isTopmost() or
+        columnWidth(cpu) != 0 or !app.pause_minimized) return false;
+    smokePage(menus.remember_view_id, null);
+    return !app.remember_view and store.load() == null and isTopmost() and columnWidth(cpu) == 0;
+}
+
+fn smokeSavedView() bool {
+    var guid: c.GUID = undefined;
+    var guid_text: [39]u16 = undefined;
+    if (c.CoCreateGuid(&guid) != c.S_OK or c.StringFromGUID2(&guid, &guid_text, guid_text.len) != guid_text.len)
+        return false;
+    const prefix = w("Software\\Zigtask-Smoke-");
+    var path: [prefix.len + guid_text.len]u16 = undefined;
+    @memcpy(path[0..prefix.len], prefix);
+    @memcpy(path[prefix.len..], &guid_text);
+    const root = c.zt_current_user_key();
+    var key: c.HKEY = null;
+    var disposition: c.DWORD = 0;
+    if (c.RegCreateKeyExW(root, &path, 0, null, c.REG_OPTION_VOLATILE, c.KEY_QUERY_VALUE | c.KEY_SET_VALUE, null, &key, &disposition) != c.ERROR_SUCCESS) return false;
+    const verified = disposition == c.REG_CREATED_NEW_KEY and smokeSavedViewIn(key);
+    _ = c.RegCloseKey(key);
+    if (disposition != c.REG_CREATED_NEW_KEY) return false;
+    return c.RegDeleteKeyW(root, &path) == c.ERROR_SUCCESS and verified;
+}
+
 fn smokeCheck() void {
     const row = snapshot().lookup(c.GetCurrentProcessId());
     const metrics = if (row) |self| self.counters.id.born != 0 and self.cpu != null and self.memory != null else false;
@@ -1933,6 +2041,9 @@ fn smokeCheck() void {
     smokePage(menus.pause_minimized_id, null);
     smokeExpect(!app.pause_minimized, "minimize suspension toggle did not reset");
     if (app.passed) smokeLog("Native minimized-window sampling pause and resume verified\r\n");
+    const saved_view = smokeSavedView();
+    smokeExpect(saved_view, "opt-in saved view settings did not round trip in an isolated volatile registry key");
+    if (saved_view) smokeLog("Native opt-in view preferences saved, restored and removed in a volatile test key\r\n");
     if (app.passed) smokeLog("Native refresh controls and paused timer suppression checked\r\n");
     smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
     smokeExpect(metrics, "current process identity, CPU or working set missing");
@@ -2355,10 +2466,16 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                         .topmost => toggleAlwaysOnTop(),
                         .pause_minimized => togglePauseMinimized(),
                         .column => |index| toggleProcessColumn(index),
+                        .remember_view => {
+                            toggleRememberView();
+                            return 0;
+                        },
                         .refresh => |mode| if (!setRefresh(mode)) {
                             _ = c.SetWindowTextW(app.summary, w("Could not change the automatic refresh rate."));
-                        },
+                            return 0;
+                        } else if (mode == .paused) return 0,
                     }
+                    saveViewIfRequested();
                     return 0;
                 }
             }
@@ -2587,7 +2704,15 @@ fn run() !void {
         thread.join();
     }
     app.timer_ready = true;
-    if (!setRefresh(.normal)) return error.TimerFailed;
+    // Smoke never reads or changes the account's actual saved choices.
+    app.prefs_store = if (app.smoke) null else PrefsStore.user();
+    const start_mode = if (app.prefs_store) |store| blk: {
+        const saved = store.load() orelse break :blk .normal;
+        app.remember_view = true;
+        break :blk restoreView(saved);
+    } else .normal;
+    if (!setRefresh(start_mode)) return error.TimerFailed;
+    updateDisplayMenu();
     _ = c.ShowWindow(app.window, c.SW_SHOW);
     _ = c.UpdateWindow(app.window);
     if (app.smoke) smokeLog("Window opened; waiting for live samples\r\n");

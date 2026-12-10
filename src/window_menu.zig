@@ -8,6 +8,7 @@ const columns = shape.field_names.len;
 pub const sample_timer = 1;
 pub const topmost_id = 220;
 pub const pause_minimized_id = 221;
+pub const remember_view_id = 222;
 pub const column_command = 230;
 pub const Refresh = enum(u16) {
     high = 200,
@@ -43,12 +44,14 @@ pub const Command = union(enum) {
     refresh: Refresh,
     topmost,
     pause_minimized,
+    remember_view,
     column: usize,
 };
 
 pub fn command(id: usize) ?Command {
     if (id == topmost_id) return .topmost;
     if (id == pause_minimized_id) return .pause_minimized;
+    if (id == remember_view_id) return .remember_view;
     if (id >= column_command + 2 and id < column_command + columns)
         return .{ .column = id - column_command };
     if (id >= @backingInt(Refresh.high) and id <= @backingInt(Refresh.paused))
@@ -77,6 +80,7 @@ pub fn attach(window: c.HWND) !Handles {
     }
     if (c.AppendMenuW(display, c.MF_STRING, topmost_id, w("Always on &top")) == 0 or
         c.AppendMenuW(display, c.MF_STRING, pause_minimized_id, w("Pause refresh when &minimized")) == 0 or
+        c.AppendMenuW(display, c.MF_STRING, remember_view_id, w("&Remember view settings")) == 0 or
         c.AppendMenuW(display, c.MF_SEPARATOR, 0, null) == 0) return error.ViewMenu;
     inline for (.{ "CPU column", "Working set column", "Threads column", "Private commit column" }, 2..) |title, index| {
         if (c.AppendMenuW(display, c.MF_STRING | c.MF_CHECKED, column_command + index, w(title)) == 0)
@@ -107,6 +111,7 @@ pub fn createProcessMenu(has_identity: bool) ?c.HMENU {
 test "main menu IDs select only view controls and don't overlap native toolbar IDs" {
     try std.testing.expectEqual(Command{ .refresh = .paused }, command(203).?);
     try std.testing.expectEqual(Command.topmost, command(topmost_id).?);
+    try std.testing.expectEqual(Command.remember_view, command(remember_view_id).?);
     try std.testing.expectEqual(Command{ .column = 2 }, command(column_command + 2).?);
     try std.testing.expectEqual(Command{ .column = 5 }, command(column_command + 5).?);
     for ([_]usize{ 0, 104, 135, 199, 204, 219, 230, 231, 236 }) |id| {

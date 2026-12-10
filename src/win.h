@@ -29,6 +29,7 @@ typedef int (*ZtVisitInterface)(void *context, UINT64 luid, const WCHAR *alias, 
 int zt_visit_interfaces(void *context, ZtVisitInterface visit);
 
 /* Registry predefined handles are tagged values rather than aligned pointers. */
+HKEY zt_current_user_key(void);
 LSTATUS zt_open_startup_key(int current_user, int one_time, REGSAM view, HKEY *out);
 
 /* Keep the common dialog SDK struct on the C side. */

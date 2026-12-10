@@ -24,6 +24,9 @@ int zt_visit_interfaces(void *context, ZtVisitInterface visit) {
     return complete;
 }
 
+/* This predefined registry handle is a Win32 pseudo-handle, not an aligned pointer. */
+HKEY zt_current_user_key(void) { return HKEY_CURRENT_USER; }
+
 LSTATUS zt_open_startup_key(int current_user, int one_time, REGSAM view, HKEY *out) {
     const WCHAR *subkey = one_time
         ? L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
