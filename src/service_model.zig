@@ -12,6 +12,14 @@ pub const State = enum {
     unknown,
 };
 
+pub fn validPid(state: State, pid: u32) ?u32 {
+    if (pid == 0) return null;
+    return switch (state) {
+        .running, .pause_pending, .paused, .continue_pending => pid,
+        .stopped, .start_pending, .stop_pending, .unknown => null,
+    };
+}
+
 pub const Row = struct {
     key: Text(256) = .{},
     key_complete: bool,
@@ -35,11 +43,7 @@ pub const Table = struct {
         }
         const row = &self.rows[self.count];
         self.count += 1;
-        const owns_process = switch (state) {
-            .stopped, .start_pending, .stop_pending, .unknown => false,
-            else => pid != 0,
-        };
-        row.* = .{ .key_complete = key.len <= 256, .state = state, .pid = if (owns_process) pid else null };
+        row.* = .{ .key_complete = key.len <= 256, .state = state, .pid = validPid(state, pid) };
         row.key.set(key);
         row.display.set(display);
         return true;
@@ -167,4 +171,12 @@ test "service dependency display limits count and doesn't split UTF-16" {
     try std.testing.expect(result.omitted);
     for (0..10) |_| result.append(&.{'x'});
     try std.testing.expectEqual(@as(usize, 6), result.count);
+}
+
+test "service navigation accepts PIDs only from documented live host states" {
+    for ([_]State{ .running, .pause_pending, .paused, .continue_pending }) |state|
+        try std.testing.expectEqual(@as(?u32, 42), validPid(state, 42));
+    for ([_]State{ .stopped, .start_pending, .stop_pending, .unknown }) |state|
+        try std.testing.expect(validPid(state, 42) == null);
+    try std.testing.expect(validPid(.running, 0) == null);
 }

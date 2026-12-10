@@ -1114,7 +1114,10 @@ fn containsOrdinal(text: []const u16, query: []const u16) bool {
 }
 
 fn showServiceDetails() void {
-    const entry = selectedService() orelse return;
+    showServiceRow(selectedService() orelse return);
+}
+
+fn showServiceRow(entry: *const service_model.Row) void {
     if (!entry.key_complete) return;
     const info = services.queryDetails(alloc, entry.key.get()) orelse {
         _ = c.MessageBoxW(app.window, w("Service configuration is unavailable to this account."), w("Service details"), c.MB_OK);
@@ -1500,42 +1503,43 @@ fn contextRow(index: usize) ?*const sampler.Row {
     return &snapshot().rows.items[app.order.items[index]];
 }
 
-fn contextProcess(lp: c.LPARAM) void {
+const ContextAnchor = struct { index: usize, point: c.POINT };
+
+fn contextAnchor(list: c.HWND, visible: usize, lp: c.LPARAM) ?ContextAnchor {
     const bits: usize = @bitCast(lp);
     const x: c.LONG = @as(i16, @bitCast(@as(u16, @truncate(bits))));
     const y: c.LONG = @as(i16, @bitCast(@as(u16, @truncate(bits >> 16))));
     var anchor: c.POINT = .{ .x = x, .y = y };
     const keyboard = x == -1 and y == -1;
     const index = if (keyboard)
-        c.SendMessageW(app.list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED)
+        c.SendMessageW(list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED)
     else blk: {
         var hit: c.LVHITTESTINFO = .{ .pt = anchor };
-        if (c.ScreenToClient(app.list, &hit.pt) == 0) return;
-        const found = c.SendMessageW(app.list, c.LVM_SUBITEMHITTEST, 0, @intCast(@intFromPtr(&hit)));
-        if (hit.flags & c.LVHT_ONITEM == 0) return;
+        if (c.ScreenToClient(list, &hit.pt) == 0) return null;
+        const found = c.SendMessageW(list, c.LVM_SUBITEMHITTEST, 0, @intCast(@intFromPtr(&hit)));
+        if (hit.flags & c.LVHT_ONITEM == 0) return null;
         break :blk found;
     };
-    if (index < 0) return;
-    const row = contextRow(@intCast(index)) orelse return;
-    const id = row.counters.id;
-    const caption = row.name;
+    if (index < 0 or index >= visible) return null;
     if (keyboard) {
         // Shift+F10 / menu key uses the selected row as its location.
-        _ = c.SendMessageW(app.list, c.LVM_ENSUREVISIBLE, @intCast(index), 0);
+        _ = c.SendMessageW(list, c.LVM_ENSUREVISIBLE, @intCast(index), 0);
         var rect: c.RECT = .{ .left = c.LVIR_BOUNDS };
-        if (c.SendMessageW(app.list, c.LVM_GETITEMRECT, @intCast(index), @intCast(@intFromPtr(&rect))) == 0) return;
+        if (c.SendMessageW(list, c.LVM_GETITEMRECT, @intCast(index), @intCast(@intFromPtr(&rect))) == 0) return null;
         anchor = .{ .x = rect.left + px(8), .y = rect.bottom };
-        if (c.ClientToScreen(app.list, &anchor) == 0) return;
-    } else {
-        var state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED | c.LVIS_FOCUSED };
-        _ = c.SendMessageW(app.list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
-        state.state = state.stateMask;
-        _ = c.SendMessageW(app.list, c.LVM_SETITEMSTATE, @intCast(index), @intCast(@intFromPtr(&state)));
-    }
+        if (c.ClientToScreen(list, &anchor) == 0) return null;
+    } else setInventorySelection(list, visible, @intCast(index));
+    return .{ .index = @intCast(index), .point = anchor };
+}
 
+fn contextProcess(lp: c.LPARAM) void {
+    const target = contextAnchor(app.list, app.order.items.len, lp) orelse return;
+    const row = contextRow(target.index) orelse return;
+    const id = row.counters.id;
+    const caption = row.name;
     const menu = menus.createProcessMenu(id.born != 0) orelse return;
     defer _ = c.DestroyMenu(menu);
-    const selected_command = c.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_NONOTIFY, anchor.x, anchor.y, 0, app.window, null);
+    const selected_command = c.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_NONOTIFY, target.point.x, target.point.y, 0, app.window, null);
     // Windows pumps messages while the popup is open: do not keep a row pointer.
     switch (selected_command) {
         @backingInt(ProcessCommand.details) => if (snapshot().lookup(id.pid)) |current| {
@@ -1550,6 +1554,66 @@ fn contextProcess(lp: c.LPARAM) void {
             else
                 std.mem.sliceTo(&caption, 0);
             if (!copyProcessText(text)) _ = c.MessageBoxW(app.window, w("The Windows clipboard is unavailable."), w("Copy process"), c.MB_OK);
+        },
+        else => {},
+    }
+}
+
+fn verifiedServiceProcess(key: [:0]const u16, expected_pid: u32) ?model.Identity {
+    if (services.liveProcess(key) != expected_pid) return null;
+    const row = snapshot().lookup(expected_pid) orelse return null;
+    const id = row.counters.id;
+    if (!sampler.stillLive(id) or services.liveProcess(key) != expected_pid) return null;
+    return id;
+}
+
+fn processIndex(id: model.Identity) ?usize {
+    for (app.order.items, 0..) |source, i| {
+        if (id.same(snapshot().rows.items[source].counters.id)) return i;
+    }
+    return null;
+}
+
+fn goToVerifiedProcess(id: model.Identity) bool {
+    if (!sampler.stillLive(id)) return false;
+    if (processIndex(id) == null) {
+        // Only an explicit jump clears a search that would hide its target.
+        if (c.SetWindowTextW(app.edit, w("")) == 0) return false;
+    }
+    const index = processIndex(id) orelse return false;
+    switchPage(.processes);
+    setInventorySelection(app.list, app.order.items.len, index);
+    _ = c.SendMessageW(app.list, c.LVM_ENSUREVISIBLE, index, 0);
+    const picked = selected() orelse return false;
+    return id.same(picked.counters.id);
+}
+
+fn contextService(lp: c.LPARAM) void {
+    const target = contextAnchor(app.services_list, app.service_visible, lp) orelse return;
+    const entries = app.service_rows[app.front].items();
+    const at = app.service_index[target.index];
+    if (at >= entries.len) return;
+    const row = &entries[at];
+    const key = row.key;
+    const expected_pid = row.pid;
+    const menu = menus.createServiceMenu(row.key_complete, expected_pid != null) orelse return;
+    defer _ = c.DestroyMenu(menu);
+    const command = c.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_NONOTIFY, target.point.x, target.point.y, 0, app.window, null);
+    switch (command) {
+        @backingInt(menus.ServiceCommand.details) => {
+            // A native menu pumps messages: find the same key again, not the old row.
+            for (app.service_rows[app.front].items()) |*current| {
+                if (current.key_complete and ordinalOrder(key.get(), current.key.get()) == .eq) {
+                    showServiceRow(current);
+                    break;
+                }
+            }
+        },
+        @backingInt(menus.ServiceCommand.process) => {
+            if (expected_pid) |pid| {
+                if (verifiedServiceProcess(key.get(), pid)) |id| if (goToVerifiedProcess(id)) return;
+            }
+            _ = c.MessageBoxW(app.window, w("The service's process changed, exited, or could not be verified."), w("Go to process"), c.MB_OK);
         },
         else => {},
     }
@@ -1950,6 +2014,44 @@ fn smokeServiceSorting() bool {
     return ok;
 }
 
+fn smokeServiceToProcess(self: model.Identity, rows: []const service_model.Row) void {
+    const missing_menu = menus.createServiceMenu(true, false) orelse {
+        smokeExpect(false, "could not create service context menu");
+        return;
+    };
+    defer _ = c.DestroyMenu(missing_menu);
+    const full_menu = menus.createServiceMenu(true, true) orelse {
+        smokeExpect(false, "could not create service context menu with process action");
+        return;
+    };
+    defer _ = c.DestroyMenu(full_menu);
+    const command = @backingInt(menus.ServiceCommand.process);
+    const disabled = c.GetMenuState(missing_menu, command, c.MF_BYCOMMAND);
+    const enabled = c.GetMenuState(full_menu, command, c.MF_BYCOMMAND);
+    const gated = disabled != std.math.maxInt(c.UINT) and enabled != std.math.maxInt(c.UINT) and
+        disabled & c.MF_GRAYED != 0 and enabled & c.MF_GRAYED == 0;
+    const absent = verifiedServiceProcess(w("Zigtask-Smoke-Nonexistent-Service-0193857"), self.pid) == null;
+    const stale = model.Identity{ .pid = self.pid, .born = self.born +% 1 };
+    const denied = !goToVerifiedProcess(stale);
+    _ = c.SetWindowTextW(app.edit, w("Zigtask-Smoke-Filtered-Process-0193857"));
+    const filtered = processIndex(self) == null;
+    const selected_self = goToVerifiedProcess(self) and app.page == .processes;
+    smokeExpect(gated and absent and denied and filtered and selected_self, "service-to-process gating or verified selection failed");
+    if (gated and absent and denied and filtered and selected_self)
+        smokeLog("Native service-to-process menu gating and exact process selection verified\r\n");
+    var live = false;
+    for (rows[0..@min(rows.len, 48)]) |*svc| {
+        if (!svc.key_complete) continue;
+        const pid = svc.pid orelse continue;
+        const id = verifiedServiceProcess(svc.key.get(), pid) orelse continue;
+        live = goToVerifiedProcess(id);
+        smokeExpect(live, "could not navigate to a verified running service host");
+        break;
+    }
+    if (live) smokeLog("Verified native service-to-process jump using a real running service\r\n") else smokeLog("No accessible service host in the probed set; safe selection exercised with the owned process\r\n");
+    switchPage(.services);
+}
+
 fn smokeSavedViewIn(key: c.HKEY) bool {
     const original = viewPreferences();
     const store = PrefsStore{ .root = key, .subkey = null };
@@ -2314,6 +2416,7 @@ fn smokeCheck() void {
         smokeExpect(checked_service, "no accessible configurations in the service probe");
     }
     if (row) |self| {
+        smokeServiceToProcess(self.counters.id, service_rows.items());
         showServicesFor(self.counters.id);
         smokeExpect(app.page == .services and app.service_target != null and
             app.service_target.?.id.same(self.counters.id) and app.service_visible == 0, "service navigation did not scope to verified PID or wait for a fresh service sample");
@@ -2632,8 +2735,10 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 updateServices(serviceSelectionKey());
         },
         c.WM_CONTEXTMENU => {
-            if (app.page != .processes or wp != @intFromPtr(app.list)) return c.DefWindowProcW(h, msg, wp, lp);
-            contextProcess(lp);
+            if (app.page == .processes and wp == @intFromPtr(app.list)) contextProcess(lp) else if (app.page == .services and wp == @intFromPtr(app.services_list))
+                contextService(lp)
+            else
+                return c.DefWindowProcW(h, msg, wp, lp);
         },
         c.WM_NOTIFY => notify(lp),
         ready => {

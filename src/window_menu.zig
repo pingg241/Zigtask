@@ -108,6 +108,21 @@ pub fn createProcessMenu(has_identity: bool) ?c.HMENU {
     return menu;
 }
 
+pub const ServiceCommand = enum(u32) { details = 1, process };
+
+pub fn createServiceMenu(complete: bool, has_pid: bool) ?c.HMENU {
+    const menu = c.CreatePopupMenu() orelse return null;
+    const can_read: c.UINT = if (complete) c.MF_STRING else c.MF_STRING | c.MF_GRAYED;
+    const can_jump: c.UINT = if (complete and has_pid) c.MF_STRING else c.MF_STRING | c.MF_GRAYED;
+    if (c.AppendMenuW(menu, can_read, @backingInt(ServiceCommand.details), w("&Details")) == 0 or
+        c.AppendMenuW(menu, can_jump, @backingInt(ServiceCommand.process), w("&Go to process")) == 0)
+    {
+        _ = c.DestroyMenu(menu);
+        return null;
+    }
+    return menu;
+}
+
 test "main menu IDs select only view controls and don't overlap native toolbar IDs" {
     try std.testing.expectEqual(Command{ .refresh = .paused }, command(203).?);
     try std.testing.expectEqual(Command.topmost, command(topmost_id).?);
