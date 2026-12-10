@@ -271,7 +271,10 @@ fn worker() void {
         if (include_users and ok) {
             sessions.collect(users);
             for (back.rows.items) |*row| {
-                if (row.session) |id| users.addProcess(id, row.work_delta, if (row.memory) |m| m.working_set else null);
+                if (row.session) |id| users.addProcess(id, .{
+                    .work = row.work_delta,
+                    .memory = if (row.memory) |m| .{ .working_set = m.working_set, .private_commit = m.private_commit } else null,
+                });
             }
         } else users.* = .{};
         const startup_list = &app.startup_rows[app.front ^ 1];
@@ -631,7 +634,7 @@ fn controls() !void {
     app.startup_settings = try child(w("BUTTON"), w("Windows Startup settings"), c.WS_TABSTOP, startup_settings_id);
     app.startup_list = try makeList(startup_list_id, .{ "Entry", "Source", "Command / file" }, .{ 190, 180, 415 }, 3);
     app.users_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
-    app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130 }, 4);
+    app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB", "Private commit MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130, 145 }, 4);
     app.device_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send", "Active %", "Avg response ms" }, .{ 220, 88, 120, 116, 87, 128 }, 2);
     app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
@@ -1232,9 +1235,18 @@ fn updateUsers() void {
         .available => if (table.truncated) w("Showing the first 128 sessions.") else if (table.count == 0)
             w("No visible interactive sessions.")
         else
-            w("Local sessions. Totals cover sampled processes only; working sets can include shared pages."),
+            w("Sampled processes only. * Partial metric. Working sets can include shared pages."),
     };
     _ = c.SetWindowTextW(app.users_summary, text);
+}
+
+fn sessionMemory(value: session_model.Resources.Subtotal, sampled: usize, out: []u16) []const u16 {
+    if (value.contributors == 0) return w("--");
+    return win.decimal("{d}.{d}{s}", .{
+        value.value / 1048576,
+        (value.value % 1048576) * 10 / 1048576,
+        if (value.partial(sampled)) "*" else "",
+    }, out);
 }
 
 fn userCell(row: *const session_model.Row, column: i32, text: []u16) []const u16 {
@@ -1254,11 +1266,13 @@ fn userCell(row: *const session_model.Row, column: i32, text: []u16) []const u16
         4 => win.decimal("{d}", .{row.id}, text),
         5 => win.decimal("{d}", .{row.resources.count}, text),
         6 => blk: {
-            const work = row.resources.cpu_ticks orelse break :blk w("--");
-            const cpu = model.percent(work, snapshot().capacity orelse break :blk w("--")) orelse break :blk w("--");
-            break :blk win.decimal("{d}.{d}", .{ cpu / 10, cpu % 10 }, text);
+            const total = row.resources.cpu;
+            if (total.contributors == 0) break :blk w("--");
+            const cpu = model.percent(total.value, snapshot().capacity orelse break :blk w("--")) orelse break :blk w("--");
+            break :blk win.decimal("{d}.{d}{s}", .{ cpu / 10, cpu % 10, if (total.partial(row.resources.count)) "*" else "" }, text);
         },
-        7 => if (row.resources.working_set) |bytes| win.decimal("{d}", .{bytes / 1048576}, text) else w("--"),
+        7 => sessionMemory(row.resources.working_set, row.resources.count, text),
+        8 => sessionMemory(row.resources.private_commit, row.resources.count, text),
         else => w(""),
     };
 }
@@ -2209,6 +2223,21 @@ fn smokeCheck() void {
     smokeExpect(app.page == .users and c.IsWindowVisible(app.users_list) != 0, "switch to users");
     smokeExpect(user_rows.state != .not_requested, "local session query was never attempted");
     smokeExpect(c.SendMessageW(app.users_list, c.LVM_GETITEMCOUNT, 0, 0) == user_rows.count, "users list count");
+    var session_text: [40]u16 = undefined;
+    const missing = std.mem.eql(u16, sessionMemory(.{}, 2, &session_text), w("--"));
+    const partial_zero = std.mem.eql(u16, sessionMemory(.{ .contributors = 1 }, 2, &session_text), w("0.0*"));
+    const full_zero = std.mem.eql(u16, sessionMemory(.{ .contributors = 2 }, 2, &session_text), w("0.0"));
+    smokeExpect(missing and partial_zero and full_zero, "session metrics did not distinguish missing, partial zero, and measured zero");
+    const private_col = 8;
+    const original_width = c.SendMessageW(app.users_list, c.LVM_GETCOLUMNWIDTH, private_col, 0);
+    rescaleListColumns(app.users_list, 96, 192);
+    const expanded_width = c.SendMessageW(app.users_list, c.LVM_GETCOLUMNWIDTH, private_col, 0);
+    rescaleListColumns(app.users_list, 192, 96);
+    const reset_width = c.SendMessageW(app.users_list, c.LVM_GETCOLUMNWIDTH, private_col, 0);
+    smokeExpect(original_width > 0 and expanded_width == original_width * 2 and reset_width == original_width, "native list column scaling missed the private commit column");
+    if (missing and partial_zero and full_zero and original_width > 0 and expanded_width == original_width * 2 and reset_width == original_width)
+        smokeLog("Native session metric coverage and dynamic column scaling verified\r\n");
+
     if (user_rows.state == .unavailable) {
         smokeLog("Local session information unavailable to this runner account\r\n");
     } else if (user_rows.count == 0) {
@@ -2221,10 +2250,12 @@ fn smokeCheck() void {
             for (user_rows.slice()) |*entry| {
                 if (entry.id != id) continue;
                 const ok = if (row) |self| self.session == id and self.work_delta != null else false;
-                smokeExpect(ok and entry.resources.count > 0 and entry.resources.cpu_ticks != null and
-                    entry.resources.working_set != null, "current session CPU or memory attribution missing");
+                smokeExpect(ok and entry.resources.count > 0 and entry.resources.cpu.contributors > 0 and entry.resources.working_set.contributors > 0 and
+                    entry.resources.private_commit.contributors == entry.resources.working_set.contributors, "current session CPU or memory attribution missing");
                 checked = true;
                 if (ok and entry.resources.count > 0) smokeLog("Live current-session process attribution checked\r\n");
+                if (ok and entry.resources.private_commit.contributors > 0)
+                    smokeLog("Native current-session private commit and sampled coverage verified\r\n");
                 break;
             }
         }
@@ -2495,18 +2526,26 @@ fn notify(lp: c.LPARAM) void {
     }
 }
 
+fn rescaleListColumns(list: c.HWND, old_dpi: u32, new_dpi: u32) void {
+    const header_value = c.SendMessageW(list, c.LVM_GETHEADER, 0, 0);
+    if (header_value == 0) return;
+    const header: c.HWND = @ptrFromInt(@as(usize, @bitCast(header_value)));
+    const columns = c.SendMessageW(header, c.HDM_GETITEMCOUNT, 0, 0);
+    if (columns <= 0) return;
+    for (0..@intCast(columns)) |i| {
+        const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
+        _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(new_dpi), @intCast(old_dpi)));
+    }
+}
+
 fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.LRESULT {
     switch (msg) {
         c.WM_SIZE => sizeChanged(wp == c.SIZE_MINIMIZED),
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
-            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list, app.file_list, app.cores_list, app.gpu_list, app.gpu_memory_list }, [_]usize{ process_column_count, 6, 8, 3, 4, 8, 5, 3, 3, 5, 4 }) |list, cols| {
-                for (0..cols) |i| {
-                    const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
-                    _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(app.dpi), @intCast(old)));
-                }
-            }
+            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list, app.file_list, app.cores_list, app.gpu_list, app.gpu_memory_list }) |list|
+                rescaleListColumns(list, old, app.dpi);
             const r: *const c.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
             _ = c.SetWindowPos(h, null, r.left, r.top, r.right - r.left, r.bottom - r.top, c.SWP_NOZORDER | c.SWP_NOACTIVATE);
             fonts();

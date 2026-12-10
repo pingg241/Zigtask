@@ -31,15 +31,38 @@ pub const Row = struct {
     resources: Resources = .{},
 };
 
+pub const ProcessMetrics = struct {
+    work: ?u64,
+    memory: ?struct { working_set: u64, private_commit: u64 },
+};
+
 pub const Resources = struct {
     count: usize = 0,
-    cpu_ticks: ?u64 = null,
-    working_set: ?u64 = null,
+    cpu: Subtotal = .{},
+    working_set: Subtotal = .{},
+    private_commit: Subtotal = .{},
 
-    pub fn add(self: *Resources, work: ?u64, working_set: ?u64) void {
+    pub const Subtotal = struct {
+        value: u64 = 0,
+        contributors: usize = 0,
+
+        fn add(self: *Subtotal, value: u64) void {
+            self.value +|= value;
+            self.contributors += 1;
+        }
+
+        pub fn partial(self: Subtotal, sampled: usize) bool {
+            return self.contributors != 0 and self.contributors < sampled;
+        }
+    };
+
+    pub fn add(self: *Resources, sample: ProcessMetrics) void {
         self.count += 1;
-        if (work) |v| self.cpu_ticks = (self.cpu_ticks orelse 0) +| v;
-        if (working_set) |v| self.working_set = (self.working_set orelse 0) +| v;
+        if (sample.work) |work| self.cpu.add(work);
+        if (sample.memory) |memory| {
+            self.working_set.add(memory.working_set);
+            self.private_commit.add(memory.private_commit);
+        }
     }
 };
 
@@ -65,13 +88,13 @@ pub const Table = struct {
         return self.rows[0..self.count];
     }
 
-    pub fn addProcess(self: *Table, id: u32, work: ?u64, working_set: ?u64) void {
+    pub fn addProcess(self: *Table, id: u32, sample: ProcessMetrics) void {
         const i = std.sort.binarySearch(Row, self.slice(), id, struct {
             fn compare(target: u32, row: Row) std.math.Order {
                 return std.math.order(target, row.id);
             }
         }.compare) orelse return;
-        self.rows[i].resources.add(work, working_set);
+        self.rows[i].resources.add(sample);
     }
 
     pub fn sort(self: *Table) void {
@@ -110,10 +133,30 @@ test "session resources group by stable session ID and keep missing separate fro
     _ = table.append(40, .active).?;
     _ = table.append(12, .disconnected).?;
     table.sort();
-    table.addProcess(40, null, 8);
-    table.addProcess(40, 0, 4);
-    table.addProcess(12, null, null);
-    table.addProcess(13, 99, 99);
+    table.addProcess(40, .{ .work = null, .memory = .{ .working_set = 8, .private_commit = 5 } });
+    table.addProcess(40, .{ .work = 0, .memory = .{ .working_set = 4, .private_commit = 0 } });
+    table.addProcess(40, .{ .work = 9, .memory = null });
+    table.addProcess(12, .{ .work = null, .memory = null });
+    table.addProcess(13, .{ .work = 99, .memory = .{ .working_set = 99, .private_commit = 99 } });
     try std.testing.expectEqual(Resources{ .count = 1 }, table.slice()[0].resources);
-    try std.testing.expectEqual(Resources{ .count = 2, .cpu_ticks = 0, .working_set = 12 }, table.slice()[1].resources);
+    const resources = table.slice()[1].resources;
+    try std.testing.expectEqual(Resources{
+        .count = 3,
+        .cpu = .{ .value = 9, .contributors = 2 },
+        .working_set = .{ .value = 12, .contributors = 2 },
+        .private_commit = .{ .value = 5, .contributors = 2 },
+    }, resources);
+    try std.testing.expect(resources.cpu.partial(resources.count) and resources.private_commit.partial(resources.count));
+    try std.testing.expect(!table.slice()[0].resources.cpu.partial(1));
+}
+
+test "session subtotals count real zero and saturate cleanly" {
+    var r: Resources = .{};
+    r.add(.{ .work = null, .memory = null });
+    r.add(.{ .work = 0, .memory = .{ .working_set = 0, .private_commit = 0 } });
+    try std.testing.expectEqual(Resources.Subtotal{ .value = 0, .contributors = 1 }, r.cpu);
+    try std.testing.expect(r.cpu.partial(r.count));
+    r.add(.{ .work = std.math.maxInt(u64), .memory = null });
+    r.add(.{ .work = 1, .memory = null });
+    try std.testing.expectEqual(Resources.Subtotal{ .value = std.math.maxInt(u64), .contributors = 3 }, r.cpu);
 }
