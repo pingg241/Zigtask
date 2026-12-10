@@ -73,7 +73,8 @@ jobs:
        github.event.pull_request.head.ref == 'dot/verified-parent-navigation' ||
        github.event.pull_request.head.ref == 'dot/desktop-acceptance-candidate' ||
        github.event.pull_request.head.ref == 'dot/dual-arch-release-contract' ||
-       github.event.pull_request.head.ref == 'dot/verified-desktop-trial'))
+       github.event.pull_request.head.ref == 'dot/verified-desktop-trial' ||
+       github.event.pull_request.head.ref == 'dot/application-workflow-trial'))
     runs-on: windows-11-arm
     timeout-minutes: 25
     steps:
@@ -163,7 +164,8 @@ jobs:
     if: >-
       github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
       (github.event.pull_request.head.ref == 'dot/dual-arch-release-contract' ||
-       github.event.pull_request.head.ref == 'dot/verified-desktop-trial')
+       github.event.pull_request.head.ref == 'dot/verified-desktop-trial' ||
+       github.event.pull_request.head.ref == 'dot/application-workflow-trial')
     needs: [executable, arm64_preview]
     runs-on: ubuntu-latest
     timeout-minutes: 5
