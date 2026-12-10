@@ -13,7 +13,11 @@ pub fn build(b: *std.Build) void {
     const bindings = api.createModule();
     bindings.link_libc = false;
     module.addImport("win_api", bindings);
-    for ([_][]const u8{ "user32", "kernel32", "gdi32", "comctl32", "psapi" }) |lib| module.linkSystemLibrary(lib, .{});
+    // This SDK shim needs C headers, not a C runtime in the executable.
+    const shim = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    shim.addCSourceFile(.{ .file = b.path("src/network.c"), .flags = &.{"-ffreestanding"} });
+    module.addObjectFile(b.addObject(.{ .name = "network", .root_module = shim }).getEmittedBin());
+    for ([_][]const u8{ "user32", "kernel32", "gdi32", "comctl32", "psapi", "iphlpapi", "pdh" }) |lib| module.linkSystemLibrary(lib, .{});
     const exe = b.addExecutable(.{ .name = "Zigtask", .root_module = module, .win32_manifest = b.path("src/Zigtask.manifest") });
     exe.subsystem = .windows;
     b.installArtifact(exe);

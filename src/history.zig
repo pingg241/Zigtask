@@ -5,6 +5,8 @@ pub const length = 60;
 pub const Point = struct {
     cpu: ?u16,
     ram: ?u16,
+    disk: @import("rates.zig").Pair = .{},
+    network: @import("rates.zig").Pair = .{},
 };
 
 pub const History = struct {
