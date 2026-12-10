@@ -39,6 +39,7 @@ const task_launcher = @import("task_launcher.zig");
 const topology = @import("topology.zig");
 const disk_metadata = @import("disk_metadata.zig");
 const gpu_inventory = @import("gpu_inventory.zig");
+const scheduled_startup = @import("scheduled_startup.zig");
 const affinity_dialog = @import("affinity_dialog.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
@@ -46,6 +47,7 @@ const process_tree = @import("process_tree.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const gpu_info_ready = c.WM_APP + 2;
+const startup_scan_ready = c.WM_APP + 3;
 const list_id = 101;
 const search_id = 102;
 const detail_id = 103;
@@ -85,6 +87,7 @@ const affinity_id = 137;
 const device_details_id = 138;
 const app_background_id = 139;
 const gpu_info_id = 140;
+const startup_scan_id = 141;
 const Refresh = menus.Refresh;
 const sample_timer = menus.sample_timer;
 const topmost_id = menus.topmost_id;
@@ -100,6 +103,20 @@ const DeviceReading = union(enum) { disk: ?disk_metadata.Reading, adapter: ?Adap
 const view_prefs = @import("view_prefs.zig");
 const PrefsStore = @import("view_prefs_store.zig").Store;
 const Column = view.Column;
+
+const StartupScan = struct {
+    owner: c.HWND,
+    canceled: scheduled_startup.Cancel = .init(false),
+    completed: std.atomic.Value(bool) = .init(false),
+    table: scheduled_startup.Table = .{},
+    thread: std.Thread = undefined,
+
+    fn execute(self: *StartupScan) void {
+        self.table.collect(768, &self.canceled);
+        self.completed.store(true, .release);
+        _ = c.PostMessageW(self.owner, startup_scan_ready, 0, 0);
+    }
+};
 
 const App = struct {
     window: c.HWND = null,
@@ -161,6 +178,8 @@ const App = struct {
     startup_summary: c.HWND = null,
     startup_filter: c.HWND = null,
     startup_settings: c.HWND = null,
+    startup_scan_button: c.HWND = null,
+    startup_scan: ?*StartupScan = null,
     startup_visible: usize = 0,
     startup_sort: ?inventory_order.StartupSort = null,
     startup_index: [startup_model.Table.limit]u16 = undefined,
@@ -534,7 +553,8 @@ fn layout() void {
     const net_top = y + if (search_inline) @as(i32, 0) else px(23);
     move(app.net_list, gap, net_top, body_width, r.bottom - net_top - gap);
     const startup_top = y + px(24);
-    move(app.startup_filter, gap, y - px(9), body_width - px(177), px(26));
+    move(app.startup_filter, gap, y - px(9), body_width - px(330), px(26));
+    move(app.startup_scan_button, width - px(326), y - px(10), px(144), px(28));
     move(app.startup_settings, width - px(174), y - px(10), px(162), px(28));
     move(app.startup_list, gap, startup_top, body_width, r.bottom - gap - startup_top);
     const gpu_height = @max(0, r.bottom - gap - y);
@@ -562,7 +582,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.device_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.app_background_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary, app.gpu_info_button }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.device_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.startup_scan_button, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.app_background_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary, app.gpu_info_button }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -753,6 +773,7 @@ fn controls() !void {
     app.startup_filter = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, startup_filter_id);
     _ = c.SendMessageW(app.startup_filter, c.EM_LIMITTEXT, 127, 0);
     _ = c.SendMessageW(app.startup_filter, c.EM_SETCUEBANNER, 1, @bitCast(@intFromPtr(w("Filter entry, source or command"))));
+    app.startup_scan_button = try child(w("BUTTON"), w("Boot/logon tasks"), c.WS_TABSTOP, startup_scan_id);
     app.startup_settings = try child(w("BUTTON"), w("Windows Startup settings"), c.WS_TABSTOP, startup_settings_id);
     app.startup_list = try makeList(startup_list_id, .{ "Entry", "Source", "Command / file" }, .{ 190, 180, 415 }, 3);
     app.users_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
@@ -838,6 +859,7 @@ fn switchPage(page: Page) void {
     }
     if (page != .processes and app.session_scope != null) clearSessionScope();
     if (page != .gpu_engines and app.gpu_info_busy) app.gpu_info_discard = true;
+    if (page != .startup) if (app.startup_scan) |scan| scan.canceled.store(true, .release);
     app.page = page;
     app.wants_performance.store(page == .performance, .release);
     app.wants_users.store(page == .users, .release);
@@ -857,7 +879,7 @@ fn switchPage(page: Page) void {
         _ = c.ShowWindow(h, if (page == .devices) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.users_list, app.users_summary }) |h|
         _ = c.ShowWindow(h, if (page == .users) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings }) |h|
+    for ([_]c.HWND{ app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.startup_scan_button }) |h|
         _ = c.ShowWindow(h, if (page == .startup) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.services_list, app.services_summary, app.services_filter }) |h|
         _ = c.ShowWindow(h, if (page == .services) c.SW_SHOWNA else c.SW_HIDE);
@@ -1412,6 +1434,42 @@ fn showServiceRow(entry: *const service_model.Row) void {
     showReadOnlyDetails(w("Service details (read-only)"), dialog);
 }
 
+fn requestStartupScan() void {
+    if (app.page != .startup or app.startup_scan != null) return;
+    const scan = alloc.create(StartupScan) catch return;
+    scan.* = .{ .owner = app.window };
+    scan.thread = std.Thread.spawn(.{}, StartupScan.execute, .{scan}) catch {
+        alloc.destroy(scan);
+        _ = c.SetWindowTextW(app.startup_summary, w("Could not start the read-only Task Scheduler scan."));
+        return;
+    };
+    app.startup_scan = scan;
+    _ = c.EnableWindow(app.startup_scan_button, 0);
+    _ = c.SetWindowTextW(app.startup_summary, w("Reading local boot/logon scheduled tasks..."));
+}
+
+fn finishStartupScan() void {
+    const scan = app.startup_scan orelse return;
+    if (!scan.completed.load(.acquire)) return;
+    // The worker has published its completion message. Joining reads its
+    // result safely and does not put Task Scheduler work on the sampler.
+    scan.thread.join();
+    const report = if (scan.canceled.load(.acquire) or app.page != .startup)
+        null
+    else
+        scan.table.text(alloc) catch null;
+    app.startup_scan = null;
+    alloc.destroy(scan);
+    _ = c.EnableWindow(app.startup_scan_button, 1);
+    if (report) |text| {
+        defer alloc.free(text);
+        if (app.page == .startup) {
+            updateStartup();
+            showReadOnlyDetails(w("Scheduled boot/logon tasks"), text);
+        }
+    }
+}
+
 fn requestStartup() void {
     app.startup_requested.store(true, .release);
     request();
@@ -1432,7 +1490,7 @@ fn updateStartup() void {
     if (app.startup_sort) |sort| inventory_order.startupIndexes(table.items(), app.startup_index[0..app.startup_visible], sort, ordinalOrder);
     updateReadOnlyList(app.startup_list, app.startup_visible);
     var words: [128]u16 = undefined;
-    const message = if (table.queried == 0) w("Reading local startup sources...") else win.decimal("{d} of {d}{s} entries   |   {d} of {d} sources unavailable   |   Read-only", .{
+    const message = if (app.startup_scan != null) w("Reading local boot/logon scheduled tasks...") else if (table.queried == 0) w("Reading local startup sources...") else win.decimal("{d} of {d}{s} entries   |   {d} of {d} sources unavailable   |   Read-only", .{
         app.startup_visible, table.count, if (table.truncated) "+" else "", table.unavailable, table.queried,
     }, &words);
     _ = c.SetWindowTextW(app.startup_summary, message);
@@ -2865,6 +2923,48 @@ fn smokeAdapterDetails(table: *const devices.Table) void {
     } else smokeLog("Windows loopback interface was not available to the address fixture\r\n");
 }
 
+fn smokeScheduledStartup() void {
+    const fixture = alloc.create(scheduled_startup.Table) catch return;
+    defer alloc.destroy(fixture);
+    fixture.* = .{ .count = 1, .partial = true };
+    fixture.rows[0] = .{
+        .triggers = c.ZT_STARTUP_BOOT | c.ZT_STARTUP_LOGON,
+        .enabled_triggers = c.ZT_STARTUP_LOGON,
+        .enabled = 0,
+        .path_truncated = 0,
+        .path = @splat(0),
+    };
+    const label = w("测试任务");
+    @memcpy(fixture.rows[0].path[0..label.len], label);
+    const text = fixture.text(alloc) catch {
+        smokeExpect(false, "scheduled task report could not format");
+        return;
+    };
+    defer alloc.free(text);
+    const rendered = std.mem.indexOf(u16, text, label) != null and
+        std.mem.indexOf(u16, text, w("Disabled task")) != null and
+        std.mem.indexOf(u16, text, w(" | Boot | Logon (enabled trigger)")) != null and
+        std.mem.indexOf(u16, text, w("Partial inventory")) != null;
+    smokeExpect(rendered and c.IsWindowVisible(app.startup_scan_button) != 0, "scheduled task rendering or native button was incomplete");
+    if (rendered) smokeLog("Native scheduled startup report preserved Unicode and task/trigger/partial states\r\n");
+    var cancel: scheduled_startup.Cancel = .init(true);
+    fixture.collect(32, &cancel);
+    const canceled = fixture.count == 0 and fixture.partial;
+    smokeExpect(canceled, "scheduled task scanner did not stop before connecting when canceled");
+    cancel.store(false, .release);
+    // The UI thread already uses an STA for accessibility. Like the actual
+    // button, the native probe must connect from its own fresh MTA thread.
+    const probe = std.Thread.spawn(.{}, scheduled_startup.Table.collect, .{ fixture, @as(u32, 32), &cancel }) catch {
+        smokeExpect(false, "Could not create a Task Scheduler probe thread");
+        return;
+    };
+    probe.join();
+    smokeExpect(fixture.count != null, "Native Task Scheduler read unavailable from the dedicated probe thread");
+    if (fixture.count) |count| {
+        if (count != 0) smokeLog("Native read-only Task Scheduler found eligible local boot/logon tasks\r\n") else smokeLog("Native Task Scheduler read completed; no eligible tasks in the bounded smoke sample\r\n");
+    } else smokeLog("Task Scheduler inventory unavailable on this Windows runner\r\n");
+}
+
 fn smokeGpuInventory() void {
     var fixture: gpu_inventory.Inventory = .{ .count = 1 };
     fixture.rows[0] = .{
@@ -3289,6 +3389,7 @@ fn smokeCheck() void {
     _ = c.SetWindowTextW(app.startup_filter, w(""));
     smokeExpect(app.startup_visible == startup_list.count, "clearing startup filter didn't restore rows");
     smokeLog("Read-only Run, RunOnce and startup folder sources probed; filtered view verified\r\n");
+    smokeScheduledStartup();
     const startup_sort_ok = smokeStartupSorting();
     smokeExpect(startup_sort_ok, "startup sorting did not preserve order, direction arrow or selection");
     if (startup_sort_ok and startup_list.count > 1) smokeLog("Native startup sorting reordered live rows in both directions\r\n");
@@ -3696,6 +3797,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == device_details_id and wp >> 16 == c.BN_CLICKED and app.page == .devices) requestDeviceDetails();
             if (id == users_id and wp >> 16 == c.BN_CLICKED) switchPage(.users);
             if (id == startup_id and wp >> 16 == c.BN_CLICKED) switchPage(.startup);
+            if (id == startup_scan_id and wp >> 16 == c.BN_CLICKED) requestStartupScan();
             if (id == startup_filter_id and wp >> 16 == c.EN_CHANGE and app.startup_list != null) updateStartup();
             if (id == startup_settings_id and wp >> 16 == c.BN_CLICKED and app.page == .startup) {
                 if (c.zt_open_startup_settings(app.window) == 0)
@@ -3732,6 +3834,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         },
         c.WM_NOTIFY => notify(lp),
         gpu_info_ready => finishGpuInfo(),
+        startup_scan_ready => finishStartupScan(),
         ready => {
             if (!app.completed.swap(false, .acquire)) return 0;
             const gpu_info_complete = app.gpu_info_work and app.gpu_info_busy;
@@ -3811,6 +3914,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (app.device_request != null or app.gpu_info_requested) request();
         },
         c.WM_DESTROY => {
+            if (app.startup_scan) |scan| scan.canceled.store(true, .release);
             clearAccessibleControls();
             c.PostQuitMessage(0);
         },
@@ -3954,6 +4058,11 @@ fn run() !void {
     const thread = try std.Thread.spawn(.{}, worker, .{});
     defer {
         app.stopping.store(true, .release);
+        if (app.startup_scan) |scan| {
+            scan.canceled.store(true, .release);
+            scan.thread.join();
+            alloc.destroy(scan);
+        }
         _ = c.SetEvent(app.wake);
         thread.join();
     }

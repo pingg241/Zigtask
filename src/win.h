@@ -44,6 +44,20 @@ typedef struct {
 /* Returns -1 on failure, otherwise the number of adapter descriptions filled. */
 int zt_gpu_adapters(ZtGpuAdapter *out, UINT capacity, int *truncated);
 
+enum { ZT_STARTUP_BOOT = 1, ZT_STARTUP_LOGON = 2 };
+typedef struct {
+    unsigned triggers;
+    unsigned enabled_triggers;
+    int enabled;
+    int path_truncated;
+    WCHAR path[256];
+} ZtStartupTask;
+
+/* Scans visible local tasks only. No task registration, execution or changes. */
+typedef int (*ZtStartupContinue)(void *context);
+int zt_startup_tasks(ZtStartupTask *out, UINT capacity, UINT task_budget, int *partial, void *context, ZtStartupContinue keep_going);
+
+
 /* Registry predefined handles are tagged values rather than aligned pointers. */
 HKEY zt_current_user_key(void);
 LSTATUS zt_open_startup_key(int current_user, int one_time, REGSAM view, HKEY *out);

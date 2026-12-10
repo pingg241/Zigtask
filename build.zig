@@ -22,10 +22,12 @@ pub fn build(b: *std.Build) void {
     const bindings = api.createModule();
     bindings.link_libc = false;
     module.addImport("win_api", bindings);
-    // This SDK shim needs C headers, not a C runtime in the executable.
-    const shim = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
-    shim.addCSourceFile(.{ .file = b.path("src/win_native.c"), .flags = &.{"-ffreestanding"} });
-    module.addObjectFile(b.addObject(.{ .name = "win_native", .root_module = shim }).getEmittedBin());
+    // Each SDK shim needs headers but does not link a C runtime into the EXE.
+    for ([_][]const u8{ "win_native", "startup_tasks" }) |name| {
+        const shim = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        shim.addCSourceFile(.{ .file = b.path(b.fmt("src/{s}.c", .{name})), .flags = &.{"-ffreestanding"} });
+        module.addObjectFile(b.addObject(.{ .name = name, .root_module = shim }).getEmittedBin());
+    }
     for ([_][]const u8{ "user32", "kernel32", "gdi32", "comctl32", "psapi", "iphlpapi", "pdh", "wtsapi32", "advapi32", "shell32", "ole32", "dwmapi", "ws2_32", "rstrtmgr", "comdlg32", "api-ms-win-core-realtime-l1-1-1" }) |lib| module.linkSystemLibrary(lib, .{});
     const version_text = std.mem.trim(u8, @embedFile("VERSION"), " \t\r\n");
     const version = std.SemanticVersion.parse(version_text) catch @panic("VERSION must contain major.minor.patch");
