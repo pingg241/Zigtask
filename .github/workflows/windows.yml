@@ -50,7 +50,7 @@ jobs:
           if-no-files-found: error
 
   arm64_preview:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'dot/arm64-build' || github.event.pull_request.head.ref == 'dot/next-preview' || github.event.pull_request.head.ref == 'dot/process-details-extra' || github.event.pull_request.head.ref == 'dot/desktop-preview' || github.event.pull_request.head.ref == 'dot/review-desktop' || github.event.pull_request.head.ref == 'dot/view-runtime-preview' || github.event.pull_request.head.ref == 'dot/desktop-details-preview' || github.event.pull_request.head.ref == 'dot/process-package-identity' || github.event.pull_request.head.ref == 'dot/diagnostics-performance-preview' || github.event.pull_request.head.ref == 'dot/cpu-topology' || github.event.pull_request.head.ref == 'dot/device-and-app-preview' || github.event.pull_request.head.ref == 'dot/native-column-picker' || github.event.pull_request.head.ref == 'dot/gpu-adapter-inventory')
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'dot/arm64-build' || github.event.pull_request.head.ref == 'dot/next-preview' || github.event.pull_request.head.ref == 'dot/process-details-extra' || github.event.pull_request.head.ref == 'dot/desktop-preview' || github.event.pull_request.head.ref == 'dot/review-desktop' || github.event.pull_request.head.ref == 'dot/view-runtime-preview' || github.event.pull_request.head.ref == 'dot/desktop-details-preview' || github.event.pull_request.head.ref == 'dot/process-package-identity' || github.event.pull_request.head.ref == 'dot/diagnostics-performance-preview' || github.event.pull_request.head.ref == 'dot/cpu-topology' || github.event.pull_request.head.ref == 'dot/device-and-app-preview' || github.event.pull_request.head.ref == 'dot/native-column-picker' || github.event.pull_request.head.ref == 'dot/gpu-adapter-inventory' || github.event.pull_request.head.ref == 'dot/optional-process-io-rates')
     runs-on: windows-11-arm
     timeout-minutes: 25
     steps:
@@ -107,8 +107,15 @@ jobs:
       - name: Exercise process-cost collector without running a comparison
         if: ${{ !cancelled() && matrix.suite == 'history' }}
         run: ./ci/benchmark.ps1
-      - name: Start only the disposable local service fixture
-        if: ${{ !cancelled() && matrix.suite == 'history' }}
+      # Read-only UI milestones still run packaged menu checks. Run the
+      # isolated SCM mutation fixture for its own milestones and main CI.
+      - name: Start and stop only the disposable local service fixture
+        if: >-
+          ${{ !cancelled() && matrix.suite == 'history' &&
+              (github.event_name != 'pull_request' ||
+               github.head_ref == 'dot/guarded-service-start' ||
+               github.head_ref == 'dot/guarded-service-stop' ||
+               startsWith(github.head_ref, 'dot/service-controls-')) }}
         run: ./ci/service-start.ps1
 
   release_contract:
