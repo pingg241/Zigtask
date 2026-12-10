@@ -38,7 +38,7 @@ zig build -Doptimize=ReleaseSmall
 
 里程碑完成后统一运行 `./ci/suite.ps1 model`、`./ci/suite.ps1 view`、`./ci/suite.ps1 history` 及 `./ci/smoke.ps1`。各组按测试名称隔离执行并汇总失败。冒烟测试从实际 EXE 打开窗口，等待两次采样并检查自身的身份、CPU、工作集、路径、搜索、列表行数和性能页实际绘制，并检查磁盘速率及网卡枚举。标准 Windows Server runner 的结果和桌面 Windows 10/11 的人工验收单独记录。
 
-更改 `VERSION` 时需添加对应的 `docs/releases/v版本号.md`。合并至 `main` 后，GitHub Actions 在所有独立 Windows 测试和压缩包内 EXE 的冒烟测试通过时自动检查并发布新版本。已发布版本不覆盖；PR 仅产出预览包，不发布。若发版中途留下草稿，检查草稿与资产后再重试，不得改动已有 tag。
+`VERSION` 同时用于 ZIP 文件名和 Windows EXE 文件属性。更改它时需添加对应的 `docs/releases/v版本号.md`。合并至 `main` 后，GitHub Actions 在所有独立 Windows 测试和压缩包内 EXE 的冒烟测试通过时自动检查并发布新版本。已发布版本不覆盖；PR 仅产出预览包，不发布。若发版中途留下草稿，检查草稿与资产后再重试，不得改动已有 tag。
 
 ## 实现
 

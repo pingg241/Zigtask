@@ -32,6 +32,9 @@ jobs:
       - name: Run the executable extracted from the release ZIP
         if: ${{ !cancelled() }}
         run: ./ci/smoke.ps1 dist/smoke/Zigtask.exe
+      - name: Verify Windows file version in the extracted package
+        if: ${{ !cancelled() }}
+        run: ./ci/version-check.ps1
       - name: Check the raw x64 executable size budget
         if: ${{ !cancelled() }}
         run: |
@@ -71,6 +74,9 @@ jobs:
       - name: Run the portable ARM64 executable
         if: ${{ !cancelled() }}
         run: ./ci/smoke.ps1 dist/smoke/Zigtask.exe
+      - name: Verify Windows file version in the extracted package
+        if: ${{ !cancelled() }}
+        run: ./ci/version-check.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: Zigtask-windows-arm64-${{ github.sha }}
