@@ -69,6 +69,16 @@ pub const Table = struct {
         return self.rows[0..self.count];
     }
 
+    pub fn processAt(self: *const Table, index: usize, grouped: bool) ?Identity {
+        const source = if (grouped) blk: {
+            if (!self.grouped or index >= self.group_count) return null;
+            const entry = &self.groups[index];
+            if (entry.processes != 1) return null;
+            break :blk entry.first;
+        } else index;
+        return if (source < self.count) self.rows[source].identity else null;
+    }
+
     pub fn contains(self: *const Table, id: Identity) bool {
         for (self.items()) |*row| if (id.same(row.identity)) return true;
         return false;
@@ -257,6 +267,10 @@ test "verified app groups merge exact identities only and preserve incomplete to
     try std.testing.expectEqual(@as(usize, 2), table.groups[0].windows);
     try std.testing.expectEqual(@as(?u16, 450), table.groups[0].cpu);
     try std.testing.expectEqual(@as(?u64, null), table.groups[0].memory);
+    try std.testing.expectEqual(@as(?Identity, null), table.processAt(0, true));
+    try std.testing.expectEqual(@as(?Identity, .{ .pid = 3, .born = 3 }), table.processAt(1, true));
+    try std.testing.expectEqual(@as(?Identity, .{ .pid = 1, .born = 1 }), table.processAt(0, false));
+    try std.testing.expectEqual(@as(?Identity, null), table.processAt(table.group_count, true));
     try std.testing.expectEqual(@as(usize, 1), table.groups[1].processes);
 }
 
