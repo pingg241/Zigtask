@@ -698,7 +698,7 @@ fn controls() !void {
     app.users_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB", "Private commit MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130, 145 }, 4);
     app.device_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
-    app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send", "Active %", "Avg response ms" }, .{ 220, 88, 120, 116, 87, 128 }, 2);
+    app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send", "Active %", "Avg response ms", "Link RX / TX" }, .{ 208, 75, 107, 107, 75, 112, 178 }, 2);
     app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
     app.disk_details_button = try child(w("BUTTON"), w("Disk info"), c.WS_TABSTOP, disk_details_id);
     app.device_graph = try child(graph_class, w("Selected device throughput history"), 0, 0);
@@ -1366,6 +1366,12 @@ fn deviceCell(row: *const devices.Row, column: i32, text: []u16) []const u16 {
         2, 3 => win.decimal("{s}", .{rates.format(if (column == 2) row.speed.first else row.speed.second, &buf)}, text),
         4 => if (row.active_tenths) |v| win.decimal("{d}.{d}", .{ v / 10, v % 10 }, text) else w("--"),
         5 => if (row.response_us) |us| win.decimal("{d}.{d:0>3}", .{ us / 1000, us % 1000 }, text) else w("--"),
+        6 => if (row.link.first != null or row.link.second != null) blk: {
+            var tx: [32]u8 = undefined;
+            break :blk win.decimal("{s} / {s}", .{
+                devices.formatLink(row.link.first, &buf), devices.formatLink(row.link.second, &tx),
+            }, text);
+        } else w("--"),
         else => w(""),
     };
 }
@@ -2815,6 +2821,16 @@ fn smokeCheck() void {
     }
     if (disk_activity and disk_latency) smokeLog("Live per-disk active time and average response sampled\r\n") else smokeLog("Disk activity or latency unavailable on this runner\r\n");
     if (io.adapters) |n| smokeExpect(table.truncated or net_rows == n, "adapter count disagrees with the device snapshot");
+    var sample_link = devices.Row.init(.network, 1, w("Fixture"), .{});
+    sample_link.link = .{ .first = 2_500_000_000, .second = 800_000_000 };
+    var link_caption: [64]u16 = undefined;
+    smokeExpect(std.mem.eql(u16, deviceCell(&sample_link, 6, &link_caption), w("2.5 Gb/s / 800.0 Mb/s")), "network link speeds lost RX/TX or bit units");
+    var live_link = false;
+    for (table.items()) |*device| {
+        if (device.kind != .network or (device.link.first == null and device.link.second == null)) continue;
+        live_link = live_link or std.mem.indexOf(u16, deviceCell(device, 6, &link_caption), w("b/s")) != null;
+    }
+    if (live_link) smokeLog("Native physical adapter link rates surfaced independently from throughput\r\n") else smokeLog("No physical adapter link speeds reported; link formatting checked on fixture\r\n");
     smokeExpect(c.SendMessageW(app.device_list, c.LVM_GETITEMCOUNT, 0, 0) == table.count, "device list count");
     if (table.count > 0) {
         var name_buf: [129]u16 = std.mem.zeroes([129]u16);

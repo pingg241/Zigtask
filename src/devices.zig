@@ -8,6 +8,7 @@ pub const Row = struct {
     id: u64,
     label: [128:0]u16 = std.mem.zeroes([128:0]u16),
     speed: rates.Pair,
+    link: rates.Pair = .{},
     active_tenths: ?u16 = null,
     response_us: ?u64 = null,
 
@@ -159,4 +160,26 @@ test "disk activity and transfer latency don't overwrite throughput or network r
     try std.testing.expect(activeTenths(100.01) == null);
     try std.testing.expect(responseMicros(std.math.inf(f64)) == null);
     try std.testing.expect(responseMicros(0x1p64) == null);
+}
+
+pub fn linkBits(raw: u64) ?u64 {
+    return if (raw == 0 or raw == std.math.maxInt(u64)) null else raw;
+}
+
+pub fn formatLink(bits: ?u64, out: []u8) []const u8 {
+    const value = bits orelse return "--";
+    const names = [_][]const u8{ "b/s", "kb/s", "Mb/s", "Gb/s", "Tb/s", "Pb/s", "Eb/s" };
+    var unit: usize = 0;
+    var divisor: u64 = 1;
+    while (unit + 1 < names.len and value / divisor >= 1000) : (unit += 1) divisor *= 1000;
+    const tenth = (@as(u128, value % divisor) * 10) / divisor;
+    return std.fmt.bufPrint(out, "{d}.{d} {s}", .{ value / divisor, tenth, names[unit] }) catch "?";
+}
+
+test "link rates use decimal bits and preserve missing values" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("2.5 Gb/s", formatLink(linkBits(2_500_000_000), &buf));
+    try std.testing.expectEqualStrings("54.0 Mb/s", formatLink(linkBits(54_000_000), &buf));
+    try std.testing.expectEqualStrings("--", formatLink(linkBits(0), &buf));
+    try std.testing.expectEqualStrings("--", formatLink(linkBits(std.math.maxInt(u64)), &buf));
 }
