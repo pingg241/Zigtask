@@ -2,8 +2,7 @@ const std = @import("std");
 const win = @import("win.zig");
 const c = win.c;
 const w = win.wide;
-const shape = @typeInfo(@import("view.zig").Column).@"enum";
-const columns = shape.field_names.len;
+const Column = @import("view.zig").Column;
 
 pub const sample_timer = 1;
 pub const topmost_id = 220;
@@ -52,7 +51,7 @@ pub fn command(id: usize) ?Command {
     if (id == topmost_id) return .topmost;
     if (id == pause_minimized_id) return .pause_minimized;
     if (id == remember_view_id) return .remember_view;
-    if (id >= column_command + 2 and id < column_command + columns)
+    if (id >= column_command + Column.fixed_count and id < column_command + Column.count)
         return .{ .column = id - column_command };
     if (id >= @backingInt(Refresh.high) and id <= @backingInt(Refresh.paused))
         return .{ .refresh = @fromBackingInt(@intCast(id)) };
@@ -82,8 +81,9 @@ pub fn attach(window: c.HWND) !Handles {
         c.AppendMenuW(display, c.MF_STRING, pause_minimized_id, w("Pause refresh when &minimized")) == 0 or
         c.AppendMenuW(display, c.MF_STRING, remember_view_id, w("&Remember view settings")) == 0 or
         c.AppendMenuW(display, c.MF_SEPARATOR, 0, null) == 0) return error.ViewMenu;
-    inline for (.{ "CPU column", "Working set column", "Threads column", "Private commit column" }, 2..) |title, index| {
-        if (c.AppendMenuW(display, c.MF_STRING | c.MF_CHECKED, column_command + index, w(title)) == 0)
+    inline for (Column.fixed_count..Column.count) |index| {
+        const title = Column.titles[index] ++ " column";
+        if (c.AppendMenuW(display, c.MF_STRING, column_command + index, w(title)) == 0)
             return error.ViewMenu;
     }
     if (c.SetMenu(window, bar) == 0) return error.RefreshMenu;

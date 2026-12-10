@@ -86,16 +86,12 @@ const Page = enum { processes, performance, devices, users, startup, services, a
 const graph_class = w("ZigtaskPerformance");
 const view_prefs = @import("view_prefs.zig");
 const PrefsStore = @import("view_prefs_store.zig").Store;
-const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
-comptime {
-    if (process_column_count != 6) @compileError("Update view preferences column mapping");
-}
-const process_widths = [process_column_count]i32{ 220, 78, 82, 145, 84, 155 };
+const Column = view.Column;
 
 const App = struct {
     window: c.HWND = null,
     window_menus: menus.Handles = .{},
-    process_column_widths: [process_column_count]i32 = process_widths,
+    process_column_widths: [Column.count]i32 = Column.widths,
     refresh_mode: Refresh = .normal,
     pause_minimized: bool = false,
     last_running_speed: view_prefs.Speed = .normal,
@@ -487,7 +483,7 @@ fn updateDisplayMenu() void {
     _ = c.CheckMenuItem(app.window_menus.view, topmost_id, if (isTopmost()) c.MF_CHECKED else c.MF_UNCHECKED);
     _ = c.CheckMenuItem(app.window_menus.view, menus.pause_minimized_id, if (app.pause_minimized) c.MF_CHECKED else c.MF_UNCHECKED);
     _ = c.CheckMenuItem(app.window_menus.view, menus.remember_view_id, if (app.remember_view) c.MF_CHECKED else c.MF_UNCHECKED);
-    for (2..process_column_count) |i|
+    for (Column.fixed_count..Column.count) |i|
         _ = c.CheckMenuItem(app.window_menus.view, @intCast(column_command + i), if (columnWidth(i) > 0) c.MF_CHECKED else c.MF_UNCHECKED);
 }
 
@@ -496,7 +492,7 @@ fn toggleAlwaysOnTop() void {
 }
 
 fn toggleProcessColumn(index: usize) void {
-    if (index < 2 or index >= process_column_count or app.list == null) return;
+    if (index < Column.fixed_count or index >= Column.count or app.list == null) return;
     const before = columnWidth(index);
     const hide = before > 0;
     const width = if (hide) @as(i32, 0) else px(app.process_column_widths[index]);
@@ -506,15 +502,16 @@ fn toggleProcessColumn(index: usize) void {
         if (@backingInt(app.sort.column) == index) {
             app.sort = .{};
             refreshView();
+            updateProcessSortMarker();
         }
     }
     updateDisplayMenu();
 }
 
 fn viewPreferences() view_prefs.Preferences {
-    var hidden: u4 = 0;
-    for (2..process_column_count) |i| {
-        if (columnWidth(i) == 0) hidden |= @as(u4, 1) << @as(u2, @intCast(i - 2));
+    var hidden: Column.Hidden = 0;
+    for (Column.fixed_count..Column.count) |i| {
+        if (columnWidth(i) == 0) hidden |= @as(Column, @fromBackingInt(@intCast(i))).bit();
     }
     return .{
         .topmost = isTopmost(),
@@ -524,14 +521,18 @@ fn viewPreferences() view_prefs.Preferences {
     };
 }
 
+fn applyProcessColumnVisibility(hidden: Column.Hidden) void {
+    for (Column.fixed_count..Column.count) |i| {
+        const bit = @as(Column, @fromBackingInt(@intCast(i))).bit();
+        const width = if (hidden & bit != 0) 0 else px(app.process_column_widths[i]);
+        _ = c.SendMessageW(app.list, c.LVM_SETCOLUMNWIDTH, i, width);
+    }
+}
+
 fn restoreView(prefs: view_prefs.Preferences) Refresh {
     _ = c.zt_set_topmost(app.window, @intFromBool(prefs.topmost));
     app.pause_minimized = prefs.pause_minimized;
-    for (2..process_column_count) |i| {
-        const bit = @as(u4, 1) << @as(u2, @intCast(i - 2));
-        const width = if (prefs.hidden_columns & bit != 0) 0 else px(app.process_column_widths[i]);
-        _ = c.SendMessageW(app.list, c.LVM_SETCOLUMNWIDTH, i, width);
-    }
+    applyProcessColumnVisibility(prefs.hidden_columns);
     return switch (prefs.speed) {
         .high => .high,
         .normal => .normal,
@@ -660,7 +661,9 @@ fn controls() !void {
     if (app.allow_end_task) app.end_task = try child(w("BUTTON"), w("End task"), c.WS_TABSTOP, end_id);
     if (app.allow_priority) app.priority = try child(w("BUTTON"), w("Priority"), c.WS_TABSTOP, priority_id);
     if (app.allow_eco) app.eco = try child(w("BUTTON"), w("EcoQoS"), c.WS_TABSTOP, eco_id);
-    app.list = try makeList(list_id, .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)" }, process_widths, 1);
+    app.list = try makeList(list_id, Column.titles, Column.widths, 1);
+    applyProcessColumnVisibility(Column.default_hidden);
+    updateProcessSortMarker();
     fonts();
     layout();
     switchPage(.processes);
@@ -1298,6 +1301,7 @@ fn less(_: void, lhs: u16, rhs: u16) bool {
         },
         .pid => std.math.order(p, q),
         .threads => std.math.order(a.threads, b.threads),
+        .parent_pid => std.math.order(a.parent, b.parent),
         .memory => return view.metricLess(app.sort, workingSet(a), workingSet(b), p, q),
         .private_commit => return view.metricLess(app.sort, privateCommit(a), privateCommit(b), p, q),
         .cpu => return view.metricLess(app.sort, a.cpu, b.cpu, p, q),
@@ -1317,6 +1321,7 @@ fn treeEnabled() bool {
 
 fn clearSessionScope() void {
     app.session_scope = null;
+    updateProcessSortMarker();
     app.wants_scoped_sessions.store(false, .release);
     _ = c.EnableWindow(app.tree_toggle, 1);
     refreshView();
@@ -1327,6 +1332,7 @@ fn showSessionProcesses(expected: session_model.Identity) bool {
     const live = sessions.liveIdentity(expected.id) orelse return false;
     if (!expected.same(live)) return false;
     app.session_scope = .{ .expected = expected };
+    updateProcessSortMarker();
     app.wants_scoped_sessions.store(true, .release);
     switchPage(.processes);
     _ = c.EnableWindow(app.tree_toggle, 0);
@@ -1366,6 +1372,7 @@ fn matchesProcess(row: *const sampler.Row, query: []const u16) bool {
 fn updateTreeMode() void {
     app.show_tree = c.SendMessageW(app.tree_toggle, c.BM_GETCHECK, 0, 0) == c.BST_CHECKED;
     refreshView();
+    updateProcessSortMarker();
 }
 
 fn rebuild(keep: ?model.Identity) void {
@@ -1425,6 +1432,7 @@ fn sameOrder(old: *const sampler.Snapshot, new: *const sampler.Snapshot) bool {
             .private_commit => privateCommit(a) != privateCommit(b),
             .cpu => a.cpu != b.cpu,
             .threads => a.threads != b.threads,
+            .parent_pid => a.parent != b.parent,
         };
         if (changed) return false;
     }
@@ -1461,14 +1469,15 @@ fn cellMib(value: ?u64, buf: []u16) []const u16 {
 }
 
 fn cell(row: *const sampler.Row, column: i32, buf: []u16) []const u16 {
-    return switch (column) {
-        0 => name(row),
-        1 => win.decimal("{d}", .{row.counters.id.pid}, buf),
-        2 => if (row.cpu) |v| win.decimal("{d}.{d}", .{ v / 10, v % 10 }, buf) else w("—"),
-        3 => cellMib(workingSet(row), buf),
-        4 => win.decimal("{d}", .{row.threads}, buf),
-        5 => cellMib(privateCommit(row), buf),
-        else => w(""),
+    if (column < 0 or column >= Column.count) return w("");
+    return switch (@as(Column, @fromBackingInt(@intCast(column)))) {
+        .name => name(row),
+        .pid => win.decimal("{d}", .{row.counters.id.pid}, buf),
+        .cpu => if (row.cpu) |v| win.decimal("{d}.{d}", .{ v / 10, v % 10 }, buf) else w("—"),
+        .memory => cellMib(workingSet(row), buf),
+        .threads => win.decimal("{d}", .{row.threads}, buf),
+        .private_commit => cellMib(privateCommit(row), buf),
+        .parent_pid => win.decimal("{d}", .{row.parent}, buf),
     };
 }
 
@@ -2082,6 +2091,26 @@ fn smokeArrow(list: c.HWND, column: usize, descending: bool) bool {
     return (item.fmt & (c.HDF_SORTUP | c.HDF_SORTDOWN)) == expected;
 }
 
+fn smokeParentColumn() bool {
+    const index = @backingInt(Column.parent_pid);
+    if (columnWidth(index) != 0 or app.order.items.len == 0) return false;
+    smokePage(column_command + index, null);
+    if (columnWidth(index) <= 0 or viewPreferences().hidden_columns & Column.parent_pid.bit() != 0) return false;
+    const rows = snapshot().rows.items;
+    const own = snapshot().lookup(c.GetCurrentProcessId()) orelse return false;
+    const own_index = processIndex(own.counters.id) orelse return false;
+    setInventorySelection(app.list, app.order.items.len, own_index);
+    for ([_]bool{ false, true }) |descending| {
+        smokeHeaderClick(app.list, list_id, index);
+        if (!smokeArrow(app.list, index, descending) or !std.meta.eql((selected() orelse return false).counters.id, own.counters.id)) return false;
+        for (app.order.items[0 .. app.order.items.len - 1], app.order.items[1..]) |a, b| {
+            if (if (descending) rows[a].parent < rows[b].parent else rows[a].parent > rows[b].parent) return false;
+        }
+    }
+    smokePage(column_command + index, null);
+    return columnWidth(index) == 0 and app.sort.column == .name and smokeArrow(app.list, @backingInt(Column.name), false);
+}
+
 fn smokeStartupSorting() bool {
     const entries = app.startup_rows[app.front].items();
     const column = @backingInt(inventory_order.StartupColumn.name);
@@ -2175,7 +2204,8 @@ fn smokeServiceToProcess(self: model.Identity, rows: []const service_model.Row) 
 fn smokeSavedViewIn(key: c.HKEY) bool {
     const original = viewPreferences();
     const store = PrefsStore{ .root = key, .subkey = null };
-    const cpu = @backingInt(view.Column.cpu);
+    const cpu = @backingInt(Column.cpu);
+    const parent = @backingInt(Column.parent_pid);
     app.prefs_store = store;
     defer {
         app.prefs_store = null;
@@ -2189,13 +2219,15 @@ fn smokeSavedViewIn(key: c.HKEY) bool {
     smokePage(topmost_id, null);
     smokePage(menus.pause_minimized_id, null);
     smokePage(column_command + cpu, null);
+    smokePage(column_command + parent, null);
     smokePage(@backingInt(Refresh.low), null);
     smokePage(@backingInt(Refresh.paused), null);
     const saved = store.load() orelse return false;
-    if (!saved.topmost or !saved.pause_minimized or saved.hidden_columns != 1 or saved.speed != .low) return false;
+    const expected = original.hidden_columns ^ (Column.cpu.bit() | Column.parent_pid.bit());
+    if (!saved.topmost or !saved.pause_minimized or saved.hidden_columns != expected or saved.speed != .low) return false;
     _ = setRefresh(restoreView(original));
     if (!setRefresh(restoreView(saved)) or app.timer_period != 4000 or !isTopmost() or
-        columnWidth(cpu) != 0 or !app.pause_minimized) return false;
+        columnWidth(cpu) != 0 or columnWidth(parent) <= 0 or !app.pause_minimized) return false;
     smokePage(menus.remember_view_id, null);
     return !app.remember_view and store.load() == null and isTopmost() and columnWidth(cpu) == 0;
 }
@@ -2262,6 +2294,9 @@ fn smokeCheck() void {
     smokeExpect(cpu_width > 0 and columnWidth(cpu_index) == 0, "View did not hide the process CPU column");
     smokePage(column_command + cpu_index, null);
     smokeExpect(columnWidth(cpu_index) > 0, "View did not restore the process CPU column");
+    const parent_column = smokeParentColumn();
+    smokeExpect(parent_column, "Native process parent column visibility, order or sort marker failed");
+    if (parent_column) smokeLog("Native optional parent PID column sorted sampled rows in both directions\r\n");
     if (app.passed) smokeLog("Native always-on-top and process column controls checked\r\n");
     smokePage(@backingInt(Refresh.low), null);
     smokeExpect(app.refresh_mode == .low, "low update rate not selected");
@@ -2686,6 +2721,10 @@ fn sortMarker(list: c.HWND, selected_column: ?usize, descending: bool) void {
     }
 }
 
+fn updateProcessSortMarker() void {
+    sortMarker(app.list, if (treeEnabled()) null else @backingInt(app.sort.column), app.sort.descending);
+}
+
 fn sortServicesColumn(column: i32) void {
     if (column < 0 or column >= @typeInfo(inventory_order.ServiceColumn).@"enum".field_names.len) return;
     const keep = serviceSelectionKey();
@@ -2789,9 +2828,12 @@ fn notify(lp: c.LPARAM) void {
             if (startup_entry) return sortStartupColumn(info.iSubItem);
             if (service) return sortServicesColumn(info.iSubItem);
             if (device or users or application or net or file or core or gpu or gpu_memory or treeEnabled()) return;
-            if (info.iSubItem >= 0 and info.iSubItem < process_column_count) {
-                app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
+            if (info.iSubItem >= 0 and info.iSubItem < Column.count) {
+                const i: usize = @intCast(info.iSubItem);
+                if (columnWidth(i) == 0) return;
+                app.sort.click(@fromBackingInt(@intCast(i)));
                 refreshView();
+                updateProcessSortMarker();
             }
         },
         c.ZT_DOUBLECLICK => {
