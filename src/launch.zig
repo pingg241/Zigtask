@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Mode = enum { normal, smoke, disposable_child, allow_end_task, allow_priority, allow_eco, argument_probe };
+pub const Mode = enum { normal, smoke, disposable_child, allow_end_task, allow_priority, allow_eco, argument_probe, benchmark_idle };
 
 pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     // Zig's native wWinMain entry receives the full Windows command line.
@@ -9,7 +9,7 @@ pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     if (!args.skip()) return .normal;
     const flag = args.next() orelse return .normal;
     // Iterator memory is only useful until the iterator advances.
-    const selected: Mode = if (std.mem.eql(u8, flag, "--smoke")) .smoke else if (std.mem.eql(u8, flag, "--disposable-child")) .disposable_child else if (std.mem.eql(u8, flag, "--allow-end-task")) .allow_end_task else if (std.mem.eql(u8, flag, "--allow-priority")) .allow_priority else if (std.mem.eql(u8, flag, "--allow-eco-qos")) .allow_eco else if (std.mem.eql(u8, flag, "--argument-probe")) .argument_probe else .normal;
+    const selected: Mode = if (std.mem.eql(u8, flag, "--smoke")) .smoke else if (std.mem.eql(u8, flag, "--disposable-child")) .disposable_child else if (std.mem.eql(u8, flag, "--allow-end-task")) .allow_end_task else if (std.mem.eql(u8, flag, "--allow-priority")) .allow_priority else if (std.mem.eql(u8, flag, "--allow-eco-qos")) .allow_eco else if (std.mem.eql(u8, flag, "--argument-probe")) .argument_probe else if (std.mem.eql(u8, flag, "--benchmark-idle")) .benchmark_idle else .normal;
     return if (args.skip()) .normal else selected;
 }
 
@@ -54,4 +54,10 @@ test "the owned argument probe is a distinct single argument mode" {
     const w = std.unicode.utf8ToUtf16LeStringLiteral;
     try std.testing.expectEqual(Mode.argument_probe, try mode(std.testing.allocator, w("Zigtask.exe --argument-probe")));
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --argument-probe extra")));
+}
+
+test "idle workload mode requires an exact opt-in and is never smoke" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expectEqual(Mode.benchmark_idle, try mode(std.testing.allocator, w("Zigtask.exe --benchmark-idle")));
+    try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --benchmark-idle --smoke")));
 }
