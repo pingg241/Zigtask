@@ -8,9 +8,12 @@ param(
     [switch] $RecordImageSha,
     [switch] $ProcessSet,
     [switch] $RequireForeground,
+    [switch] $RequireSameElevation,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $ExpectedImageSha,
     [ValidateRange(1, 2147483647)] [int[]] $AdditionalPid = @()
 )
 $ErrorActionPreference = 'Stop'
+if ($ExpectedImageSha -and !$RecordImageSha) { throw '-ExpectedImageSha requires -RecordImageSha.' }
 if (!$ProcessSet -and $AdditionalPid.Count -ne 0) { throw '-AdditionalPid requires -ProcessSet.' }
 $targetIds = @($TargetPid) + @($AdditionalPid)
 if ($targetIds.Count -gt 16 -or @($targetIds | Sort-Object -Unique).Count -ne $targetIds.Count) {
@@ -23,8 +26,15 @@ if ((Test-Path -LiteralPath $csv) -or (Test-Path -LiteralPath $metadata)) {
 }
 
 $windowBaseline = $null
-if ($RequireForeground) {
+if ($RequireForeground -or $RequireSameElevation) {
     . (Join-Path $PSScriptRoot 'WindowEvidence.ps1')
+}
+$observerElevation = $null
+if ($RequireSameElevation) {
+    $observerElevation = [ZigtaskBenchmark.TokenProbe]::ReadElevation($PID)
+    if ($observerElevation -lt 0) { throw 'Observer token elevation could not be read.' }
+}
+if ($RequireForeground) {
     Write-Host 'Switch to the target window within 15 seconds and leave it in front.'
     for ($attempt = 0; $attempt -le 75; $attempt++) {
         $windowBaseline = [ZigtaskBenchmark.WindowProbe]::ReadForeground($TargetPid)
@@ -41,6 +51,15 @@ function Assert-ForegroundWindow {
         $current.Width -ne $windowBaseline.Width -or $current.Height -ne $windowBaseline.Height -or
         $current.Dpi -ne $windowBaseline.Dpi) {
         throw 'The target lost focus, replaced its window or changed client size or reported DPI.'
+    }
+}
+
+function Assert-Elevation {
+    if (!$RequireSameElevation) { return }
+    foreach ($id in $targetIds) {
+        if ([ZigtaskBenchmark.TokenProbe]::ReadElevation($id) -ne $observerElevation) {
+            throw 'A selected process has different or unverified token elevation.'
+        }
     }
 }
 
@@ -92,8 +111,12 @@ function ImageIdentity([int] $id, [long] $expectedStart) {
     } finally { $p.Dispose() }
 }
 
+Assert-Elevation
 $initial = Observe
 $imageSha = if ($RecordImageSha) { ImageIdentity $TargetPid ($initial.born[$TargetPid]) } else { $null }
+if ($ExpectedImageSha -and $imageSha -ine $ExpectedImageSha) {
+    throw 'The selected root executable does not match its expected SHA-256.'
+}
 $helperShaById = @{}
 if ($RecordImageSha) {
     foreach ($id in $AdditionalPid) { $helperShaById[$id] = ImageIdentity $id ($initial.born[$id]) }
@@ -138,6 +161,7 @@ for ($deadline = $IntervalMs; $deadline -le $limit; ) {
     $deadline = [Math]::Max($deadline + $IntervalMs, ([Math]::Floor($now / $IntervalMs) + 1) * $IntervalMs)
 }
 $sampleEnded = [DateTime]::UtcNow
+Assert-Elevation
 if ($RecordImageSha) {
     if ((ImageIdentity $TargetPid ($initial.born[$TargetPid])) -ne $imageSha) { throw 'The root executable changed during sampling.' }
     foreach ($id in $AdditionalPid) {
@@ -169,6 +193,7 @@ if ($observations.Count -lt 2) { throw 'Need two or more samples. Increase the d
         [ordered]@{ mode = 'foreground-at-samples'; client_width = $windowBaseline.Width
             client_height = $windowBaseline.Height; dpi = $windowBaseline.Dpi }
     } else { $null }
+    token_elevated = if ($RequireSameElevation) { $observerElevation -eq 1 } else { $null }
     helper_count = $AdditionalPid.Count
     helper_image_sha256 = $helperSha
 } | ConvertTo-Json | Set-Content -LiteralPath $metadata -Encoding UTF8

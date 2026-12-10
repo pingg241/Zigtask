@@ -85,3 +85,40 @@ windows. One unavailable program does not skip the others. The resulting JSON
 and individual captures are diagnostic only: they do not verify matching
 views, foreground behavior, elevation, physical hardware, or any performance
 ranking. Do not feed the single hosted sequence into the formal report.
+
+## Guided root-only desktop study
+
+Use PowerShell 7 and Python on the **same interactive Windows desktop**.
+Prepare the same application page, refresh rate, power state, and window
+dimensions in all three tools. The launcher does not launch applications,
+alter settings, switch focus or elevate. Supply the PID of the program you
+have prepared, and switch to its window when prompted.
+
+```powershell
+$zt = (Get-FileHash -LiteralPath .\Zigtask.exe -Algorithm SHA256).Hash
+$tm = (Get-FileHash -LiteralPath "$env:SystemRoot\System32\taskmgr.exe" -Algorithm SHA256).Hash
+python tools/benchmark/capture_desktop_study.py .\captures init --scenario "Processes, 1 Hz, foreground, same power plan" --zigtask-sha $zt --taskmgr-sha $tm
+python tools/benchmark/capture_desktop_study.py .\captures status
+python tools/benchmark/capture_desktop_study.py .\captures capture 1 zigtask 1234
+```
+
+Replace 1234 with the actual PID. Follow the printed order for each trial.
+The default Argus fingerprint is the official v0.8.0 **x64 portable**
+executable. The collector validates the pinned image identity, observes
+matching token elevation with its own shell, and rejects observed focus loss
+or geometry changes; it neither changes permissions nor examines token
+identity or privileges beyond elevation. Stop or close each app yourself
+before preparing the next. Failed captures do not overwrite successes or
+prevent later captures. If a run was skipped out of order, leave that round
+incomplete and use a fresh trial number. The report verifier accepts at
+least five complete, correctly rotated and nonoverlapping trials whose
+actual order and observed conditions agree.
+
+```powershell
+python tools/benchmark/capture_desktop_study.py .\captures report --confirm-settings
+```
+
+Only pass `--confirm-settings` after checking the matched settings yourself.
+The resulting `comparison.json` covers root process cost only. It does not
+measure input latency or prove matching pages, workloads, GPUs or all helper
+process costs.

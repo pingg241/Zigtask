@@ -165,6 +165,20 @@ class CompareTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid client size"):
             compare(self.manifest, self.root, diagnostic=True)
 
+    def test_token_elevation_evidence_is_typed_consistent_and_never_assumed(self):
+        for path in self.root.glob("*.meta.json"):
+            value = json.loads(path.read_text(encoding="utf-8"))
+            value["token_elevated"] = False
+            path.write_text(json.dumps(value), encoding="utf-8")
+        self.assertIs(compare(self.manifest, self.root, diagnostic=True)["token_elevated"], False)
+        path = self.root / "argus-4.meta.json"
+        value = json.loads(path.read_text(encoding="utf-8"))
+        for flag, message in [(True, "elevation differs"), (0, "elevation differs"), (None, "cannot mix")]:
+            value["token_elevated"] = flag
+            path.write_text(json.dumps(value), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, message):
+                compare(self.manifest, self.root, diagnostic=True)
+
     def test_refuses_reused_run(self):
         self.manifest["trials"][4]["runs"] = self.manifest["trials"][0]["runs"]
         with self.assertRaisesRegex(ValueError, "unique CSV"):
