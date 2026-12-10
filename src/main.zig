@@ -27,6 +27,7 @@ const endpoints = @import("endpoints.zig");
 const file_usage_model = @import("file_usage_model.zig");
 const file_usage = @import("file_usage.zig");
 const task_launcher = @import("task_launcher.zig");
+const process_tree = @import("process_tree.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const list_id = 101;
@@ -53,6 +54,7 @@ const file_list_id = 120;
 const file_edit_id = 121;
 const file_inspect_id = 122;
 const run_task_id = 123;
+const tree_id = 124;
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage };
 const graph_class = w("ZigtaskPerformance");
 const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
@@ -65,6 +67,12 @@ const App = struct {
     summary: c.HWND = null,
     run_task: c.HWND = null,
     detail: c.HWND = null,
+    tree_toggle: c.HWND = null,
+    show_tree: bool = false,
+    tree_nodes: [sampler.limit]process_tree.Node = undefined,
+    tree_enabled_rows: [sampler.limit]bool = undefined,
+    tree_depth: [sampler.limit]u16 = undefined,
+    tree: process_tree.Tree(sampler.limit) = .{},
     end_task: c.HWND = null,
     allow_end_task: bool = false,
     processes_tab: c.HWND = null,
@@ -274,7 +282,8 @@ fn layout() void {
     const shift = navigation.bodyShift();
     const extra: i32 = if (app.allow_end_task) 104 else 0;
     move(app.label, gap, px(86) + shift, px(54), px(24));
-    move(app.edit, px(68), px(81) + shift, width - px(188 + extra), px(28));
+    move(app.edit, px(68), px(81) + shift, width - px(266 + extra), px(28));
+    move(app.tree_toggle, width - px(183 + extra), px(80) + shift, px(68), px(30));
     move(app.detail, width - px(108 + extra), px(80) + shift, px(96), px(30));
     move(app.end_task, width - px(108), px(80) + shift, px(96), px(30));
 
@@ -304,7 +313,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.end_task, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -349,6 +358,7 @@ fn controls() !void {
     app.edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, search_id);
     _ = c.SendMessageW(app.edit, c.EM_LIMITTEXT, 255, 0);
     app.detail = try child(w("BUTTON"), w("Details"), c.WS_TABSTOP, detail_id);
+    app.tree_toggle = try child(w("BUTTON"), w("Tree"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, tree_id);
     if (app.allow_end_task) app.end_task = try child(w("BUTTON"), w("End task"), c.WS_TABSTOP, end_id);
     app.list = try makeList(list_id, .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)" }, .{ 220, 78, 82, 145, 84, 155 }, 1);
     fonts();
@@ -372,7 +382,7 @@ fn switchPage(page: Page) void {
     app.services_active.store(page == .services, .release);
     app.wants_apps.store(page == .applications, .release);
     app.wants_net.store(page == .endpoints, .release);
-    for ([_]c.HWND{ app.label, app.edit, app.list, app.detail }) |h|
+    for ([_]c.HWND{ app.label, app.edit, app.list, app.detail, app.tree_toggle }) |h|
         _ = c.ShowWindow(h, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.system, app.graph }) |h|
         _ = c.ShowWindow(h, if (page == .performance) c.SW_SHOWNA else c.SW_HIDE);
@@ -573,6 +583,33 @@ fn containsOrdinal(text: []const u16, query: []const u16) bool {
     return text.len > 0 and c.FindStringOrdinal(c.FIND_FROMSTART, text.ptr, @intCast(text.len), query.ptr, @intCast(query.len), 1) >= 0;
 }
 
+fn showServiceDetails() void {
+    const selected_index = c.SendMessageW(app.services_list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED);
+    if (selected_index < 0 or selected_index >= app.service_visible) return;
+    const entry = &app.service_rows[app.front].rows[app.service_index[@intCast(selected_index)]];
+    if (!entry.key_complete) return;
+    const info = services.queryDetails(entry.key.get()) orelse {
+        _ = c.MessageBoxW(app.window, w("Service configuration is unavailable to this account."), w("Service details"), c.MB_OK);
+        return;
+    };
+    const mode = switch (info.mode) {
+        .boot => w("Boot"),
+        .system => w("System"),
+        .automatic => w("Automatic"),
+        .delayed => w("Automatic (delayed)"),
+        .manual => w("Manual"),
+        .disabled => w("Disabled"),
+        .unknown => w("--"),
+    };
+    const dialog = std.mem.concatWithSentinel(alloc, u16, &.{
+        entry.display.get(),    w("\r\nService: "), entry.key.get(),                     w("\r\nStart type: "), mode,
+        w("\r\nLog on as: "),   info.account.get(), w("\r\n\r\nConfigured command\r\n"), info.image.get(),      w("\r\n\r\nDescription\r\n"),
+        info.description.get(),
+    }, 0) catch return;
+    defer alloc.free(dialog);
+    _ = c.MessageBoxW(app.window, dialog.ptr, w("Service details (read-only)"), c.MB_OK | c.MB_ICONINFORMATION);
+}
+
 fn serviceCell(row: *const service_model.Row, column: i32, buf: []u16) []const u16 {
     return switch (column) {
         0 => row.key.get(),
@@ -737,17 +774,40 @@ fn selected() ?*const sampler.Row {
     return &snapshot().rows.items[app.order.items[@intCast(idx)]];
 }
 
+fn matchesProcess(row: *const sampler.Row, query: []const u16) bool {
+    return query.len == 0 or view.pidMatches(row.counters.id.pid, query) or
+        c.FindStringOrdinal(c.FIND_FROMSTART, &row.name, @intCast(name(row).len), query.ptr, @intCast(query.len), 1) >= 0;
+}
+
+fn updateTreeMode() void {
+    app.show_tree = c.SendMessageW(app.tree_toggle, c.BM_GETCHECK, 0, 0) == c.BST_CHECKED;
+    refreshView();
+}
+
 fn rebuild(keep: ?model.Identity) void {
-    var query: [256]u16 = undefined;
-    const n: usize = @intCast(c.GetWindowTextW(app.edit, &query, query.len));
+    var buf: [256]u16 = undefined;
+    const n: usize = @intCast(c.GetWindowTextW(app.edit, &buf, buf.len));
+    const query = buf[0..n];
+    const rows = snapshot().rows.items;
     app.order.clearRetainingCapacity();
     // The row index buffer is reserved before the worker starts.
-    for (snapshot().rows.items, 0..) |*row, i| {
-        if (n == 0 or view.pidMatches(row.counters.id.pid, query[0..n]) or
-            c.FindStringOrdinal(c.FIND_FROMSTART, &row.name, @intCast(name(row).len), &query, @intCast(n), 1) >= 0)
-            app.order.appendAssumeCapacity(@intCast(i));
+    if (app.show_tree) {
+        for (rows, 0..) |*row, i| {
+            app.tree_nodes[i] = .{ .pid = row.counters.id.pid, .parent = row.parent, .born = row.counters.id.born };
+            app.tree_enabled_rows[i] = matchesProcess(row, query);
+        }
+        const layout_rows = app.tree.build(app.tree_nodes[0..rows.len]);
+        if (n > 0) app.tree.keepAncestors(app.tree_enabled_rows[0..rows.len]);
+        for (layout_rows) |place| {
+            app.tree_depth[place.index] = place.depth;
+            if (app.tree_enabled_rows[place.index]) app.order.appendAssumeCapacity(place.index);
+        }
+    } else {
+        for (rows, 0..) |*row, i| {
+            if (matchesProcess(row, query)) app.order.appendAssumeCapacity(@intCast(i));
+        }
+        std.sort.pdq(u16, app.order.items, {}, less);
     }
-    std.sort.pdq(u16, app.order.items, {}, less);
     var state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED | c.LVIS_FOCUSED };
     _ = c.SendMessageW(app.list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
     _ = c.SendMessageW(app.list, c.LVM_SETITEMCOUNT, app.order.items.len, c.LVSICF_NOSCROLL);
@@ -768,6 +828,10 @@ fn sameOrder(old: *const sampler.Snapshot, new: *const sampler.Snapshot) bool {
     if (old.rows.items.len != new.rows.items.len) return false;
     for (old.rows.items, new.rows.items) |*a, *b| {
         if (!std.meta.eql(a.counters.id, b.counters.id) or !std.mem.eql(u16, name(a), name(b))) return false;
+        if (app.show_tree) {
+            if (a.parent != b.parent) return false;
+            continue;
+        }
         const changed = switch (app.sort.column) {
             .name, .pid => false,
             .memory => workingSet(a) != workingSet(b),
@@ -778,6 +842,17 @@ fn sameOrder(old: *const sampler.Snapshot, new: *const sampler.Snapshot) bool {
         if (changed) return false;
     }
     return true;
+}
+
+fn treeName(row: *const sampler.Row, depth: u16, buf: []u16) []const u16 {
+    if (depth == 0) return name(row);
+    const lead: usize = @min(@as(usize, depth), 12) * 2;
+    @memset(buf[0..lead], 0x2007); // Figure space survives list text layout.
+    buf[lead] = 0x2514;
+    buf[lead + 1] = ' ';
+    const text = name(row);
+    @memcpy(buf[lead + 2 ..][0..text.len], text);
+    return buf[0 .. lead + 2 + text.len];
 }
 
 fn refreshView() void {
@@ -1155,6 +1230,17 @@ fn smokeCheck() void {
         _ = c.SetWindowTextW(app.services_filter, w(""));
         smokeExpect(app.service_visible == service_rows.count, "service filter clear did not restore rows");
         smokeLog("Live read-only services and filtering checked\r\n");
+        var checked_service = false;
+        for (service_rows.items()[0..@min(service_rows.count, 16)]) |*svc| {
+            if (!svc.key_complete) continue;
+            if (services.queryDetails(svc.key.get())) |config| {
+                smokeExpect(config.mode != .unknown and config.image.get().len > 0, "service configuration missing start type or command");
+                checked_service = true;
+                smokeLog("Read-only service configuration checked\r\n");
+                break;
+            }
+        }
+        smokeExpect(checked_service, "no accessible configurations in the service probe");
     }
     smokePage(apps_id, app.apps_tab);
     const application_rows = &app.app_rows[app.front];
@@ -1185,6 +1271,12 @@ fn smokeCheck() void {
     smokePage(processes_id, app.processes_tab);
     smokeExpect(app.page == .processes and c.IsWindowVisible(app.list) != 0 and c.IsWindowVisible(app.graph) == 0, "switch back to processes");
 
+    _ = c.SendMessageW(app.tree_toggle, c.BM_SETCHECK, c.BST_CHECKED, 0);
+    smokePage(tree_id, app.tree_toggle);
+    smokeExpect(app.show_tree and app.order.items.len == snapshot().rows.items.len, "tree view lost unfiltered process rows");
+    _ = c.SendMessageW(app.tree_toggle, c.BM_SETCHECK, c.BST_UNCHECKED, 0);
+    smokePage(tree_id, app.tree_toggle);
+    smokeExpect(!app.show_tree, "process list did not leave tree mode");
     smokeNavigation();
     smokeEndTask();
     if (app.passed) smokeLog("PASS: live processes, performance, devices, local sessions, startup inventory, services, application groups, local endpoints and file usage\r\n");
@@ -1206,7 +1298,7 @@ fn notify(lp: c.LPARAM) void {
             const info: *c.NMLVDISPINFOW = @ptrFromInt(@intFromPtr(header));
             const item = &info.item;
             if ((item.mask & c.LVIF_TEXT) == 0 or item.cchTextMax <= 0 or item.pszText == null or item.iItem < 0) return;
-            var buf: [64]u16 = undefined;
+            var buf: [290]u16 = undefined;
             const i: usize = @intCast(item.iItem);
             const str = if (device) blk: {
                 const table = app.device_rows[app.front].items();
@@ -1239,21 +1331,24 @@ fn notify(lp: c.LPARAM) void {
                 break :blk userCell(&user_rows[i], item.iSubItem, &buf);
             } else blk: {
                 if (i >= app.order.items.len) return;
-                break :blk cell(&snapshot().rows.items[app.order.items[i]], item.iSubItem, &buf);
+                const index = app.order.items[i];
+                const process = &snapshot().rows.items[index];
+                if (app.show_tree and item.iSubItem == 0) break :blk treeName(process, app.tree_depth[index], &buf);
+                break :blk cell(process, item.iSubItem, &buf);
             };
             const n = @min(str.len, @as(usize, @intCast(item.cchTextMax - 1)));
             @memcpy(item.pszText[0..n], str[0..n]);
             item.pszText[n] = 0;
         },
         c.ZT_COLUMN => {
-            if (device or users or startup_entry or service or application or net or file) return;
+            if (device or users or startup_entry or service or application or net or file or app.show_tree) return;
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
             if (info.iSubItem >= 0 and info.iSubItem < process_column_count) {
                 app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
                 refreshView();
             }
         },
-        c.ZT_DOUBLECLICK => if (!device and !users and !startup_entry and !service and !application and !net and !file) showDetails(),
+        c.ZT_DOUBLECLICK => if (service) showServiceDetails() else if (!device and !users and !startup_entry and !application and !net and !file) showDetails(),
         else => {},
     }
 }
@@ -1280,6 +1375,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             const id = wp & 0xffff;
             if (id == search_id and wp >> 16 == c.EN_CHANGE and app.list != null) refreshView();
             if (id == detail_id and wp >> 16 == c.BN_CLICKED) showDetails();
+            if (id == tree_id and wp >> 16 == c.BN_CLICKED) updateTreeMode();
             if (id == end_id and wp >> 16 == c.BN_CLICKED) confirmEndTask();
             if (id == run_task_id and wp >> 16 == c.BN_CLICKED) runNewTask();
             if (id == processes_id and wp >> 16 == c.BN_CLICKED) switchPage(.processes);

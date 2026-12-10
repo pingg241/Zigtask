@@ -76,3 +76,42 @@ fn state(raw: u32) model.State {
         else => .unknown,
     };
 }
+
+pub fn queryDetails(key: [:0]const u16) ?model.Details {
+    if (key.len == 0 or key.len > 256) return null;
+    const mgr = c.OpenSCManagerW(null, null, c.SC_MANAGER_CONNECT) orelse return null;
+    defer _ = c.CloseServiceHandle(mgr);
+    const service = c.OpenServiceW(mgr, key.ptr, c.SERVICE_QUERY_CONFIG) orelse return null;
+    defer _ = c.CloseServiceHandle(service);
+
+    const Config = c.QUERY_SERVICE_CONFIGW;
+    var buf: [8192]u8 align(@alignOf(Config)) = undefined;
+    var needed: u32 = 0;
+    const config: *Config = @ptrCast(&buf);
+    if (c.QueryServiceConfigW(service, config, buf.len, &needed) == 0) return null;
+    var details: model.Details = .{};
+    details.mode = switch (config.dwStartType) {
+        c.SERVICE_BOOT_START => .boot,
+        c.SERVICE_SYSTEM_START => .system,
+        c.SERVICE_AUTO_START => .automatic,
+        c.SERVICE_DEMAND_START => .manual,
+        c.SERVICE_DISABLED => .disabled,
+        else => .unknown,
+    };
+    if (boundedText(&buf, config.lpBinaryPathName)) |s| details.image.set(s);
+    if (boundedText(&buf, config.lpServiceStartName)) |s| details.account.set(s);
+
+    if (details.mode == .automatic) {
+        var option: c.SERVICE_DELAYED_AUTO_START_INFO = undefined;
+        if (c.QueryServiceConfig2W(service, c.SERVICE_CONFIG_DELAYED_AUTO_START_INFO, @ptrCast(&option), @sizeOf(@TypeOf(option)), &needed) != 0 and option.fDelayedAutostart != 0) {
+            details.mode = .delayed;
+        }
+    }
+    const Description = c.SERVICE_DESCRIPTIONW;
+    var desc: [8192]u8 align(@alignOf(Description)) = undefined;
+    if (c.QueryServiceConfig2W(service, c.SERVICE_CONFIG_DESCRIPTION, &desc, desc.len, &needed) != 0) {
+        const info: *const Description = @ptrCast(&desc);
+        if (boundedText(&desc, info.lpDescription)) |s| details.description.set(s);
+    }
+    return details;
+}
