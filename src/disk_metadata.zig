@@ -1,7 +1,65 @@
 const win = @import("win.zig");
 const c = win.c;
 
-pub const Reading = struct { bytes: u64, sector_bytes: u32 };
+pub const Reading = struct {
+    bytes: u64,
+    sector_bytes: u32,
+    bus: ?c.STORAGE_BUS_TYPE = null,
+    seek: ?bool = null,
+};
+
+pub fn busLabel(kind: ?c.STORAGE_BUS_TYPE) []const u8 {
+    return switch (kind orelse return "unavailable") {
+        c.BusTypeUnknown => "unknown",
+        c.BusTypeScsi => "SCSI",
+        c.BusTypeAta => "ATA",
+        c.BusTypeUsb => "USB",
+        c.BusTypeRAID => "RAID",
+        c.BusTypeSas => "SAS",
+        c.BusTypeSata => "SATA",
+        c.BusTypeSd => "SD",
+        c.BusTypeMmc => "MMC",
+        c.BusTypeVirtual, c.BusTypeFileBackedVirtual => "virtual",
+        c.BusTypeSpaces => "Storage Spaces",
+        c.BusTypeNvme => "NVMe",
+        else => "other",
+    };
+}
+
+fn storageProperty(
+    handle: c.HANDLE,
+    property: c.STORAGE_PROPERTY_ID,
+    output: []u8,
+) ?usize {
+    var request: c.STORAGE_PROPERTY_QUERY = .{ .PropertyId = property, .QueryType = c.PropertyStandardQuery };
+    var written: c.DWORD = 0;
+    if (c.DeviceIoControl(handle, c.IOCTL_STORAGE_QUERY_PROPERTY, &request, @sizeOf(@TypeOf(request)), output.ptr, @intCast(output.len), &written, null) == 0 or
+        written < @sizeOf(c.STORAGE_DESCRIPTOR_HEADER) or written > output.len) return null;
+    return written;
+}
+
+fn busType(handle: c.HANDLE) ?c.STORAGE_BUS_TYPE {
+    const Descriptor = c.STORAGE_DEVICE_DESCRIPTOR;
+    var output: [1024]u8 align(@alignOf(Descriptor)) = undefined;
+    const written = storageProperty(handle, c.StorageDeviceProperty, &output) orelse return null;
+    const prefix = @offsetOf(Descriptor, "BusType") + @sizeOf(c.STORAGE_BUS_TYPE);
+    if (written < prefix) return null;
+    const descriptor: *const Descriptor = @ptrCast(&output);
+    if (descriptor.Version < prefix or descriptor.Size < prefix or descriptor.Size > written) return null;
+    // The descriptor can carry serial and vendor strings. Do not read them.
+    return descriptor.BusType;
+}
+
+fn seekPenalty(handle: c.HANDLE) ?bool {
+    const Descriptor = c.DEVICE_SEEK_PENALTY_DESCRIPTOR;
+    var output: [64]u8 align(@alignOf(Descriptor)) = undefined;
+    const written = storageProperty(handle, c.StorageDeviceSeekPenaltyProperty, &output) orelse return null;
+    const prefix = @offsetOf(Descriptor, "IncursSeekPenalty") + @sizeOf(c.BOOLEAN);
+    if (written < prefix) return null;
+    const descriptor: *const Descriptor = @ptrCast(&output);
+    if (descriptor.Version < prefix or descriptor.Size < prefix or descriptor.Size > written or descriptor.IncursSeekPenalty > 1) return null;
+    return descriptor.IncursSeekPenalty != 0;
+}
 
 pub fn query(number: u32) ?Reading {
     var path: [48]u16 = undefined;
@@ -18,7 +76,12 @@ pub fn query(number: u32) ?Reading {
     if (written < prefix or written > data.len) return null;
     const info: *const c.DISK_GEOMETRY_EX = @ptrCast(&data);
     if (info.DiskSize.QuadPart <= 0 or info.Geometry.BytesPerSector == 0) return null;
-    return .{ .bytes = @intCast(info.DiskSize.QuadPart), .sector_bytes = info.Geometry.BytesPerSector };
+    return .{
+        .bytes = @intCast(info.DiskSize.QuadPart),
+        .sector_bytes = info.Geometry.BytesPerSector,
+        .bus = busType(handle),
+        .seek = seekPenalty(handle),
+    };
 }
 
 const drive_letters = @import("drive_letters.zig");

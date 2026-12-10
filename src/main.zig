@@ -1101,10 +1101,10 @@ fn updateReadOnlyList(list: c.HWND, count: usize) void {
 fn smokeMountedDrives() void {
     var caption: [180]u16 = undefined;
     const formatted = diskDetailsText(14, .{
-        .geometry = .{ .bytes = 2 * (1 << 30) + (1 << 29), .sector_bytes = 4096 },
+        .geometry = .{ .bytes = 2 * (1 << 30) + (1 << 29), .sector_bytes = 4096, .bus = c.BusTypeNvme, .seek = false },
         .letters = .{ .matched = 4, .complete = true },
     }, &caption);
-    smokeExpect(std.mem.eql(u16, formatted, w("Disk 14: 2.5 GiB  |  4096 B/sector  |  Drives: C:")), "disk metadata or mounted-letter caption was incorrect");
+    smokeExpect(std.mem.eql(u16, formatted, w("Disk 14: 2.5 GiB  |  4096 B/sector  |  Drives: C:  |  Bus: NVMe  |  Seek penalty: no")), "disk metadata or mounted-letter caption was incorrect");
     if (disk_metadata.systemMountProof()) |same| {
         smokeExpect(same, "native system mount did not map to the reported disk extent");
         if (same) smokeLog("Native system drive letter matched a real mounted volume disk extent\r\n");
@@ -1116,8 +1116,9 @@ fn diskDetailsText(number: u32, reading: disk_metadata.Details, out: []u16) [:0]
     var drives: [80]u8 = undefined;
     const letters = reading.letters.fmt(&drives);
     const info = reading.geometry orelse return win.decimal("Disk {d}: size unavailable  |  Drives: {s}", .{ number, letters }, out);
-    return win.decimal("Disk {d}: {d}.{d} GiB  |  {d} B/sector  |  Drives: {s}", .{
-        number, info.bytes / gib, info.bytes % gib * 10 / gib, info.sector_bytes, letters,
+    return win.decimal("Disk {d}: {d}.{d} GiB  |  {d} B/sector  |  Drives: {s}  |  Bus: {s}  |  Seek penalty: {s}", .{
+        number,                           info.bytes / gib,                                               info.bytes % gib * 10 / gib, info.sector_bytes, letters,
+        disk_metadata.busLabel(info.bus), if (info.seek) |v| (if (v) "yes" else "no") else "unavailable",
     }, out);
 }
 
@@ -4292,6 +4293,10 @@ fn smokeCheck() void {
         if (reading) |result| {
             smokeExpect(result.bytes >= result.sector_bytes, "native physical disk size is smaller than its sector");
             smokeLog("Native read-only physical disk capacity and sector size checked\r\n");
+            if (result.bus != null or result.seek != null)
+                smokeLog("Native storage bus or seek penalty descriptor returned by Windows\r\n")
+            else
+                smokeLog("Storage bus and seek hints unavailable on this native disk; label formatting still checked\r\n");
         } else smokeLog("Physical disk metadata unavailable to hosted account; fixture formatting checked\r\n");
         break;
     }
