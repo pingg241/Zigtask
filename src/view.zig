@@ -54,15 +54,19 @@ pub fn cpuDuration(ticks_100ns: u64) struct { hours: u64, minutes: u8, seconds: 
     };
 }
 
-pub fn pidMatches(pid: u32, term: []const u16) bool {
-    if (term.len == 0) return true;
+pub fn parsePid(term: []const u16) ?u32 {
+    if (term.len == 0) return null;
     var num: u32 = 0;
     for (term) |ch| {
-        if (ch < '0' or ch > '9') return false;
-        num = std.math.mul(u32, num, 10) catch return false;
-        num = std.math.add(u32, num, ch - '0') catch return false;
+        if (ch < '0' or ch > '9') return null;
+        num = std.math.mul(u32, num, 10) catch return null;
+        num = std.math.add(u32, num, ch - '0') catch return null;
     }
-    return num == pid;
+    return num;
+}
+
+pub fn pidMatches(pid: u32, term: []const u16) bool {
+    return term.len == 0 or parsePid(term) == pid;
 }
 
 test "numeric sort puts missing last both ways and uses deterministic ties" {
