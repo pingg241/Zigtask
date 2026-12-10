@@ -2952,7 +2952,14 @@ fn smokeScheduledStartup() void {
     const canceled = fixture.count == 0 and fixture.partial;
     smokeExpect(canceled, "scheduled task scanner did not stop before connecting when canceled");
     cancel.store(false, .release);
-    fixture.collect(32, &cancel);
+    // The UI thread already uses an STA for accessibility. Like the actual
+    // button, the native probe must connect from its own fresh MTA thread.
+    const probe = std.Thread.spawn(.{}, scheduled_startup.Table.collect, .{ fixture, @as(u32, 32), &cancel }) catch {
+        smokeExpect(false, "Could not create a Task Scheduler probe thread");
+        return;
+    };
+    probe.join();
+    smokeExpect(fixture.count != null, "Native Task Scheduler read unavailable from the dedicated probe thread");
     if (fixture.count) |count| {
         if (count != 0) smokeLog("Native read-only Task Scheduler found eligible local boot/logon tasks\r\n") else smokeLog("Native Task Scheduler read completed; no eligible tasks in the bounded smoke sample\r\n");
     } else smokeLog("Task Scheduler inventory unavailable on this Windows runner\r\n");
