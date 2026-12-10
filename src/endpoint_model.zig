@@ -53,22 +53,37 @@ pub const Filter = union(enum) {
     all,
     invalid,
     pid_exact: u32,
+    port_exact: u16,
 
     pub fn fromText(text: []const u16) Filter {
         if (text.len == 0) return .all;
-        return if (@import("view.zig").parsePid(text)) |pid| .{ .pid_exact = pid } else .invalid;
+        const parse = @import("view.zig").parsePid;
+        if (text.len >= 5 and (text[0] == 'p' or text[0] == 'P') and
+            (text[1] == 'o' or text[1] == 'O') and (text[2] == 'r' or text[2] == 'R') and
+            (text[3] == 't' or text[3] == 'T') and text[4] == ':')
+        {
+            const number = parse(text[5..]) orelse return .invalid;
+            return if (std.math.cast(u16, number)) |port| .{ .port_exact = port } else .invalid;
+        }
+        return if (parse(text)) |pid| .{ .pid_exact = pid } else .invalid;
     }
 
     pub fn match(self: Filter, table: *const Table, indices: *[Table.limit]u16) usize {
         return switch (self) {
             .all => table.count,
             .invalid => 0,
-            .pid_exact => |pid| blk: {
+            .pid_exact, .port_exact => blk: {
                 var displayed: usize = 0;
-                for (table.peek(), 0..) |row, i| if (row.pid == pid) {
+                for (table.peek(), 0..) |row, i| {
+                    const matched = switch (self) {
+                        .pid_exact => |pid| row.pid == pid,
+                        .port_exact => |port| row.local.port == port or if (row.remote) |remote| remote.port == port else false,
+                        else => unreachable,
+                    };
+                    if (!matched) continue;
                     indices[displayed] = @intCast(i);
                     displayed += 1;
-                };
+                }
                 break :blk displayed;
             },
         };
@@ -140,4 +155,22 @@ test "endpoint PID filter preserves table order and rejects invalid input" {
     const all = Filter.fromText(w(""));
     try std.testing.expectEqual(@as(usize, 4), all.match(&table, &indices));
     try std.testing.expectEqual(@as(?usize, 2), all.index(&indices, table.count, 2));
+}
+
+test "exact endpoint ports include local and known remote ports without PID collisions" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    const addr: Address = .{ .v4 = .{ 127, 0, 0, 1 } };
+    var table: Table = .{};
+    try std.testing.expect(table.append(.{ .protocol = .tcp4, .pid = 300, .local = .{ .addr = addr, .port = 443 } }));
+    const v6_loopback: Address = .{ .v6 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } };
+    try std.testing.expect(table.append(.{ .protocol = .tcp6, .pid = 301, .local = .{ .addr = v6_loopback, .port = 12345 }, .remote = .{ .addr = v6_loopback, .port = 443 } }));
+    try std.testing.expect(table.append(.{ .protocol = .udp4, .pid = 443, .local = .{ .addr = addr, .port = 1443 } }));
+    var indices: [Table.limit]u16 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), Filter.fromText(w("PoRt:443")).match(&table, &indices));
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1 }, indices[0..2]);
+    try std.testing.expectEqual(@as(usize, 1), Filter.fromText(w("443")).match(&table, &indices));
+    try std.testing.expectEqual(@as(u16, 2), indices[0]);
+    try std.testing.expectEqual(Filter.invalid, Filter.fromText(w("port:")));
+    try std.testing.expectEqual(Filter.invalid, Filter.fromText(w("port:65536")));
+    try std.testing.expectEqual(Filter.invalid, Filter.fromText(w("port:443 ")));
 }

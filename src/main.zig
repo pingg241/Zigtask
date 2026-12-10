@@ -872,9 +872,10 @@ fn controls() !void {
     app.apps_tab = try child(w("BUTTON"), w("Applications"), c.WS_TABSTOP, apps_id);
     app.net_tab = try child(w("BUTTON"), w("Endpoints"), c.WS_TABSTOP, net_id);
     app.net_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
-    app.net_pid_label = try child(w("STATIC"), w("PID"), 0, 0);
+    app.net_pid_label = try child(w("STATIC"), w("Filter"), 0, 0);
     app.net_pid_edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.WS_TABSTOP | c.ES_AUTOHSCROLL, net_pid_id);
-    _ = c.SendMessageW(app.net_pid_edit, c.EM_LIMITTEXT, 11, 0);
+    _ = c.SendMessageW(app.net_pid_edit, c.EM_LIMITTEXT, 64, 0);
+    _ = c.SendMessageW(app.net_pid_edit, c.EM_SETCUEBANNER, 0, @bitCast(@intFromPtr(w("PID or port:443"))));
     app.net_list = try makeList(net_list_id, .{ "Protocol", "Local", "Remote", "State", "PID" }, .{ 80, 265, 265, 105, 75 }, 4);
     app.file_tab = try child(w("BUTTON"), w("File usage"), c.WS_TABSTOP, file_id);
     app.cores_tab = try child(w("BUTTON"), w("Logical CPU"), c.WS_TABSTOP, cores_id);
@@ -944,7 +945,7 @@ fn accessibleLabels() [9]AccessibleLabel {
         .{ .window = app.edit, .caption = w("Filter processes by name or PID") },
         .{ .window = app.services_filter, .caption = w("Filter Windows services") },
         .{ .window = app.startup_filter, .caption = w("Filter startup entries, sources or commands") },
-        .{ .window = app.net_pid_edit, .caption = w("Filter local endpoints by exact PID") },
+        .{ .window = app.net_pid_edit, .caption = w("Filter local endpoints by exact PID or port") },
         .{ .window = app.file_edit, .caption = w("Absolute path to a local file") },
         .{ .window = app.list, .caption = w("Process list") },
         .{ .window = app.services_list, .caption = w("Windows services list") },
@@ -1370,9 +1371,14 @@ fn fileCell(row: *const file_usage_model.Row, column: i32, buf: []u16) []const u
 
 fn updateEndpointFilter() void {
     app.net_target = .manual;
-    var query: [12]u16 = undefined;
-    const n: usize = @intCast(c.GetWindowTextW(app.net_pid_edit, &query, query.len));
-    app.net_filter = endpoint_model.Filter.fromText(query[0..n]);
+    var query: [24]u16 = undefined;
+    const length: usize = @intCast(c.GetWindowTextLengthW(app.net_pid_edit));
+    app.net_filter = if (length >= query.len)
+        .invalid
+    else blk: {
+        const n: usize = @intCast(c.GetWindowTextW(app.net_pid_edit, &query, query.len));
+        break :blk endpoint_model.Filter.fromText(query[0..n]);
+    };
     updateEndpoints();
 }
 
@@ -1388,7 +1394,7 @@ fn updateEndpoints() void {
     else if (waiting)
         w("Waiting for an endpoint sample taken after this process started.")
     else if (app.net_filter == .invalid)
-        w("Enter an exact numeric PID, or clear the filter.")
+        w("Enter an exact PID or port:443; Esc clears.")
     else if (table.queried == 0)
         w("Reading local endpoint tables...")
     else
@@ -2857,6 +2863,26 @@ fn smokeEndpointPidFilter(table: *const endpoint_model.Table) bool {
     };
     if (expect_count != app.net_visible) return false;
     _ = c.SetWindowTextW(app.net_pid_edit, w("4294967296"));
+    if (app.net_filter != .invalid or app.net_visible != 0) return false;
+    const esc: c.MSG = .{ .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE };
+    return shortcut(&esc) and app.net_filter == .all and app.net_visible == table.count;
+}
+
+fn smokeEndpointPortFilter(table: *const endpoint_model.Table) bool {
+    const rows = table.peek();
+    if (rows.len == 0) return false;
+    const port = rows[0].local.port;
+    var text: [24]u16 = undefined;
+    _ = c.SetWindowTextW(app.net_pid_edit, win.decimal("port:{d}", .{port}, &text));
+    if (app.net_filter != .port_exact or app.net_filter.port_exact != port or app.net_visible == 0) return false;
+    var expected: usize = 0;
+    for (rows, 0..) |row, index| {
+        if (row.local.port != port and (if (row.remote) |remote| remote.port != port else true)) continue;
+        if (app.net_filter.index(&app.net_indices, app.net_visible, expected) != index) return false;
+        expected += 1;
+    }
+    if (expected != app.net_visible) return false;
+    _ = c.SetWindowTextW(app.net_pid_edit, w("port:65536"));
     if (app.net_filter != .invalid or app.net_visible != 0) return false;
     const esc: c.MSG = .{ .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE };
     return shortcut(&esc) and app.net_filter == .all and app.net_visible == table.count;
@@ -4387,6 +4413,9 @@ fn smokeCheck() void {
     const filtered_endpoints = smokeEndpointPidFilter(net);
     smokeExpect(filtered_endpoints, "native endpoint PID field did not retain exact matches or clear on Escape");
     if (filtered_endpoints) smokeLog("Native endpoint PID filter matched exact live rows and cleared on Escape\r\n");
+    const port_filter = smokeEndpointPortFilter(&app.net_rows[app.front]);
+    smokeExpect(port_filter, "endpoint port filter did not match live local or remote ports");
+    if (port_filter) smokeLog("Native endpoint port filter matched exact real ports and rejected overflow\r\n");
     if (row) |self| {
         const followed = smokeEndpointNavigation(self.counters.id);
         smokeExpect(followed, "process endpoint navigation did not open the filter or reject stale identity");
