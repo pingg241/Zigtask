@@ -9,14 +9,14 @@ pub const Table = struct {
     count: ?usize = null,
     partial: bool = false,
 
-    pub fn collect(self: *Table, budget: u32, cancel: *Cancel) void {
+    pub fn collect(self: *Table, budget: u32, cancel: *const Cancel) void {
         var partial: c_int = 0;
         const count = c.zt_startup_tasks(&self.rows, self.rows.len, budget, &partial, cancel, keepGoing);
         self.count = if (count < 0 or count > self.rows.len) null else @intCast(count);
         self.partial = partial != 0;
     }
 
-    fn keepGoing(context: ?*anyopaque) callconv(.c) c_int {
+    fn keepGoing(context: ?*const anyopaque) callconv(.c) c_int {
         const ptr: *const Cancel = @ptrCast(@alignCast(context orelse return 0));
         return @intFromBool(!ptr.load(.acquire));
     }
