@@ -137,6 +137,66 @@ test "application windows count once per process without multiplying resources" 
     try std.testing.expectEqual(@as(?u16, 42), list.items()[0].cpu);
 }
 
+pub const Filter = union(enum) {
+    all,
+    text: []const u16,
+    pid: u32,
+    invalid,
+
+    pub fn fromText(query: []const u16) Filter {
+        if (query.len == 0) return .all;
+        const parsed = @import("view.zig").ProcessQuery.parse(query);
+        if (parsed.exact_pid) return if (parsed.pid) |pid| .{ .pid = pid } else .invalid;
+        return .{ .text = query };
+    }
+
+    pub fn indices(self: Filter, table: *const Table, grouped: bool, dest: *[Table.limit]u16, contains_text: *const fn ([]const u16, []const u16) bool) []u16 {
+        const count = if (grouped) (if (table.grouped) table.group_count else 0) else table.count;
+        const pid_row: ?*const Row = if (self == .pid) blk: {
+            for (table.items()) |*row| {
+                if (row.identity.pid == self.pid) break :blk row;
+            }
+            break :blk null;
+        } else null;
+        var out: usize = 0;
+        for (0..count) |i| {
+            const row = &table.rows[if (grouped) table.groups[i].first else i];
+            const matches = switch (self) {
+                .all => true,
+                .invalid => false,
+                .text => |query| contains_text(row.title.get(), query) or contains_text(row.process.get(), query) or
+                    (grouped and contains_text(row.app_id.get(), query)),
+                .pid => if (pid_row) |selected| row.identity.same(selected.identity) or
+                    (grouped and row.app_id.get().len != 0 and std.mem.eql(u16, row.app_id.get(), selected.app_id.get())) else false,
+            };
+            if (matches) {
+                dest[out] = @intCast(i);
+                out += 1;
+            }
+        }
+        return dest[0..out];
+    }
+};
+
+test "application filter matches text and maps a non-representative PID to its exact group" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    const search = struct {
+        fn has(haystack: []const u16, needle: []const u16) bool {
+            return std.mem.find(u16, haystack, needle) != null;
+        }
+    }.has;
+    var table: Table = .{};
+    try std.testing.expect(table.add(.{ .pid = 40, .born = 2 }, w("Editor"), w("app.exe"), null, null, w("Family!One")));
+    try std.testing.expect(table.add(.{ .pid = 17, .born = 3 }, w("Second"), w("app.exe"), null, null, w("Family!One")));
+    try std.testing.expect(table.add(.{ .pid = 58, .born = 4 }, w("Mail"), w("app.exe"), null, null, w("Family!Two")));
+    table.group();
+    var result: [Table.limit]u16 = undefined;
+    try std.testing.expectEqualSlices(u16, &.{1}, Filter.fromText(w("PID:17")).indices(&table, false, &result, search));
+    try std.testing.expectEqualSlices(u16, &.{0}, Filter.fromText(w("pid:17")).indices(&table, true, &result, search));
+    try std.testing.expectEqualSlices(u16, &.{1}, Filter.fromText(w("Family!Two")).indices(&table, true, &result, search));
+    try std.testing.expectEqualSlices(u16, &.{}, Filter.fromText(w("pid:bad")).indices(&table, true, &result, search));
+}
+
 pub const Capture = enum { off, tab, background, test_only };
 
 pub fn captureMode(tab_visible: bool, background_enabled: bool, test_override: bool) Capture {

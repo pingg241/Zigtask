@@ -98,6 +98,7 @@ const app_background_id = 139;
 const gpu_info_id = 140;
 const startup_scan_id = 141;
 const app_history_reset_id = 142;
+const app_filter_id = 143;
 const Refresh = menus.Refresh;
 const sample_timer = menus.sample_timer;
 const topmost_id = menus.topmost_id;
@@ -332,6 +333,7 @@ const App = struct {
     wants_apps: std.atomic.Value(bool) = .init(false),
     group_apps: std.atomic.Value(bool) = .init(false),
     app_group_button: c.HWND = null,
+    app_filter: c.HWND = null,
     app_background_button: c.HWND = null,
     app_history_reset_button: c.HWND = null,
     app_history_generation: std.atomic.Value(u32) = .init(0),
@@ -715,9 +717,10 @@ fn layout() void {
     for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.cores_summary, app.gpu_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
     move(app.apps_summary, gap, px(82) + shift, body_width, px(23));
-    move(app.app_group_button, gap, px(106) + shift, px(155), px(24));
-    move(app.app_background_button, gap + px(160), px(106) + shift, body_width - px(277), px(24));
-    move(app.app_history_reset_button, width - gap - px(110), px(104) + shift, px(110), px(27));
+    move(app.app_filter, gap, px(106) + shift, body_width, px(26));
+    move(app.app_group_button, gap, px(138) + shift, px(155), px(24));
+    move(app.app_background_button, gap + px(160), px(138) + shift, body_width - px(277), px(24));
+    move(app.app_history_reset_button, width - gap - px(110), px(136) + shift, px(110), px(27));
     const search_inline = width >= px(550);
     const net_pid_width = px(125);
     const net_pid_x = if (search_inline) width - px(138) else gap + px(42);
@@ -742,7 +745,7 @@ fn layout() void {
     const y = px(121) + shift;
     for ([_]c.HWND{ app.list, app.users_list, app.cores_list }) |panel|
         move(panel, gap, y, body_width, r.bottom - y - gap);
-    const apps_top = y + px(19);
+    const apps_top = y + px(51);
     move(app.apps_list, gap, apps_top, body_width, r.bottom - apps_top - gap);
     const net_top = y + if (search_inline) @as(i32, 0) else px(23);
     move(app.net_list, gap, net_top, body_width, r.bottom - net_top - gap);
@@ -776,7 +779,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.device_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.startup_scan_button, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.app_background_button, app.app_history_reset_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary, app.gpu_info_button }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.device_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.startup_scan_button, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_filter, app.app_group_button, app.app_background_button, app.app_history_reset_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary, app.gpu_info_button }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -968,6 +971,9 @@ fn controls() !void {
     app.file_inspect = try child(w("BUTTON"), w("Inspect"), c.WS_TABSTOP, file_inspect_id);
     app.file_list = try makeList(file_list_id, .{ "Application", "Service name", "PID" }, .{ 310, 260, 100 }, 2);
     app.apps_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.app_filter = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, app_filter_id);
+    _ = c.SendMessageW(app.app_filter, c.EM_LIMITTEXT, 127, 0);
+    _ = c.SendMessageW(app.app_filter, c.EM_SETCUEBANNER, 1, @bitCast(@intFromPtr(w("Filter application title, name or pid:123"))));
     app.app_group_button = try child(w("BUTTON"), w("Group by app ID"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, app_group_id);
     app.app_background_button = try child(w("BUTTON"), w("Record in background"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, app_background_id);
     app.app_history_reset_button = try child(w("BUTTON"), w("Clear history"), c.WS_TABSTOP, app_history_reset_id);
@@ -1015,11 +1021,12 @@ fn controls() !void {
 
 const AccessibleLabel = struct { window: c.HWND, caption: [:0]const u16 };
 
-fn accessibleLabels() [9]AccessibleLabel {
+fn accessibleLabels() [10]AccessibleLabel {
     return .{
         .{ .window = app.edit, .caption = w("Filter processes by name or PID") },
         .{ .window = app.services_filter, .caption = w("Filter Windows services") },
         .{ .window = app.startup_filter, .caption = w("Filter startup entries, sources or commands") },
+        .{ .window = app.app_filter, .caption = w("Filter applications by title, name or exact PID") },
         .{ .window = app.net_pid_edit, .caption = w("Filter local endpoints by exact PID or port") },
         .{ .window = app.file_edit, .caption = w("Absolute path to a local file") },
         .{ .window = app.list, .caption = w("Process list") },
@@ -1106,7 +1113,7 @@ fn switchPage(page: Page) void {
     if (app.priority != null) _ = c.ShowWindow(app.priority, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.eco != null) _ = c.ShowWindow(app.eco, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.affinity != null) _ = c.ShowWindow(app.affinity, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.apps_list, app.apps_summary, app.app_group_button, app.app_background_button, app.app_history_reset_button }) |h|
+    for ([_]c.HWND{ app.apps_list, app.apps_summary, app.app_filter, app.app_group_button, app.app_background_button, app.app_history_reset_button }) |h|
         _ = c.ShowWindow(h, if (page == .applications) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit }) |h|
         _ = c.ShowWindow(h, if (page == .endpoints) c.SW_SHOWNA else c.SW_HIDE);
@@ -1606,10 +1613,13 @@ fn updateApps() void {
 fn updateAppsKeeping(keep: ?AppSelection) void {
     const rows = &app.app_rows[app.front];
     const grouped = app.group_apps.load(.acquire);
-    const count = if (grouped) (if (rows.grouped) rows.group_count else 0) else rows.count;
+    const total = if (grouped) (if (rows.grouped) rows.group_count else 0) else rows.count;
+    var query: [128]u16 = undefined;
+    const len: usize = @intCast(c.GetWindowTextW(app.app_filter, &query, query.len));
+    const filter = app_model.Filter.fromText(query[0..len]);
+    const indices = filter.indices(rows, grouped, &app.app_indices, containsOrdinal);
+    const count = indices.len;
     app.app_visible = count;
-    const indices = app.app_indices[0..count];
-    for (indices, 0..) |*source, i| source.* = @intCast(i);
     if (app.app_sort) |sort| inventory_order.appIndexes(rows, indices, grouped, appHistoryCurrent(), sort, ordinalOrder);
     const current = if (keep) |key| blk: {
         for (indices, 0..) |source, i| {
@@ -1624,6 +1634,10 @@ fn updateAppsKeeping(keep: ?AppSelection) void {
         w("Desktop window enumeration unavailable.")
     else if (!appHistoryCurrent())
         w("Application history cleared. Waiting for a new sample.")
+    else if (filter == .invalid)
+        w("Use an exact numeric PID after pid: or search by title or name.")
+    else if (filter != .all)
+        win.decimal("{d} of {d}{s} visible application entries. Esc clears the filter.", .{ count, total, if (rows.truncated) "+" else "" }, &buf)
     else if (grouped)
         win.decimal("{d}{s} groups. History counts verified intervals; unknown IDs stay separate.", .{ count, if (rows.truncated) "+" else "" }, &buf)
     else
@@ -3245,6 +3259,21 @@ fn clientBounds(h: c.HWND) ?c.RECT {
     return r;
 }
 
+fn smokeApplicationFilter(index: usize, own: model.Identity) void {
+    const prior = app.app_visible;
+    var text: [24]u16 = undefined;
+    const focused = smokeSearchFocus(app.app_filter);
+    _ = c.SetWindowTextW(app.app_filter, win.decimal("pid:{d}", .{own.pid}, &text));
+    const exact = app.page == .applications and app.app_visible == 1 and app.app_indices[0] == index;
+    _ = c.SetWindowTextW(app.app_filter, w("pid:unavailable"));
+    const rejected = app.app_visible == 0;
+    const esc: c.MSG = .{ .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE };
+    const restored = shortcut(&esc) and app.page == .applications and app.app_visible == prior and c.GetFocus() == app.apps_list;
+    const passed = focused and exact and rejected and restored;
+    smokeExpect(passed, "application filter lost exact PID, focus, or Escape");
+    if (passed) smokeLog("Native application filter kept page focus, matched exact PID and cleared on Escape\r\n");
+}
+
 fn smokeApplicationSort(index: usize, own: model.Identity) void {
     setInventorySelection(app.apps_list, app.app_visible, index);
     const column = @backingInt(inventory_order.AppColumn.pid_or_count);
@@ -3343,7 +3372,7 @@ fn smokeNavigation() void {
         smokeExpect(false, "minimum width did not wrap navigation");
         return;
     }
-    for ([_]c.HWND{ app.run_task, app.gpu_tab, app.edit, app.detail, app.list, app.startup_settings, app.startup_list, app.app_history_reset_button, app.gpu_list, app.gpu_info_button, app.gpu_memory_list, app.graph }) |control| {
+    for ([_]c.HWND{ app.run_task, app.gpu_tab, app.edit, app.detail, app.list, app.startup_settings, app.startup_list, app.app_filter, app.app_history_reset_button, app.gpu_list, app.gpu_info_button, app.gpu_memory_list, app.graph }) |control| {
         const r = clientBounds(control) orelse {
             smokeExpect(false, "minimum desktop client control could not be measured");
             return;
@@ -4995,6 +5024,7 @@ fn smokeCheck() void {
     smokeExpect(c.SendMessageW(app.apps_list, c.LVM_GETITEMCOUNT, 0, 0) == application_rows.count, "ordinary process window groups not restored");
     for (application_rows.items(), 0..) |*entry, i| {
         if (entry.identity.pid != c.GetCurrentProcessId()) continue;
+        smokeApplicationFilter(i, entry.identity);
         smokeApplicationSort(i, entry.identity);
         smokeApplicationNavigation(i, entry.identity);
         smokeAppHistoryClear(i);
@@ -5357,6 +5387,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == services_id and wp >> 16 == c.BN_CLICKED) showServices();
             if (id == apps_id and wp >> 16 == c.BN_CLICKED) switchPage(.applications);
             if (id == app_group_id and wp >> 16 == c.BN_CLICKED) refreshAppGrouping();
+            if (id == app_filter_id and wp >> 16 == c.EN_CHANGE and app.page == .applications and app.apps_list != null) updateApps();
             if (id == app_background_id and wp >> 16 == c.BN_CLICKED) updateAppHistoryMode();
             if (id == app_history_reset_id and wp >> 16 == c.BN_CLICKED) clearAppHistory();
             if (id == net_id and wp >> 16 == c.BN_CLICKED) switchPage(.endpoints);
@@ -5498,6 +5529,7 @@ fn focusSearch() void {
         .endpoints => app.net_pid_edit,
         .services => app.services_filter,
         .startup => app.startup_filter,
+        .applications => app.app_filter,
         .processes => app.edit,
         else => blk: {
             switchPage(.processes);
@@ -5580,6 +5612,11 @@ fn shortcut(msg: *const c.MSG) bool {
             if (app.page == .endpoints and app.net_filter != .all) {
                 _ = c.SetWindowTextW(app.net_pid_edit, w(""));
                 _ = c.SetFocus(app.net_list);
+                return true;
+            }
+            if (app.page == .applications and c.GetWindowTextLengthW(app.app_filter) > 0) {
+                _ = c.SetWindowTextW(app.app_filter, w(""));
+                _ = c.SetFocus(app.apps_list);
                 return true;
             }
             if (app.page == .services and app.service_target != null) {
