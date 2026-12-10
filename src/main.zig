@@ -131,6 +131,7 @@ const App = struct {
     device_graph: c.HWND = null,
     device_track: device_history.Track = .{},
     device_graph_painted: bool = false,
+    graph_high_contrast: bool = false,
     users_tab: c.HWND = null,
     users_list: c.HWND = null,
     users_summary: c.HWND = null,
@@ -1237,10 +1238,10 @@ fn graphProc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winap
     var r: c.RECT = undefined;
     if (c.GetClientRect(h, &r) != 0 and dc != null) {
         if (h == app.device_graph) {
-            performance.drawDevice(dc, r, &app.device_track, app.dpi, app.font);
+            performance.drawDevice(dc, r, &app.device_track, app.dpi, app.font, app.graph_high_contrast);
             app.device_graph_painted = true;
         } else {
-            performance.draw(dc, r, &app.history, app.dpi, app.font);
+            performance.draw(dc, r, &app.history, app.dpi, app.font, app.graph_high_contrast);
             app.graph_painted = true;
         }
     }
@@ -2273,6 +2274,15 @@ fn smokeCheck() void {
     }
     _ = c.RedrawWindow(app.graph, null, null, c.RDW_INVALIDATE | c.RDW_UPDATENOW);
     smokeExpect(app.graph_painted, "performance graph did not receive WM_PAINT");
+    // Exercise real native painting with the contrast palette without changing
+    // the OS accessibility setting on the runner.
+    const old_contrast = app.graph_high_contrast;
+    app.graph_high_contrast = true;
+    app.graph_painted = false;
+    _ = c.RedrawWindow(app.graph, null, null, c.RDW_INVALIDATE | c.RDW_ERASE | c.RDW_UPDATENOW);
+    app.graph_high_contrast = old_contrast;
+    smokeExpect(app.graph_painted, "native contrast palette did not paint");
+    if (app.graph_painted) smokeLog("Native graph painted with the contrast palette without changing Windows settings\r\n");
     smokePage(devices_id, app.devices_tab);
     smokeExpect(app.page == .devices and c.IsWindowVisible(app.device_list) != 0 and c.IsWindowVisible(app.graph) == 0, "switch to devices");
     if (io.graphics.usage) |v| {
@@ -2684,6 +2694,13 @@ fn rescaleListColumns(list: c.HWND, old_dpi: u32, new_dpi: u32) void {
 fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.LRESULT {
     switch (msg) {
         c.WM_SIZE => sizeChanged(wp == c.SIZE_MINIMIZED),
+        c.WM_SYSCOLORCHANGE => {
+            app.graph_high_contrast = performance.systemHighContrast();
+            for ([_]c.HWND{ app.graph, app.device_graph }) |graph| {
+                if (graph != null) _ = c.InvalidateRect(graph, null, 1);
+            }
+            return c.DefWindowProcW(h, msg, wp, lp);
+        },
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
@@ -2926,6 +2943,7 @@ fn run() !void {
     graph_wc.lpszClassName = graph_class;
     if (c.RegisterClassW(&graph_wc) == 0) return error.RegisterGraph;
     app.cpu_count = c.GetActiveProcessorCount(c.ALL_PROCESSOR_GROUPS);
+    app.graph_high_contrast = performance.systemHighContrast();
     app.window = c.CreateWindowExW(0, wc.lpszClassName, w("Zigtask"), c.WS_OVERLAPPEDWINDOW, c.CW_USEDEFAULT, c.CW_USEDEFAULT, 900, 600, null, null, instance, null) orelse return error.CreateWindow;
     defer if (c.IsWindow(app.window) != 0) {
         _ = c.DestroyWindow(app.window);
