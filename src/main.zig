@@ -5,6 +5,7 @@ const w = win.wide;
 const sampler = @import("sample.zig");
 const model = @import("model.zig");
 const view = @import("view.zig");
+const menus = @import("window_menu.zig");
 const view_layout = @import("view_layout.zig");
 const series = @import("history.zig");
 const memory_stats = @import("memory_stats.zig");
@@ -70,33 +71,10 @@ const gpu_memory_list_id = 132;
 const app_group_id = 133;
 const startup_filter_id = 134;
 const startup_settings_id = 135;
-const sample_timer = 1;
-const topmost_id = 220;
-const column_command = 230;
-const Refresh = enum(u16) {
-    high = 200,
-    normal = 201,
-    low = 202,
-    paused = 203,
-
-    fn period(self: Refresh) ?u32 {
-        return switch (self) {
-            .high => 500,
-            .normal => 1000,
-            .low => 4000,
-            .paused => null,
-        };
-    }
-
-    fn caption(self: Refresh) [:0]const u16 {
-        return switch (self) {
-            .high => w("&High (0.5 s)"),
-            .normal => w("&Normal (1 s)"),
-            .low => w("&Low (4 s)"),
-            .paused => w("&Pause automatic refresh"),
-        };
-    }
-};
+const Refresh = menus.Refresh;
+const sample_timer = menus.sample_timer;
+const topmost_id = menus.topmost_id;
+const column_command = menus.column_command;
 const cores_id = 126;
 const cores_list_id = 127;
 const ServiceTarget = struct { id: model.Identity, before_revision: u64 };
@@ -107,8 +85,7 @@ const process_widths = [process_column_count]i32{ 220, 78, 82, 145, 84, 155 };
 
 const App = struct {
     window: c.HWND = null,
-    refresh_menu: c.HMENU = null,
-    view_menu: c.HMENU = null,
+    window_menus: menus.Handles = .{},
     process_column_widths: [process_column_count]i32 = process_widths,
     refresh_mode: Refresh = .normal,
     list: c.HWND = null,
@@ -473,37 +450,6 @@ fn fonts() void {
     app.font = replacement;
 }
 
-fn windowMenu() !void {
-    const bar = c.CreateMenu() orelse return error.RefreshMenu;
-    errdefer _ = c.DestroyMenu(bar);
-    const popup = c.CreatePopupMenu() orelse return error.RefreshMenu;
-    if (c.AppendMenuW(bar, c.MF_POPUP, @intFromPtr(popup), w("&Refresh")) == 0) {
-        _ = c.DestroyMenu(popup);
-        return error.RefreshMenu;
-    }
-    const first = @backingInt(Refresh.high);
-    const last = @backingInt(Refresh.paused);
-    for (first..last + 1) |id| {
-        const mode: Refresh = @fromBackingInt(@intCast(id));
-        if (c.AppendMenuW(popup, c.MF_STRING, id, mode.caption()) == 0) return error.RefreshMenu;
-    }
-    const display = c.CreatePopupMenu() orelse return error.ViewMenu;
-    if (c.AppendMenuW(bar, c.MF_POPUP, @intFromPtr(display), w("&View")) == 0) {
-        _ = c.DestroyMenu(display);
-        return error.ViewMenu;
-    }
-    if (c.AppendMenuW(display, c.MF_STRING, topmost_id, w("Always on &top")) == 0 or
-        c.AppendMenuW(display, c.MF_SEPARATOR, 0, null) == 0) return error.ViewMenu;
-    inline for (.{ "CPU column", "Working set column", "Threads column", "Private commit column" }, 2..) |title, index| {
-        if (c.AppendMenuW(display, c.MF_STRING | c.MF_CHECKED, column_command + index, w(title)) == 0)
-            return error.ViewMenu;
-    }
-    if (c.SetMenu(app.window, bar) == 0) return error.RefreshMenu;
-    // The attached bar owns both popups; Windows destroys them with the window.
-    app.refresh_menu = popup;
-    app.view_menu = display;
-}
-
 fn isTopmost() bool {
     return c.GetWindowLongPtrW(app.window, c.GWL_EXSTYLE) & c.WS_EX_TOPMOST != 0;
 }
@@ -513,9 +459,9 @@ fn columnWidth(index: usize) i32 {
 }
 
 fn updateDisplayMenu() void {
-    _ = c.CheckMenuItem(app.view_menu, topmost_id, if (isTopmost()) c.MF_CHECKED else c.MF_UNCHECKED);
+    _ = c.CheckMenuItem(app.window_menus.view, topmost_id, if (isTopmost()) c.MF_CHECKED else c.MF_UNCHECKED);
     for (2..process_column_count) |i|
-        _ = c.CheckMenuItem(app.view_menu, @intCast(column_command + i), if (columnWidth(i) > 0) c.MF_CHECKED else c.MF_UNCHECKED);
+        _ = c.CheckMenuItem(app.window_menus.view, @intCast(column_command + i), if (columnWidth(i) > 0) c.MF_CHECKED else c.MF_UNCHECKED);
 }
 
 fn toggleAlwaysOnTop() void {
@@ -545,7 +491,7 @@ fn setRefresh(mode: Refresh) bool {
         return false;
     }
     app.refresh_mode = mode;
-    _ = c.CheckMenuRadioItem(app.refresh_menu, @backingInt(Refresh.high), @backingInt(Refresh.paused), @backingInt(mode), c.MF_BYCOMMAND);
+    _ = c.CheckMenuRadioItem(app.window_menus.refresh, @backingInt(Refresh.high), @backingInt(Refresh.paused), @backingInt(mode), c.MF_BYCOMMAND);
     updateSummary();
     return true;
 }
@@ -1465,22 +1411,7 @@ fn revealProcessImage(id: model.Identity) void {
     _ = c.MessageBoxW(app.window, w("Could not reveal a verified local image for that process."), w("Open file location"), c.MB_OK);
 }
 
-const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal };
-
-fn createProcessMenu(has_identity: bool) ?c.HMENU {
-    const menu = c.CreatePopupMenu() orelse return null;
-    const detail_flags: c.UINT = if (has_identity) c.MF_STRING else c.MF_STRING | c.MF_GRAYED;
-    if (c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.details), w("&Details")) == 0 or
-        c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_pid), w("Copy &PID")) == 0 or
-        c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_name), w("Copy &name")) == 0 or
-        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.services), w("Go to &services")) == 0 or
-        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.reveal), w("Open file &location")) == 0)
-    {
-        _ = c.DestroyMenu(menu);
-        return null;
-    }
-    return menu;
-}
+const ProcessCommand = menus.ProcessCommand;
 
 fn copyProcessText(text: []const u16) bool {
     const data = c.GlobalAlloc(c.GMEM_MOVEABLE, (text.len + 1) * @sizeOf(u16)) orelse return false;
@@ -1537,7 +1468,7 @@ fn contextProcess(lp: c.LPARAM) void {
         _ = c.SendMessageW(app.list, c.LVM_SETITEMSTATE, @intCast(index), @intCast(@intFromPtr(&state)));
     }
 
-    const menu = createProcessMenu(id.born != 0) orelse return;
+    const menu = menus.createProcessMenu(id.born != 0) orelse return;
     defer _ = c.DestroyMenu(menu);
     const selected_command = c.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_NONOTIFY, anchor.x, anchor.y, 0, app.window, null);
     // Windows pumps messages while the popup is open: do not keep a row pointer.
@@ -1924,7 +1855,7 @@ fn smokeCheck() void {
     smokeExpect(app.refresh_mode == .paused, "automatic refresh did not pause");
     _ = c.SendMessageW(app.window, c.WM_TIMER, sample_timer, 0);
     smokeExpect(!app.busy, "queued timer sampled while paused");
-    const paused_state = c.GetMenuState(app.refresh_menu, @backingInt(Refresh.paused), c.MF_BYCOMMAND);
+    const paused_state = c.GetMenuState(app.window_menus.refresh, @backingInt(Refresh.paused), c.MF_BYCOMMAND);
     smokeExpect(paused_state != std.math.maxInt(c.UINT) and paused_state & c.MF_CHECKED != 0, "paused refresh was not checked in the menu");
     smokePage(@backingInt(Refresh.high), null);
     smokeExpect(app.refresh_mode == .high, "high update rate did not resume");
@@ -1933,7 +1864,7 @@ fn smokeCheck() void {
     if (app.passed) smokeLog("Native refresh controls and paused timer suppression checked\r\n");
     smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
     smokeExpect(metrics, "current process identity, CPU or working set missing");
-    if (createProcessMenu(false)) |menu| {
+    if (menus.createProcessMenu(false)) |menu| {
         defer _ = c.DestroyMenu(menu);
         const unavailable = c.GetMenuState(menu, @backingInt(ProcessCommand.details), c.MF_BYCOMMAND);
         const unavailable_services = c.GetMenuState(menu, @backingInt(ProcessCommand.services), c.MF_BYCOMMAND);
@@ -2321,26 +2252,23 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             layout();
         },
         c.WM_INITMENUPOPUP => {
-            if (wp != @intFromPtr(app.view_menu)) return c.DefWindowProcW(h, msg, wp, lp);
+            if (wp != @intFromPtr(app.window_menus.view)) return c.DefWindowProcW(h, msg, wp, lp);
             updateDisplayMenu();
         },
         c.WM_TIMER => if (wp == sample_timer and app.refresh_mode != .paused) request(),
         c.WM_COMMAND => {
             const id = wp & 0xffff;
             if (lp == 0 and wp >> 16 == 0) {
-                if (id == topmost_id) {
-                    toggleAlwaysOnTop();
+                if (menus.command(id)) |action| {
+                    switch (action) {
+                        .topmost => toggleAlwaysOnTop(),
+                        .column => |index| toggleProcessColumn(index),
+                        .refresh => |mode| if (!setRefresh(mode)) {
+                            _ = c.SetWindowTextW(app.summary, w("Could not change the automatic refresh rate."));
+                        },
+                    }
                     return 0;
                 }
-                if (id >= column_command + 2 and id < column_command + process_column_count) {
-                    toggleProcessColumn(id - column_command);
-                    return 0;
-                }
-            }
-            if (lp == 0 and wp >> 16 == 0 and id >= @backingInt(Refresh.high) and id <= @backingInt(Refresh.paused)) {
-                const mode: Refresh = @fromBackingInt(@intCast(id));
-                if (!setRefresh(mode)) _ = c.SetWindowTextW(app.summary, w("Could not change the automatic refresh rate."));
-                return 0;
             }
             if (id == search_id and wp >> 16 == c.EN_CHANGE and app.list != null) refreshView();
             if (id == detail_id and wp >> 16 == c.BN_CLICKED) showDetails();
@@ -2550,7 +2478,7 @@ fn run() !void {
         _ = c.DestroyWindow(app.window);
     };
     app.dpi = c.GetDpiForWindow(app.window);
-    try windowMenu();
+    app.window_menus = try menus.attach(app.window);
     try controls();
     defer if (app.font != null) {
         _ = c.DeleteObject(app.font);
