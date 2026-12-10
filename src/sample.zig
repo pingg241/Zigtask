@@ -184,3 +184,11 @@ pub fn detailsFor(id: model.Identity, buf: []u16) ?Details {
         .io = if (c.GetProcessIoCounters(h, &io) != 0) io else null,
     };
 }
+
+pub fn matchesIdentity(id: model.Identity) bool {
+    if (id.born == 0) return false;
+    const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) orelse return false;
+    defer _ = c.CloseHandle(h);
+    const current = processTimes(h, id.pid) orelse return false;
+    return current.id.same(id);
+}
