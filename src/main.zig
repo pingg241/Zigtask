@@ -13,6 +13,7 @@ const performance = @import("performance.zig");
 const throughput = @import("throughput.zig");
 const cpu_fallback = @import("cpu_fallback.zig");
 const devices = @import("devices.zig");
+const gpu_model = @import("gpu_model.zig");
 const device_history = @import("device_history.zig");
 const rates = @import("rates.zig");
 const session_model = @import("session_model.zig");
@@ -62,6 +63,8 @@ const tree_id = 124;
 const priority_id = 125;
 const eco_id = 128;
 const device_track_id = 129;
+const gpu_id = 130;
+const gpu_list_id = 131;
 const sample_timer = 1;
 const Refresh = enum(u16) {
     high = 200,
@@ -89,7 +92,7 @@ const Refresh = enum(u16) {
 };
 const cores_id = 126;
 const cores_list_id = 127;
-const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage, cores };
+const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage, cores, gpu_engines };
 const graph_class = w("ZigtaskPerformance");
 const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
 
@@ -181,6 +184,11 @@ const App = struct {
     cores_tab: c.HWND = null,
     cores_list: c.HWND = null,
     cores_summary: c.HWND = null,
+    gpu_tab: c.HWND = null,
+    gpu_list: c.HWND = null,
+    gpu_summary: c.HWND = null,
+    wants_gpu: std.atomic.Value(bool) = .init(false),
+    gpu_rows: [2]gpu_model.Table = .{ .{}, .{} },
     wants_cores: std.atomic.Value(bool) = .init(false),
     core_rows: [2]core_model.Table = .{ .{}, .{} },
     io: [2]throughput.Reading = .{ .{}, .{} },
@@ -235,7 +243,10 @@ fn worker() void {
         const back = &app.snapshots[app.front ^ 1];
         const include_users = app.smoke or app.wants_users.load(.acquire);
         const ok = if (back.collect(snapshot(), alloc, &cpu_query, include_users)) |_| true else |_| false;
-        app.io[app.front ^ 1] = collector.collect(alloc, &app.device_rows[app.front ^ 1]);
+        const gp = &app.gpu_rows[app.front ^ 1];
+        const include_gpu = app.smoke or app.wants_gpu.load(.acquire);
+        if (!include_gpu) gp.count = 0;
+        app.io[app.front ^ 1] = collector.collect(alloc, &app.device_rows[app.front ^ 1], if (include_gpu) gp else null);
         app.memory_readings[app.front ^ 1] = if (app.smoke or app.wants_performance.load(.acquire))
             sampleSystemMemory()
         else
@@ -349,8 +360,8 @@ fn layout() void {
     move(app.run_task, width - px(116), gap, px(104), px(28));
 
     var navigation = view_layout.Navigation.init(width, gap, px(42), px(37), px(8));
-    const buttons = [_]c.HWND{ app.processes_tab, app.performance_tab, app.devices_tab, app.users_tab, app.startup_tab, app.services_tab, app.apps_tab, app.net_tab, app.file_tab, app.cores_tab };
-    for (buttons, [_]i32{ 96, 110, 96, 96, 104, 100, 109, 102, 96, 108 }) |button, dips| {
+    const buttons = [_]c.HWND{ app.processes_tab, app.performance_tab, app.devices_tab, app.users_tab, app.startup_tab, app.services_tab, app.apps_tab, app.net_tab, app.file_tab, app.cores_tab, app.gpu_tab };
+    for (buttons, [_]i32{ 96, 110, 96, 96, 104, 100, 109, 102, 96, 108, 112 }) |button, dips| {
         const p = navigation.button(px(dips));
         move(button, p.x, p.y, p.width, px(29));
     }
@@ -364,7 +375,7 @@ fn layout() void {
     move(app.priority, width - px(108), px(80) + shift, px(96), px(30));
     move(app.eco, width - px(108), px(80) + shift, px(96), px(30));
 
-    for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.apps_summary, app.net_summary, app.cores_summary }) |label|
+    for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.apps_summary, app.net_summary, app.cores_summary, app.gpu_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
     const search_inline = width >= px(550);
     if (search_inline) {
@@ -382,7 +393,7 @@ fn layout() void {
     move(app.file_list, gap, file_y, body_width, r.bottom - file_y - gap);
 
     const y = px(121) + shift;
-    for ([_]c.HWND{ app.list, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list }) |panel|
+    for ([_]c.HWND{ app.list, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list, app.gpu_list }) |panel|
         move(panel, gap, y, body_width, r.bottom - y - gap);
     const memory_y = y - px(7);
     move(app.memory_summary, gap, memory_y, body_width, px(35));
@@ -400,7 +411,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -454,6 +465,9 @@ fn controls() !void {
     app.cores_tab = try child(w("BUTTON"), w("Logical CPU"), c.WS_TABSTOP, cores_id);
     app.cores_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.cores_list = try makeList(cores_list_id, .{ "Processor group", "Logical CPU", "Busy time %" }, .{ 200, 180, 170 }, 0);
+    app.gpu_tab = try child(w("BUTTON"), w("GPU engines"), c.WS_TABSTOP, gpu_id);
+    app.gpu_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.gpu_list = try makeList(gpu_list_id, .{ "Adapter LUID", "Node", "Engine", "Type", "Busy %" }, .{ 174, 72, 86, 150, 95 }, 4);
     app.file_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.file_edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, file_edit_id);
     _ = c.SendMessageW(app.file_edit, c.EM_LIMITTEXT, 1023, 0);
@@ -517,6 +531,7 @@ fn switchPage(page: Page) void {
     app.wants_apps.store(page == .applications, .release);
     app.wants_net.store(page == .endpoints, .release);
     app.wants_cores.store(page == .cores, .release);
+    app.wants_gpu.store(page == .gpu_engines, .release);
     for ([_]c.HWND{ app.label, app.edit, app.list, app.detail, app.tree_toggle }) |h|
         _ = c.ShowWindow(h, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.system, app.memory_summary, app.graph }) |h|
@@ -541,7 +556,14 @@ fn switchPage(page: Page) void {
         _ = c.ShowWindow(h, if (page == .file_usage) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.cores_list, app.cores_summary }) |h|
         _ = c.ShowWindow(h, if (page == .cores) c.SW_SHOWNA else c.SW_HIDE);
+    for ([_]c.HWND{ app.gpu_list, app.gpu_summary }) |h|
+        _ = c.ShowWindow(h, if (page == .gpu_engines) c.SW_SHOWNA else c.SW_HIDE);
     switch (page) {
+        .gpu_engines => {
+            _ = c.SetFocus(app.gpu_list);
+            updateGpuEngines();
+            request();
+        },
         .processes => _ = c.SetFocus(app.list),
         .performance => {
             _ = c.SetFocus(app.performance_tab);
@@ -619,6 +641,38 @@ fn trackSelectedDevice() void {
         _ = c.ShowWindow(app.device_graph, c.SW_SHOWNA);
     }
     updateDevices();
+}
+
+fn updateGpuEngines() void {
+    const table = &app.gpu_rows[app.front];
+    updateReadOnlyList(app.gpu_list, table.count);
+    const msg = if (table.count == 0)
+        w("No usable GPU engine counters yet. Some drivers and virtual machines do not supply them.")
+    else if (table.truncated)
+        w("Showing the 128 busiest reported engines. Values are not summed across engines.")
+    else
+        w("Engine utilization from local GPU counters. Adapter IDs are valid for this session.");
+    _ = c.SetWindowTextW(app.gpu_summary, msg);
+}
+
+fn gpuCell(row: *const gpu_model.Row, column: i32, buf: []u16) []const u16 {
+    return switch (column) {
+        0 => win.decimal("{x:0>16}", .{row.key.adapter.luid}, buf),
+        1 => win.decimal("{d}", .{row.key.adapter.physical}, buf),
+        2 => win.decimal("{d}", .{row.key.ordinal}, buf),
+        3 => switch (row.class) {
+            .three_d => w("3D"),
+            .compute => w("Compute"),
+            .copy => w("Copy"),
+            .video_decode => w("Video decode"),
+            .video_encode => w("Video encode"),
+            .video_processing => w("Video processing"),
+            .other => w("Other"),
+            .mixed => w("Mixed"),
+        },
+        4 => win.decimal("{d}.{d}", .{ row.usage / 10, row.usage % 10 }, buf),
+        else => w(""),
+    };
 }
 
 fn updateCores() void {
@@ -1797,6 +1851,16 @@ fn smokeCheck() void {
     smokePage(file_id, app.file_tab);
     smokeExpect(app.page == .file_usage and c.IsWindowVisible(app.file_list) != 0, "switch to file usage");
     smokeFileUsage();
+    smokePage(gpu_id, app.gpu_tab);
+    const live_engines = &app.gpu_rows[app.front];
+    smokeExpect(app.page == .gpu_engines and c.IsWindowVisible(app.gpu_list) != 0 and
+        c.SendMessageW(app.gpu_list, c.LVM_GETITEMCOUNT, 0, 0) == live_engines.count, "GPU engine view or row count missing");
+    for (live_engines.items()) |engine_row| smokeExpect(engine_row.usage <= 1000, "engine utilization outside range");
+    const stub: gpu_model.Row = .{ .key = .{ .adapter = .{ .luid = 15, .physical = 0 }, .ordinal = 2 }, .class = .video_decode, .usage = 251 };
+    var gpu_text: [40]u16 = undefined;
+    smokeExpect(std.mem.eql(u16, gpuCell(&stub, 3, &gpu_text), w("Video decode")) and
+        std.mem.eql(u16, gpuCell(&stub, 4, &gpu_text), w("25.1")), "GPU engine row formatting");
+    if (live_engines.count != 0) smokeLog("Live local GPU engine rows verified\r\n") else smokeLog("GPU engine list empty state and fixture verified; no GPU counters on this runner\r\n");
     smokePage(cores_id, app.cores_tab);
     const sample_table = &app.core_rows[app.front];
     var valid_cores: usize = 0;
@@ -1832,7 +1896,8 @@ fn notify(lp: c.LPARAM) void {
     const net = header.idFrom == net_list_id;
     const file = header.idFrom == file_list_id;
     const core = header.idFrom == cores_list_id;
-    if (!device and !users and !startup_entry and !service and !application and !net and !file and !core and header.idFrom != list_id) return;
+    const gpu = header.idFrom == gpu_list_id;
+    if (!device and !users and !startup_entry and !service and !application and !net and !file and !core and !gpu and header.idFrom != list_id) return;
     switch (header.code) {
         c.ZT_DISPLAY => {
             const info: *c.NMLVDISPINFOW = @ptrFromInt(@intFromPtr(header));
@@ -1844,6 +1909,10 @@ fn notify(lp: c.LPARAM) void {
                 const table = app.device_rows[app.front].items();
                 if (i >= table.len) return;
                 break :blk deviceCell(&table[i], item.iSubItem, &buf);
+            } else if (gpu) blk: {
+                const rows = app.gpu_rows[app.front].items();
+                if (i >= rows.len) return;
+                break :blk gpuCell(&rows[i], item.iSubItem, &buf);
             } else if (core) blk: {
                 const entries = app.core_rows[app.front].items();
                 if (i >= entries.len) return;
@@ -1885,14 +1954,14 @@ fn notify(lp: c.LPARAM) void {
             item.pszText[n] = 0;
         },
         c.ZT_COLUMN => {
-            if (device or users or startup_entry or service or application or net or file or core or app.show_tree) return;
+            if (device or users or startup_entry or service or application or net or file or core or gpu or app.show_tree) return;
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
             if (info.iSubItem >= 0 and info.iSubItem < process_column_count) {
                 app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
                 refreshView();
             }
         },
-        c.ZT_DOUBLECLICK => if (service) showServiceDetails() else if (!device and !users and !startup_entry and !application and !net and !file and !core) showDetails(),
+        c.ZT_DOUBLECLICK => if (service) showServiceDetails() else if (!device and !users and !startup_entry and !application and !net and !file and !core and !gpu) showDetails(),
         else => {},
     }
 }
@@ -1903,7 +1972,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
-            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list, app.file_list, app.cores_list }, [_]usize{ process_column_count, 4, 8, 3, 4, 8, 5, 3, 3 }) |list, cols| {
+            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list, app.file_list, app.cores_list, app.gpu_list }, [_]usize{ process_column_count, 4, 8, 3, 4, 8, 5, 3, 3, 5 }) |list, cols| {
                 for (0..cols) |i| {
                     const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
                     _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(app.dpi), @intCast(old)));
@@ -1940,6 +2009,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == net_id and wp >> 16 == c.BN_CLICKED) switchPage(.endpoints);
             if (id == file_id and wp >> 16 == c.BN_CLICKED) switchPage(.file_usage);
             if (id == cores_id and wp >> 16 == c.BN_CLICKED) switchPage(.cores);
+            if (id == gpu_id and wp >> 16 == c.BN_CLICKED) switchPage(.gpu_engines);
             if (id == file_inspect_id and wp >> 16 == c.BN_CLICKED) inspectSelectedFile();
             if (id == file_edit_id and wp >> 16 == c.EN_CHANGE and app.file_list != null) {
                 app.file_generation +%= 1;
@@ -1996,6 +2066,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 if (app.page == .endpoints) updateEndpoints();
                 if (app.page == .file_usage) updateFileUsage();
                 if (app.page == .cores) updateCores();
+                if (app.page == .gpu_engines) updateGpuEngines();
                 app.observations += 1;
                 if (app.smoke and app.observations >= 3) smokeCheck();
                 if (app.file_requested) request();
@@ -2032,6 +2103,10 @@ fn shortcut(msg: *const c.MSG) bool {
                 '9' => .file_usage,
                 else => .cores,
             });
+        },
+        'G' => {
+            if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
+            switchPage(.gpu_engines);
         },
         'N' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;

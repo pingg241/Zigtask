@@ -6,6 +6,7 @@ const rates = @import("rates.zig");
 const devices = @import("devices.zig");
 const pdh = @import("pdh_values.zig");
 const gpu = @import("gpu_sampler.zig");
+const gpu_model = @import("gpu_model.zig");
 
 pub const Reading = struct {
     disk: rates.Pair = .{},
@@ -29,11 +30,11 @@ pub const Sampler = struct {
         self.current.deinit(allocator);
     }
 
-    pub fn collect(self: *Sampler, allocator: std.mem.Allocator, rows: *devices.Table) Reading {
+    pub fn collect(self: *Sampler, allocator: std.mem.Allocator, rows: *devices.Table, gpu_detail: ?*gpu_model.Table) Reading {
         rows.* = .{};
         var result = self.network(allocator, rows);
         result.disk = self.disk.read(allocator, rows);
-        result.graphics = self.graphics.read(allocator);
+        result.graphics = self.graphics.read(allocator, gpu_detail);
         rows.sort();
         return result;
     }
