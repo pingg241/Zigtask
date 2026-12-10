@@ -30,4 +30,19 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "Zigtask", .root_module = module, .win32_manifest = b.path("src/Zigtask.manifest") });
     exe.subsystem = .windows;
     b.installArtifact(exe);
+
+    // Build only when requested; this diagnostic console EXE never joins the release package.
+    const probe = b.createModule(.{
+        .root_source_file = b.path("src/sampling_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = if (optimize == .debug) null else true,
+    });
+    probe.addImport("win_api", bindings);
+    for ([_][]const u8{ "kernel32", "psapi", "pdh", "api-ms-win-core-realtime-l1-1-1" }) |lib|
+        probe.linkSystemLibrary(lib, .{});
+    const probe_exe = b.addExecutable(.{ .name = "SamplingProbe", .root_module = probe });
+    probe_exe.subsystem = .console;
+    const install_probe = b.addInstallArtifact(probe_exe, .{});
+    b.step("sampling-probe", "Build the standalone process sampling benchmark").dependOn(&install_probe.step);
 }
