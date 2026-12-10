@@ -1,6 +1,26 @@
 const std = @import("std");
 
-pub const Column = enum(u8) { name, pid, cpu, memory, threads, private_commit };
+pub const Column = enum(u8) {
+    name,
+    pid,
+    cpu,
+    memory,
+    threads,
+    private_commit,
+    parent_pid,
+
+    pub const titles = .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)", "Parent PID" };
+    pub const widths = [_]i32{ 220, 78, 82, 145, 84, 155, 104 };
+    pub const count = @typeInfo(Column).@"enum".field_names.len;
+    pub const fixed_count = 2;
+    pub const Hidden = @Int(.unsigned, count - fixed_count);
+    pub const default_hidden = Column.parent_pid.bit();
+
+    pub fn bit(self: Column) Hidden {
+        const shift = @backingInt(self);
+        return if (shift < fixed_count) 0 else @as(Hidden, 1) << @intCast(shift - fixed_count);
+    }
+};
 pub const Sort = struct {
     column: Column = .name,
     descending: bool = false,
