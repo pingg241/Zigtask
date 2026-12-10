@@ -54,8 +54,8 @@ typedef struct {
 } ZtStartupTask;
 
 /* Scans visible local tasks only. No task registration, execution or changes. */
-typedef int (*ZtStartupContinue)(void *context);
-int zt_startup_tasks(ZtStartupTask *out, UINT capacity, UINT task_budget, int *partial, void *context, ZtStartupContinue keep_going);
+typedef int (*ZtStartupContinue)(const void *context);
+int zt_startup_tasks(ZtStartupTask *out, UINT capacity, UINT task_budget, int *partial, const void *context, ZtStartupContinue keep_going);
 
 
 /* Registry predefined handles are tagged values rather than aligned pointers. */

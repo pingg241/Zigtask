@@ -40,6 +40,7 @@ const topology = @import("topology.zig");
 const disk_metadata = @import("disk_metadata.zig");
 const gpu_inventory = @import("gpu_inventory.zig");
 const scheduled_startup = @import("scheduled_startup.zig");
+const native_job = @import("native_job.zig");
 const affinity_dialog = @import("affinity_dialog.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
@@ -105,33 +106,34 @@ const view_prefs = @import("view_prefs.zig");
 const PrefsStore = @import("view_prefs_store.zig").Store;
 const Column = view.Column;
 
-const StartupScan = struct {
-    owner: c.HWND,
-    canceled: scheduled_startup.Cancel = .init(false),
-    completed: std.atomic.Value(bool) = .init(false),
+fn NotifyUi(comptime message: c.UINT) type {
+    return struct {
+        pub const Owner = c.HWND;
+        pub fn ready(owner: Owner) void {
+            _ = c.PostMessageW(owner, message, 0, 0);
+        }
+    };
+}
+
+const StartupScan = native_job.Job(struct {
     table: scheduled_startup.Table = .{},
-    thread: std.Thread = undefined,
+    budget: u32 = 768,
 
-    fn execute(self: *StartupScan) void {
-        self.table.collect(768, &self.canceled);
-        self.completed.store(true, .release);
-        _ = c.PostMessageW(self.owner, startup_scan_ready, 0, 0);
+    pub fn run(self: *@This(), canceled: *const std.atomic.Value(bool)) void {
+        self.table.collect(self.budget, canceled);
     }
-};
+}, NotifyUi(startup_scan_ready));
 
-const ServiceControl = struct {
-    owner: c.HWND,
+const ServiceControl = native_job.Job(struct {
     key: ServiceKey,
     action: services.ControlAction,
     phase: enum { prepare, submit } = .prepare,
     plan: ?services.ControlPlan = null,
     failure: ?services.ControlError = null,
-    completed: std.atomic.Value(bool) = .init(false),
-    canceled: std.atomic.Value(bool) = .init(false),
-    thread: std.Thread = undefined,
 
-    fn execute(self: *ServiceControl) void {
-        if (!self.canceled.load(.acquire)) switch (self.phase) {
+    pub fn run(self: *@This(), canceled: *const std.atomic.Value(bool)) void {
+        if (canceled.load(.acquire)) return;
+        switch (self.phase) {
             .prepare => {
                 self.plan = services.ControlPlan.prepare(self.key.get(), self.action) catch |err| blk: {
                     self.failure = err;
@@ -143,16 +145,13 @@ const ServiceControl = struct {
                     self.failure = err;
                 };
             },
-        };
-        self.completed.store(true, .release);
-        _ = c.PostMessageW(self.owner, service_control_ready, 0, 0);
+        }
     }
 
-    fn destroy(self: *ServiceControl) void {
+    pub fn deinit(self: *@This()) void {
         if (self.plan) |*plan| plan.deinit();
-        alloc.destroy(self);
     }
-};
+}, NotifyUi(service_control_ready));
 
 const App = struct {
     window: c.HWND = null,
@@ -336,6 +335,9 @@ const App = struct {
     smoke_io_written: ?struct { tick: u64, counter: u64 } = null,
     smoke_io_measured: ?bool = null,
     smoke_gpu_viewer_ready: bool = false,
+    smoke_scheduled_requested: bool = false,
+    smoke_scheduled_done: bool = false,
+    smoke_scheduled_rows: ?usize = null,
     passed: bool = false,
 };
 // Keep the fixed-capacity backing buffers out of the on-disk image.
@@ -905,8 +907,8 @@ fn switchPage(page: Page) void {
     }
     if (page != .processes and app.session_scope != null) clearSessionScope();
     if (page != .gpu_engines and app.gpu_info_busy) app.gpu_info_discard = true;
-    if (page != .startup) if (app.startup_scan) |scan| scan.canceled.store(true, .release);
-    if (page != .services) if (app.service_control) |job| job.canceled.store(true, .release);
+    if (page != .startup) if (app.startup_scan) |scan| scan.cancel();
+    if (page != .services) if (app.service_control) |job| job.cancel();
     app.page = page;
     app.wants_performance.store(page == .performance, .release);
     app.wants_users.store(page == .users, .release);
@@ -1484,8 +1486,8 @@ fn showServiceRow(entry: *const service_model.Row) void {
 fn requestStartupScan() void {
     if (app.page != .startup or app.startup_scan != null) return;
     const scan = alloc.create(StartupScan) catch return;
-    scan.* = .{ .owner = app.window };
-    scan.thread = std.Thread.spawn(.{}, StartupScan.execute, .{scan}) catch {
+    scan.* = .{ .owner = app.window, .payload = .{ .budget = if (app.smoke) 64 else 768 } };
+    scan.start() catch {
         alloc.destroy(scan);
         _ = c.SetWindowTextW(app.startup_summary, w("Could not start the read-only Task Scheduler scan."));
         return;
@@ -1497,23 +1499,24 @@ fn requestStartupScan() void {
 
 fn finishStartupScan() void {
     const scan = app.startup_scan orelse return;
-    if (!scan.completed.load(.acquire)) return;
-    // The worker has published its completion message. Joining reads its
-    // result safely and does not put Task Scheduler work on the sampler.
-    scan.thread.join();
-    const report = if (scan.canceled.load(.acquire) or app.page != .startup)
+    if (!scan.takeCompletion()) return;
+    const report = if (scan.isCanceled() or app.page != .startup)
         null
     else
-        scan.table.text(alloc) catch null;
+        scan.payload.table.text(alloc) catch null;
+    const row_count = scan.payload.table.count;
     app.startup_scan = null;
+    scan.deinit();
     alloc.destroy(scan);
     _ = c.EnableWindow(app.startup_scan_button, 1);
-    if (report) |text| {
-        defer alloc.free(text);
-        if (app.page == .startup) {
-            updateStartup();
-            showReadOnlyDetails(w("Scheduled boot/logon tasks"), text);
-        }
+    if (app.page == .startup) updateStartup();
+    defer if (report) |text| alloc.free(text);
+    if (app.smoke) {
+        app.smoke_scheduled_done = report != null;
+        app.smoke_scheduled_rows = row_count;
+        request();
+    } else if (report) |text| {
+        if (app.page == .startup) showReadOnlyDetails(w("Scheduled boot/logon tasks"), text);
     }
 }
 
@@ -2223,9 +2226,10 @@ fn contextService(lp: c.LPARAM) void {
 fn requestServiceControl(key: ServiceKey, action: services.ControlAction) void {
     if ((if (action == .start) !app.allow_service_start else !app.allow_service_stop) or app.page != .services or app.service_control != null) return;
     const job = alloc.create(ServiceControl) catch return;
-    job.* = .{ .owner = app.window, .key = key, .action = action };
-    job.thread = std.Thread.spawn(.{}, ServiceControl.execute, .{job}) catch {
-        job.destroy();
+    job.* = .{ .owner = app.window, .payload = .{ .key = key, .action = action } };
+    job.start() catch {
+        job.deinit();
+        alloc.destroy(job);
         _ = c.SetWindowTextW(app.services_summary, w("Unable to prepare the local service."));
         return;
     };
@@ -2234,22 +2238,23 @@ fn requestServiceControl(key: ServiceKey, action: services.ControlAction) void {
 
 fn releaseServiceControl(job: *ServiceControl) void {
     app.service_control = null;
-    job.destroy();
+    job.deinit();
+    alloc.destroy(job);
 }
 
 fn finishServiceControl() void {
     @setEvalBranchQuota(3000);
     const job = app.service_control orelse return;
-    if (!job.completed.swap(false, .acquire)) return;
-    job.thread.join();
+    if (!job.takeCompletion()) return;
+    const payload = &job.payload;
     // The job remains reserved while the native confirmation dialog pumps messages.
-    if (job.canceled.load(.acquire) or app.page != .services) {
+    if (job.isCanceled() or app.page != .services) {
         releaseServiceControl(job);
         return;
     }
-    const title = if (job.action == .start) w("Start service") else w("Stop service");
-    if (job.failure) |err| {
-        const eligible = if (job.action == .start)
+    const title = if (payload.action == .start) w("Start service") else w("Stop service");
+    if (payload.failure) |err| {
+        const eligible = if (payload.action == .start)
             w("Only stopped, manual, own-process services with no dependencies can be started here.")
         else
             w("Only running, manual, own-process services that accept stop and have no dependencies or active dependents can be stopped here.");
@@ -2264,34 +2269,34 @@ fn finishServiceControl() void {
         _ = c.MessageBoxW(app.window, message, title, c.MB_OK | c.MB_ICONWARNING);
         return;
     }
-    if (job.phase == .submit) {
+    if (payload.phase == .submit) {
         releaseServiceControl(job);
         requestServices();
         _ = c.MessageBoxW(app.window, w("Windows accepted the request. Refresh to see the current state."), title, c.MB_OK | c.MB_ICONINFORMATION);
         return;
     }
-    const plan = if (job.plan) |*value| value else {
+    const plan = if (payload.plan) |*value| value else {
         releaseServiceControl(job);
         return;
     };
-    const question = if (job.action == .start) w("Start this local manual service?") else w("Stop this local manual service? Its features will be interrupted.");
+    const question = if (payload.action == .start) w("Start this local manual service?") else w("Stop this local manual service? Its features will be interrupted.");
     var process: [48]u16 = undefined;
     const host_text = if (plan.host()) |host| win.decimal("\r\nVerified service host PID: {d}", .{host.pid}, &process) else w("");
     const description = std.mem.concatWithSentinel(alloc, u16, &.{
-        question,                      w("\r\n\r\nService: "), job.key.get(), w("\r\nConfigured account: "),                                                    plan.account(),
-        w("\r\nConfigured command: "), plan.command(),         host_text,     w("\r\n\r\nThis does not change startup settings or operate on other services."),
+        question,                      w("\r\n\r\nService: "), payload.key.get(), w("\r\nConfigured account: "),                                                    plan.account(),
+        w("\r\nConfigured command: "), plan.command(),         host_text,         w("\r\n\r\nThis does not change startup settings or operate on other services."),
     }, 0) catch {
         releaseServiceControl(job);
         return;
     };
     defer alloc.free(description);
     const choice = c.MessageBoxW(app.window, description, title, c.MB_YESNO | c.MB_DEFBUTTON2 | c.MB_ICONWARNING);
-    if (choice != c.IDYES or app.page != .services or job.canceled.load(.acquire)) {
+    if (choice != c.IDYES or app.page != .services or job.isCanceled()) {
         releaseServiceControl(job);
         return;
     }
-    job.phase = .submit;
-    job.thread = std.Thread.spawn(.{}, ServiceControl.execute, .{job}) catch {
+    payload.phase = .submit;
+    job.start() catch {
         releaseServiceControl(job);
         _ = c.SetWindowTextW(app.services_summary, w("Could not dispatch the service request."));
         return;
@@ -3152,16 +3157,9 @@ fn smokeScheduledStartup() void {
     fixture.collect(32, &cancel);
     const canceled = fixture.count == 0 and fixture.partial;
     smokeExpect(canceled, "scheduled task scanner did not stop before connecting when canceled");
-    cancel.store(false, .release);
-    // The UI thread already uses an STA for accessibility. Like the actual
-    // button, the native probe must connect from its own fresh MTA thread.
-    const probe = std.Thread.spawn(.{}, scheduled_startup.Table.collect, .{ fixture, @as(u32, 32), &cancel }) catch {
-        smokeExpect(false, "Could not create a Task Scheduler probe thread");
-        return;
-    };
-    probe.join();
-    smokeExpect(fixture.count != null, "Native Task Scheduler read unavailable from the dedicated probe thread");
-    if (fixture.count) |count| {
+    smokeExpect(app.smoke_scheduled_done and app.smoke_scheduled_rows != null and c.IsWindowEnabled(app.startup_scan_button) != 0, "Native startup button did not complete its scheduled task report");
+    if (app.smoke_scheduled_done) smokeLog("Native scheduled startup button delivered its background report\r\n");
+    if (app.smoke_scheduled_rows) |count| {
         if (count != 0) smokeLog("Native read-only Task Scheduler found eligible local boot/logon tasks\r\n") else smokeLog("Native Task Scheduler read completed; no eligible tasks in the bounded smoke sample\r\n");
     } else smokeLog("Task Scheduler inventory unavailable on this Windows runner\r\n");
 }
@@ -3258,6 +3256,14 @@ fn smokeCheck() void {
         return;
     }
     if (!app.smoke_gpu_viewer_ready and within_warmup_budget) return;
+
+    if (!app.smoke_scheduled_requested) {
+        smokePage(startup_id, app.startup_tab);
+        smokePage(startup_scan_id, app.startup_scan_button);
+        app.smoke_scheduled_requested = true;
+        return;
+    }
+    if (!app.smoke_scheduled_done and within_warmup_budget) return;
 
     if (!app.smoke_background_wait) {
         smokePage(apps_id, app.apps_tab);
@@ -4138,8 +4144,8 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (app.device_request != null or app.gpu_info_requested) request();
         },
         c.WM_DESTROY => {
-            if (app.startup_scan) |scan| scan.canceled.store(true, .release);
-            if (app.service_control) |job| job.canceled.store(true, .release);
+            if (app.startup_scan) |scan| scan.cancel();
+            if (app.service_control) |job| job.cancel();
             clearAccessibleControls();
             c.PostQuitMessage(0);
         },
@@ -4286,13 +4292,11 @@ fn run() !void {
     defer {
         app.stopping.store(true, .release);
         if (app.service_control) |job| {
-            job.canceled.store(true, .release);
-            job.thread.join();
-            job.destroy();
+            job.deinit();
+            alloc.destroy(job);
         }
         if (app.startup_scan) |scan| {
-            scan.canceled.store(true, .release);
-            scan.thread.join();
+            scan.deinit();
             alloc.destroy(scan);
         }
         _ = c.SetEvent(app.wake);

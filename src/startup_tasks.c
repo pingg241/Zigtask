@@ -11,7 +11,7 @@ typedef UINT (WINAPI *StringLength)(BSTR);
 typedef struct {
     ZtStartupTask *rows;
     UINT capacity, count, folders, tasks, task_budget;
-    void *context;
+    const void *context;
     ZtStartupContinue keep_going;
     BOOL partial;
     ReleaseString release_string;
@@ -158,7 +158,7 @@ static void read_folder(StartupScan *scan, ITaskFolder *folder, UINT depth) {
     ITaskFolderCollection_Release(list);
 }
 
-int zt_startup_tasks(ZtStartupTask *out, UINT capacity, UINT task_budget, int *partial, void *context, ZtStartupContinue keep_going) {
+int zt_startup_tasks(ZtStartupTask *out, UINT capacity, UINT task_budget, int *partial, const void *context, ZtStartupContinue keep_going) {
     if (!out || !partial || capacity == 0 || capacity > 128 || task_budget == 0 || task_budget > MAX_TASKS) return -1;
     *partial = 0;
     if (keep_going && !keep_going(context)) {
