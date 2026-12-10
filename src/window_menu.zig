@@ -81,14 +81,32 @@ pub fn attach(window: c.HWND) !Handles {
         c.AppendMenuW(display, c.MF_STRING, pause_minimized_id, w("Pause refresh when &minimized")) == 0 or
         c.AppendMenuW(display, c.MF_STRING, remember_view_id, w("&Remember view settings")) == 0 or
         c.AppendMenuW(display, c.MF_SEPARATOR, 0, null) == 0) return error.ViewMenu;
-    inline for (Column.fixed_count..Column.count) |index| {
-        const title = Column.titles[index] ++ " column";
-        if (c.AppendMenuW(display, c.MF_STRING, column_command + index, w(title)) == 0)
-            return error.ViewMenu;
-    }
+    if (!appendColumns(display, null)) return error.ViewMenu;
     if (c.SetMenu(window, bar) == 0) return error.RefreshMenu;
     // The attached bar owns both popups; Windows destroys them with the window.
     return .{ .refresh = popup, .view = display };
+}
+
+fn appendColumns(menu: c.HMENU, hidden: ?Column.Hidden) bool {
+    inline for (Column.fixed_count..Column.count) |index| {
+        const column: Column = @fromBackingInt(@as(u8, index));
+        const flags: c.UINT = if (hidden) |mask|
+            if (mask & column.bit() == 0) c.MF_STRING | c.MF_CHECKED else c.MF_STRING | c.MF_UNCHECKED
+        else
+            c.MF_STRING;
+        const title = if (hidden == null) w(Column.titles[index] ++ " column") else w(Column.titles[index]);
+        if (c.AppendMenuW(menu, flags, column_command + index, title) == 0) return false;
+    }
+    return true;
+}
+
+pub fn createColumnMenu(hidden: Column.Hidden) ?c.HMENU {
+    const menu = c.CreatePopupMenu() orelse return null;
+    if (!appendColumns(menu, hidden)) {
+        _ = c.DestroyMenu(menu);
+        return null;
+    }
+    return menu;
 }
 
 pub const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal, io_monitor, endpoints };
