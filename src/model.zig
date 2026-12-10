@@ -19,9 +19,13 @@ pub const Counters = struct {
     id: Identity,
     work: u64,
 
-    pub fn delta(now: Counters, before: Counters, capacity: u64) ?u16 {
+    pub fn workDelta(now: Counters, before: Counters) ?u64 {
         if (!now.id.same(before.id) or now.work < before.work) return null;
-        return percent(now.work - before.work, capacity);
+        return now.work - before.work;
+    }
+
+    pub fn delta(now: Counters, before: Counters, capacity: u64) ?u16 {
+        return percent(now.workDelta(before) orelse return null, capacity);
     }
 };
 

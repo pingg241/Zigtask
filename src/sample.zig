@@ -12,6 +12,8 @@ pub const Row = struct {
     parent: u32,
     memory: ?usize = null,
     cpu: ?u16 = null,
+    work_delta: ?u64 = null,
+    session: ?u32 = null,
 
     fn byPid(_: void, a: Row, b: Row) bool {
         return a.counters.id.pid < b.counters.id.pid;
@@ -22,6 +24,7 @@ pub const Snapshot = struct {
     rows: std.ArrayList(Row) = .empty,
     times: ?model.SystemTime = null,
     cpu_span: ?model.CapacitySample = null,
+    capacity: ?u64 = null,
     cpu: ?u16 = null,
     memory: ?c.MEMORYSTATUSEX = null,
     truncated: bool = false,
@@ -39,7 +42,7 @@ pub const Snapshot = struct {
         return &self.rows.items[i];
     }
 
-    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler) !void {
+    pub fn collect(self: *Snapshot, previous: *const Snapshot, allocator: std.mem.Allocator, fallback: *cpu_fallback.Sampler, include_sessions: bool) !void {
         self.rows.clearRetainingCapacity();
         self.truncated = false;
         const groups = c.GetActiveProcessorGroupCount();
@@ -68,6 +71,7 @@ pub const Snapshot = struct {
             }
             if (fallback.query != null) fallback.close();
         }
+        self.capacity = capacity;
         var mem: c.MEMORYSTATUSEX = .{ .dwLength = @sizeOf(c.MEMORYSTATUSEX) };
         self.memory = if (c.GlobalMemoryStatusEx(&mem) != 0) mem else null;
         var started: c.FILETIME = undefined;
@@ -85,10 +89,12 @@ pub const Snapshot = struct {
                 .parent = entry.th32ParentProcessID,
             };
             row.name[row.name.len - 1] = 0;
-            readCounters(&row, win.ticks(started));
-            if (capacity) |span| {
-                if (previous.lookup(row.counters.id.pid)) |old| row.cpu = row.counters.delta(old.counters, span);
-            }
+            const old = previous.lookup(row.counters.id.pid);
+            readCounters(&row, win.ticks(started), if (include_sessions) .{ .previous = old } else null);
+            if (old) |before| row.work_delta = row.counters.workDelta(before.counters);
+            if (capacity) |span| if (row.work_delta) |work| {
+                row.cpu = model.percent(work, span);
+            };
             try self.rows.append(allocator, row);
             if (c.Process32NextW(snap, &entry) == 0) {
                 if (c.GetLastError() != c.ERROR_NO_MORE_FILES) return error.EnumerationFailed;
@@ -120,7 +126,9 @@ fn processTimes(handle: c.HANDLE, pid: u32) ?model.Counters {
     return .{ .id = .{ .pid = pid, .born = win.ticks(created) }, .work = win.ticks(kernel) + win.ticks(user) };
 }
 
-fn readCounters(row: *Row, snapshot_start: u64) void {
+const SessionLookup = struct { previous: ?*const Row };
+
+fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup) void {
     const pid = row.counters.id.pid;
     const handle = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return;
     defer _ = c.CloseHandle(handle);
@@ -128,6 +136,16 @@ fn readCounters(row: *Row, snapshot_start: u64) void {
     // A new holder of a recycled PID cannot supply counters for this snapshot.
     if (times.id.born > snapshot_start) return;
     row.counters = times;
+    if (session) |lookup| {
+        if (lookup.previous) |old| {
+            if (times.id.same(old.counters.id)) row.session = old.session;
+        }
+        // Keep the revalidated process handle open during this PID-based query.
+        if (row.session == null) {
+            var session_id: u32 = 0;
+            if (c.ProcessIdToSessionId(pid, &session_id) != 0) row.session = session_id;
+        }
+    }
     var memory: c.PROCESS_MEMORY_COUNTERS = undefined;
     if (c.GetProcessMemoryInfo(handle, &memory, @sizeOf(@TypeOf(memory))) != 0) row.memory = memory.WorkingSetSize;
 }
