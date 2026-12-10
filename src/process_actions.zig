@@ -3,9 +3,9 @@ const c = win.c;
 const identity = @import("model.zig").Identity;
 const policy = @import("action_policy.zig");
 
-pub const Result = enum { denied, stale, unavailable, already_exited, request_sent, priority_set, eco_set, eco_unsupported };
+pub const Result = enum { denied, stale, unavailable, already_exited, request_sent, priority_set, eco_set, eco_unsupported, affinity_set, affinity_unsupported, invalid_affinity };
 pub const Priority = enum { below, normal, above };
-const Operation = union(enum) { terminate, priority: Priority, eco: bool };
+const Operation = union(enum) { terminate, priority: Priority, eco: bool, affinity: usize };
 
 pub fn endSelected(expected: identity, enabled: bool) Result {
     return execute(expected, enabled, .terminate);
@@ -17,6 +17,32 @@ pub fn setSelectedPriority(expected: identity, enabled: bool, priority: Priority
 
 pub fn setSelectedEco(expected: identity, enabled: bool, throttle: bool) Result {
     return execute(expected, enabled, .{ .eco = throttle });
+}
+
+pub const Affinity = struct { current: usize, active: usize };
+
+fn affinityOf(handle: c.HANDLE) ?Affinity {
+    var current: usize = 0;
+    var active: usize = 0;
+    const groups = c.GetActiveProcessorGroupCount();
+    if (groups != 1 or c.GetProcessAffinityMask(handle, &current, &active) == 0 or
+        !policy.validAffinity(current, active, groups)) return null;
+    return .{ .current = current, .active = active };
+}
+
+pub fn queryAffinity(expected: identity) ?Affinity {
+    if (expected.born == 0) return null;
+    const handle = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, expected.pid) orelse return null;
+    defer _ = c.CloseHandle(handle);
+    const current = liveIdentity(handle) orelse return null;
+    return if (expected.same(current) and c.WaitForSingleObject(handle, 0) == c.WAIT_TIMEOUT)
+        affinityOf(handle)
+    else
+        null;
+}
+
+pub fn setSelectedAffinity(expected: identity, enabled: bool, mask: usize) Result {
+    return execute(expected, enabled, .{ .affinity = mask });
 }
 
 pub fn queryEco(handle: c.HANDLE) ?bool {
@@ -31,19 +57,14 @@ fn execute(expected: identity, enabled: bool, operation: Operation) Result {
     if (!enabled or expected.pid <= 4 or expected.pid == own or expected.born == 0) return .denied;
     const change: u32 = switch (operation) {
         .terminate => c.PROCESS_TERMINATE,
-        .priority, .eco => c.PROCESS_SET_INFORMATION,
+        .priority, .eco, .affinity => c.PROCESS_SET_INFORMATION,
     };
     const access = @as(u32, c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE) | change;
     const handle = c.OpenProcess(access, 0, expected.pid) orelse return .unavailable;
     defer _ = c.CloseHandle(handle);
 
     // The one handle pins the process object for every check and for the action.
-    var created: c.FILETIME = undefined;
-    var ended: c.FILETIME = undefined;
-    var kernel: c.FILETIME = undefined;
-    var user: c.FILETIME = undefined;
-    if (c.GetProcessTimes(handle, &created, &ended, &kernel, &user) == 0) return .unavailable;
-    const verified: identity = .{ .pid = c.GetProcessId(handle), .born = win.ticks(created) };
+    const verified = liveIdentity(handle) orelse return .unavailable;
     if (!expected.same(verified)) return .stale;
     const facts: policy.Facts = .{
         .enabled = enabled,
@@ -78,6 +99,15 @@ fn execute(expected: identity, enabled: bool, operation: Operation) Result {
             }
             break :blk .eco_set;
         },
+        .affinity => |requested| blk: {
+            const groups = c.GetActiveProcessorGroupCount();
+            if (groups != 1) break :blk .affinity_unsupported;
+            const masks = affinityOf(handle) orelse break :blk .unavailable;
+            if (!policy.validAffinity(requested, masks.active, groups)) break :blk .invalid_affinity;
+            if (c.SetProcessAffinityMask(handle, requested) == 0) break :blk .unavailable;
+            const after = affinityOf(handle) orelse break :blk .unavailable;
+            break :blk if (after.current == requested) .affinity_set else .unavailable;
+        },
         .priority => |level| blk: {
             const value: u32 = switch (level) {
                 .below => c.BELOW_NORMAL_PRIORITY_CLASS,
@@ -87,6 +117,15 @@ fn execute(expected: identity, enabled: bool, operation: Operation) Result {
             break :blk if (c.SetPriorityClass(handle, value) != 0 and c.GetPriorityClass(handle) == value) .priority_set else .unavailable;
         },
     };
+}
+
+fn liveIdentity(handle: c.HANDLE) ?identity {
+    var created: c.FILETIME = undefined;
+    var ended: c.FILETIME = undefined;
+    var kernel: c.FILETIME = undefined;
+    var user: c.FILETIME = undefined;
+    if (c.GetProcessTimes(handle, &created, &ended, &kernel, &user) == 0) return null;
+    return .{ .pid = c.GetProcessId(handle), .born = win.ticks(created) };
 }
 
 fn session(pid: u32) ?u32 {

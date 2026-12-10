@@ -77,6 +77,7 @@ const app_group_id = 133;
 const startup_filter_id = 134;
 const startup_settings_id = 135;
 const net_pid_id = 136;
+const affinity_id = 137;
 const Refresh = menus.Refresh;
 const sample_timer = menus.sample_timer;
 const topmost_id = menus.topmost_id;
@@ -117,7 +118,9 @@ const App = struct {
     end_task: c.HWND = null,
     priority: c.HWND = null,
     eco: c.HWND = null,
+    affinity: c.HWND = null,
     allow_eco: bool = false,
+    allow_affinity: bool = false,
     allow_priority: bool = false,
     allow_end_task: bool = false,
     processes_tab: c.HWND = null,
@@ -431,7 +434,7 @@ fn layout() void {
         move(button, p.x, p.y, p.width, px(29));
     }
     const shift = navigation.bodyShift();
-    const extra: i32 = if (app.allow_end_task or app.allow_priority or app.allow_eco) 104 else 0;
+    const extra: i32 = if (app.allow_end_task or app.allow_priority or app.allow_eco or app.allow_affinity) 104 else 0;
     move(app.label, gap, px(86) + shift, px(54), px(24));
     move(app.edit, px(68), px(81) + shift, width - px(266 + extra), px(28));
     move(app.tree_toggle, width - px(183 + extra), px(80) + shift, px(68), px(30));
@@ -439,6 +442,7 @@ fn layout() void {
     move(app.end_task, width - px(108), px(80) + shift, px(96), px(30));
     move(app.priority, width - px(108), px(80) + shift, px(96), px(30));
     move(app.eco, width - px(108), px(80) + shift, px(96), px(30));
+    move(app.affinity, width - px(108), px(80) + shift, px(96), px(30));
 
     for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.cores_summary, app.gpu_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
@@ -497,7 +501,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -696,6 +700,7 @@ fn controls() !void {
     if (app.allow_end_task) app.end_task = try child(w("BUTTON"), w("End task"), c.WS_TABSTOP, end_id);
     if (app.allow_priority) app.priority = try child(w("BUTTON"), w("Priority"), c.WS_TABSTOP, priority_id);
     if (app.allow_eco) app.eco = try child(w("BUTTON"), w("EcoQoS"), c.WS_TABSTOP, eco_id);
+    if (app.allow_affinity) app.affinity = try child(w("BUTTON"), w("Affinity"), c.WS_TABSTOP, affinity_id);
     app.list = try makeList(list_id, Column.titles, Column.widths, 1);
     applyProcessColumnVisibility(Column.default_hidden);
     updateProcessSortMarker();
@@ -777,6 +782,7 @@ fn switchPage(page: Page) void {
     if (app.end_task != null) _ = c.ShowWindow(app.end_task, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.priority != null) _ = c.ShowWindow(app.priority, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.eco != null) _ = c.ShowWindow(app.eco, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
+    if (app.affinity != null) _ = c.ShowWindow(app.affinity, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.apps_list, app.apps_summary, app.app_group_button }) |h|
         _ = c.ShowWindow(h, if (page == .applications) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit }) |h|
@@ -1900,7 +1906,7 @@ fn confirmEndTask() void {
         .unavailable => w("The process could not be accessed or the request was refused."),
         .already_exited => w("The process has already exited."),
         .request_sent => w("Windows accepted the termination request. Refreshing the process list."),
-        .priority_set, .eco_set, .eco_unsupported => unreachable,
+        .priority_set, .eco_set, .eco_unsupported, .affinity_set, .affinity_unsupported, .invalid_affinity => unreachable,
     };
     if (result == .request_sent) request();
     _ = c.MessageBoxW(app.window, message, w("End task"), c.MB_OK | c.MB_ICONINFORMATION);
@@ -2114,6 +2120,25 @@ fn smokeEndTask() void {
         .eco_unsupported => smokeLog("Execution throttling unsupported; policy tests still exercised\r\n"),
         else => smokeExpect(false, "disposable child EcoQoS not allowed"),
     }
+    if (c.GetActiveProcessorGroupCount() == 1) {
+        const masks = process_actions.queryAffinity(key);
+        var ok = false;
+        if (masks) |original| {
+            const one_cpu = @as(usize, 1) << @intCast(@ctz(original.current));
+            const stale: model.Identity = .{ .pid = key.pid, .born = key.born +% 1 };
+            const denied = process_actions.setSelectedAffinity(key, false, one_cpu) == .denied and
+                process_actions.setSelectedAffinity(stale, true, one_cpu) == .stale and
+                process_actions.setSelectedAffinity(key, true, 0) == .invalid_affinity;
+            const applied = process_actions.setSelectedAffinity(key, true, one_cpu) == .affinity_set;
+            const single = process_actions.queryAffinity(key);
+            const restored = process_actions.setSelectedAffinity(key, true, original.current) == .affinity_set;
+            const after = process_actions.queryAffinity(key);
+            ok = denied and applied and single != null and single.?.current == one_cpu and
+                restored and after != null and after.?.current == original.current;
+        }
+        smokeExpect(ok, "affinity change or restoration failed in disposable owned child");
+        if (ok) smokeLog("Guarded native affinity checked and restored on the disposable child only\r\n");
+    } else smokeLog("Native affinity disabled on multi-group topology\r\n");
     smokeExpect(process_actions.endSelected(key, false) == .denied, "end task was not opt-in");
     smokeExpect(process_actions.endSelected(.{ .pid = key.pid, .born = key.born +% 1 }, true) == .stale, "end task accepted stale process identity");
     smokeExpect(process_actions.endSelected(key, true) == .request_sent, "disposable same-user child not accepted");
@@ -2198,6 +2223,48 @@ fn confirmEco() void {
         else => w("Could not verify or change this process's execution throttling."),
     };
     _ = c.MessageBoxW(app.window, message, w("EcoQoS"), c.MB_OK);
+}
+
+fn confirmAffinity() void {
+    if (!app.allow_affinity or app.page != .processes) return;
+    const row = selected() orelse return;
+    const id = row.counters.id;
+    const caption = row.name;
+    const masks = process_actions.queryAffinity(id) orelse {
+        _ = c.MessageBoxW(app.window, w("Affinity requires a verified process on a single processor group."), w("Processor affinity"), c.MB_OK);
+        return;
+    };
+    const menu = c.CreatePopupMenu() orelse return;
+    defer _ = c.DestroyMenu(menu);
+    if (c.AppendMenuW(menu, c.MF_STRING, 1, w("All currently active CPUs")) == 0) return;
+    var caption_buf: [32]u16 = undefined;
+    var remaining = masks.active;
+    while (remaining != 0) {
+        const i = @ctz(remaining);
+        const mask = @as(usize, 1) << @intCast(i);
+        const text = win.decimal("Only CPU {d}", .{i}, &caption_buf);
+        if (c.AppendMenuW(menu, c.MF_STRING, @as(usize, i) + 2, text) == 0) return;
+        remaining &= ~mask;
+    }
+    var rect: c.RECT = undefined;
+    if (c.GetWindowRect(app.affinity, &rect) == 0) return;
+    const choice = c.TrackPopupMenuEx(menu, c.TPM_RETURNCMD | c.TPM_NONOTIFY, rect.left, rect.bottom, app.window, null);
+    const mask = if (choice == 1) masks.active else if (choice >= 2 and choice < 2 + @bitSizeOf(usize))
+        @as(usize, 1) << @intCast(choice - 2)
+    else
+        return;
+    if (mask == masks.current) return;
+    var text: [144]u16 = undefined;
+    const detail = if (choice == 1)
+        win.decimal("\r\nPID {d}\r\nAllow all {d} active logical CPUs?", .{ id.pid, @popCount(mask) }, &text)
+    else
+        win.decimal("\r\nPID {d}\r\nLimit this process to logical CPU {d}?", .{ id.pid, @ctz(mask) }, &text);
+    const prompt = std.mem.concatWithSentinel(alloc, u16, &.{ std.mem.sliceTo(&caption, 0), detail }, 0) catch return;
+    defer alloc.free(prompt);
+    if (c.MessageBoxW(app.window, prompt.ptr, w("Confirm processor affinity"), c.MB_YESNO | c.MB_DEFBUTTON2) != c.IDYES) return;
+    if (process_actions.setSelectedAffinity(id, app.allow_affinity, mask) != .affinity_set) {
+        _ = c.MessageBoxW(app.window, w("Windows could not verify or apply that affinity."), w("Processor affinity"), c.MB_OK);
+    } else request();
 }
 
 fn updateSummary() void {
@@ -3187,6 +3254,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == end_id and wp >> 16 == c.BN_CLICKED) confirmEndTask();
             if (id == priority_id and wp >> 16 == c.BN_CLICKED) confirmPriority();
             if (id == eco_id and wp >> 16 == c.BN_CLICKED) confirmEco();
+            if (id == affinity_id and wp >> 16 == c.BN_CLICKED) confirmAffinity();
             if (id == run_task_id and wp >> 16 == c.BN_CLICKED) runNewTask();
             if (id == processes_id and wp >> 16 == c.BN_CLICKED) switchPage(.processes);
             if (id == performance_id and wp >> 16 == c.BN_CLICKED) switchPage(.performance);
@@ -3377,6 +3445,7 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
     app.allow_end_task = mode == .allow_end_task;
     app.allow_priority = mode == .allow_priority;
     app.allow_eco = mode == .allow_eco;
+    app.allow_affinity = mode == .allow_affinity;
     if (app.smoke) smokeLog("Smoke started\r\n");
     run() catch |err| {
         if (app.smoke) {

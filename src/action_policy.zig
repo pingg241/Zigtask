@@ -67,3 +67,16 @@ test "end task fails closed for unknown or unsafe targets" {
     f.protected = true;
     try std.testing.expectEqual(Rejection.unsafe_target, rejection(f).?);
 }
+
+pub fn validAffinity(requested: usize, active: usize, groups: u16) bool {
+    return groups == 1 and requested != 0 and requested & ~active == 0;
+}
+
+test "affinity rejects empty, inactive, and multi-group masks" {
+    try std.testing.expect(validAffinity(0b100, 0b101, 1));
+    try std.testing.expect(validAffinity(0b101, 0b101, 1));
+    try std.testing.expect(!validAffinity(0, 0b101, 1));
+    try std.testing.expect(!validAffinity(0b010, 0b101, 1));
+    try std.testing.expect(!validAffinity(0b001, 0b101, 2));
+    try std.testing.expect(!validAffinity(0b001, 0b101, 0));
+}
