@@ -282,6 +282,7 @@ const App = struct {
     file_requested: bool = false,
     file_pending: bool = false,
     file_problem: bool = false,
+    file_input_issue: enum { none, one_file, too_long, unavailable } = .none,
     file_work: [1024]u16 = undefined,
     file_work_len: usize = 0,
     file_work_revision: u64 = 0,
@@ -958,6 +959,7 @@ fn switchPage(page: Page) void {
     if (page != .services) if (app.service_control) |job| job.cancel();
     if (page != .processes) if (app.process_inspection) |job| job.cancel();
     app.page = page;
+    c.DragAcceptFiles(app.window, @intFromBool(page == .file_usage));
     app.wants_performance.store(page == .performance, .release);
     app.wants_users.store(page == .users, .release);
     setOptionalProcessSampling(page);
@@ -1254,6 +1256,16 @@ fn coreCell(row: *const core_model.Row, column: i32, buf: []u16) []const u16 {
 
 fn inspectSelectedFile() void {
     if (app.page != .file_usage) return;
+    const len: usize = @intCast(c.GetWindowTextLengthW(app.file_edit));
+    if (len >= app.file_staged.len) {
+        app.file_input_issue = .too_long;
+        app.file_generation +%= 1;
+        app.file_requested = false;
+        app.file_pending = false;
+        updateFileUsage();
+        return;
+    }
+    app.file_input_issue = .none;
     app.file_staged_len = @intCast(c.GetWindowTextW(app.file_edit, &app.file_staged, app.file_staged.len));
     app.file_generation +%= 1;
     app.file_requested = app.file_staged_len > 0;
@@ -1263,18 +1275,47 @@ fn inspectSelectedFile() void {
     request();
 }
 
+fn dropFileUsage(drop: c.HDROP) void {
+    defer c.DragFinish(drop);
+    if (app.page != .file_usage) return;
+    if (c.DragQueryFileW(drop, std.math.maxInt(c.UINT), null, 0) != 1) {
+        app.file_input_issue = .one_file;
+        updateFileUsage();
+        return;
+    }
+    const length = c.DragQueryFileW(drop, 0, null, 0);
+    var path: [1024]u16 = undefined;
+    if (length >= path.len) {
+        app.file_input_issue = .too_long;
+        updateFileUsage();
+        return;
+    }
+    if (length == 0 or c.DragQueryFileW(drop, 0, &path, path.len) != length or c.SetWindowTextW(app.file_edit, &path) == 0) {
+        app.file_input_issue = .unavailable;
+        updateFileUsage();
+        return;
+    }
+    inspectSelectedFile();
+}
+
 fn updateFileUsage() void {
+    @setEvalBranchQuota(2600);
     const ready_result = app.file_generation == app.file_revisions[app.front];
     const result = &app.file_rows[app.front];
     updateReadOnlyList(app.file_list, if (ready_result) result.count else 0);
     var buf: [128]u16 = undefined;
-    const message = if (app.file_problem) w("Sampling failed; select Inspect to retry.") else if (app.file_pending and !ready_result) w("Checking the selected file...") else if (!ready_result) w("Enter a local file path and choose Inspect.") else switch (result.state) {
-        .initial => w("Enter a local file path and choose Inspect."),
-        .invalid_path => w("Choose an ordinary file on a fixed local drive."),
-        .missing => w("That file was not found."),
-        .unavailable => w("Restart Manager could not read usage for this file."),
-        .limited => w("The reported results exceed the display limit."),
-        .complete => win.decimal("Restart Manager reported {d} processes. Zero is not a guarantee that a file is unused.", .{result.count}, &buf),
+    const message = switch (app.file_input_issue) {
+        .one_file => w("Drop exactly one file at a time."),
+        .too_long => w("That path is too long. No truncated path was inspected."),
+        .unavailable => w("Windows could not read the dropped path."),
+        .none => if (app.file_problem) w("Sampling failed; select Inspect to retry.") else if (app.file_pending and !ready_result) w("Checking the selected file...") else if (!ready_result) w("Drop one local file, or enter a path and choose Inspect.") else switch (result.state) {
+            .initial => w("Drop one local file, or enter a path and choose Inspect."),
+            .invalid_path => w("Choose an ordinary file on a fixed local drive."),
+            .missing => w("That file was not found."),
+            .unavailable => w("Restart Manager could not read usage for this file."),
+            .limited => w("The reported results exceed the display limit."),
+            .complete => win.decimal("Restart Manager reported {d} processes. Zero is not a guarantee that a file is unused.", .{result.count}, &buf),
+        },
     };
     _ = c.SetWindowTextW(app.file_summary, message);
 }
@@ -2532,6 +2573,44 @@ fn confirmEndTask() void {
     _ = c.MessageBoxW(app.window, message, w("End task"), c.MB_OK | c.MB_ICONINFORMATION);
 }
 
+fn sendFixtureDrop(path: [:0]const u16, count: usize) bool {
+    const Drop = c.DROPFILES;
+    // Native DROPFILES followed by UTF-16 paths, each terminated, then a
+    // second terminator. Windows will release this block via DragFinish.
+    const chars = count * (path.len + 1) + 1;
+    const handle = c.GlobalAlloc(c.GMEM_MOVEABLE | c.GMEM_ZEROINIT, @sizeOf(Drop) + chars * @sizeOf(u16)) orelse return false;
+    const memory = c.GlobalLock(handle) orelse {
+        _ = c.GlobalFree(handle);
+        return false;
+    };
+    const header: *Drop = @ptrCast(@alignCast(memory));
+    header.* = .{ .pFiles = @sizeOf(Drop), .pt = .{}, .fNC = 0, .fWide = 1 };
+    const bytes: [*]u8 = @ptrCast(header);
+    const paths: [*]u16 = @ptrCast(@alignCast(bytes + @sizeOf(Drop)));
+    for (0..count) |idx| @memcpy(paths[idx * (path.len + 1) ..][0..path.len], path);
+    _ = c.GlobalUnlock(handle);
+    _ = c.SendMessageW(app.window, c.WM_DROPFILES, @intFromPtr(handle), 0);
+    return true;
+}
+
+fn smokeFileInput(path: [:0]const u16) void {
+    const active = c.GetWindowLongPtrW(app.window, c.GWL_EXSTYLE) & c.WS_EX_ACCEPTFILES != 0;
+    const sent = sendFixtureDrop(path, 1);
+    const staged = sent and app.file_input_issue == .none and std.mem.eql(u16, app.file_staged[0..app.file_staged_len], path);
+    const prior = app.file_generation;
+    const multi = sendFixtureDrop(path, 2) and app.file_input_issue == .one_file and app.file_generation == prior;
+    var long_path: [1024:0]u16 = @splat('a');
+    long_path[0..3].* = .{ 'C', ':', '\\' };
+    const long_drop = sendFixtureDrop(&long_path, 1) and app.file_input_issue == .too_long and app.file_generation == prior;
+    const input = c.SetWindowTextW(app.file_edit, &long_path) != 0;
+    inspectSelectedFile();
+    const long_edit = input and app.file_input_issue == .too_long and !app.file_requested;
+    _ = c.SetWindowTextW(app.file_edit, w(""));
+    const ok = active and staged and multi and long_drop and long_edit;
+    smokeExpect(ok, "native file drop lost path or inspected a truncated or ambiguous file");
+    if (ok) smokeLog("Native single-file drop queued the exact path; multi-file and overlong input rejected\r\n");
+}
+
 fn smokeFileUsage() void {
     var temp: [c.MAX_PATH]u16 = undefined;
     var path: [c.MAX_PATH]u16 = undefined;
@@ -2547,6 +2626,7 @@ fn smokeFileUsage() void {
     };
     defer alloc.destroy(allocation);
     const n = std.mem.indexOfScalar(u16, &path, 0) orelse return;
+    smokeFileInput(path[0..n :0]);
     file_usage.inspect(path[0..n :0], allocation);
     smokeExpect(allocation.state == .complete, "Restart Manager did not finish the temporary-file usage query");
     if (allocation.state == .complete) smokeLog("Read-only temporary file usage query completed\r\n");
@@ -4324,11 +4404,13 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 app.file_requested = false;
                 app.file_pending = false;
                 app.file_problem = false;
+                app.file_input_issue = .none;
                 updateFileUsage();
             }
             if (id == services_filter_id and wp >> 16 == c.EN_CHANGE and app.services_list != null)
                 updateServices(serviceSelectionKey());
         },
+        c.WM_DROPFILES => if (wp != 0) dropFileUsage(@ptrFromInt(wp)),
         c.WM_CONTEXTMENU => {
             if (columnMenuAnchor(@ptrFromInt(wp), contextPoint(lp))) |point| contextColumns(point) else if (app.page == .processes and wp == @intFromPtr(app.list))
                 contextProcess(lp)
