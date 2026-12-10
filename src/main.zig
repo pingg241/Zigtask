@@ -95,6 +95,7 @@ const Refresh = enum(u16) {
 };
 const cores_id = 126;
 const cores_list_id = 127;
+const ServiceTarget = struct { id: model.Identity, before_revision: u64 };
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage, cores, gpu_engines };
 const graph_class = w("ZigtaskPerformance");
 const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
@@ -171,6 +172,7 @@ const App = struct {
     services_filter: c.HWND = null,
     service_index: [service_model.Table.limit]u16 = undefined,
     service_visible: usize = 0,
+    service_target: ?ServiceTarget = null,
     services_active: std.atomic.Value(bool) = .init(false),
     services_requested: std.atomic.Value(bool) = .init(false),
     services_revision: [2]u64 = .{ 0, 0 },
@@ -889,6 +891,23 @@ fn appCell(row: *const app_model.Row, column: i32, text: []u16) []const u16 {
     };
 }
 
+fn serviceTargetLive(id: model.Identity) bool {
+    const row = snapshot().lookup(id.pid) orelse return false;
+    return id.same(row.counters.id);
+}
+
+fn showServices() void {
+    app.service_target = null;
+    switchPage(.services);
+}
+
+fn showServicesFor(id: model.Identity) void {
+    if (!serviceTargetLive(id)) return;
+    _ = c.SetWindowTextW(app.services_filter, w(""));
+    app.service_target = .{ .id = id, .before_revision = app.services_revision[app.front] };
+    switchPage(.services);
+}
+
 fn requestServices() void {
     app.services_requested.store(true, .release);
     request();
@@ -929,7 +948,14 @@ fn updateServices(keep: ?ServiceKey) void {
     const n: usize = @intCast(c.GetWindowTextW(app.services_filter, &query, query.len));
     app.service_visible = 0;
     var restore: ?usize = null;
-    for (table.items(), 0..) |*row, i| {
+    const target = app.service_target;
+    const identity_alive = if (target) |scope| serviceTargetLive(scope.id) else true;
+    const refreshed = if (target) |scope| scope.before_revision != app.services_revision[app.front] else true;
+    const entries = if (identity_alive and refreshed) table.items() else table.items()[0..0];
+    for (entries, 0..) |*row, i| {
+        if (target) |scope| {
+            if (row.pid != scope.id.pid) continue;
+        }
         if (n > 0 and !containsOrdinal(row.key.get(), query[0..n]) and !containsOrdinal(row.display.get(), query[0..n])) continue;
         if (keep) |*key| {
             if (row.key_complete and restore == null and c.CompareStringOrdinal(
@@ -946,9 +972,12 @@ fn updateServices(keep: ?ServiceKey) void {
     updateReadOnlyList(app.services_list, app.service_visible);
     setServiceSelection(restore);
     var buf: [128]u16 = undefined;
-    const status = if (!table.queried) w("Reading the local service list...") else if (table.unavailable) w("Local service list unavailable to this account.") else win.decimal("{d}{s} visible Windows services. Read-only. Drivers excluded.", .{
-        table.count, if (table.truncated) "+" else "",
-    }, &buf);
+    const status = if (!identity_alive) w("Process changed or exited. Esc clears the PID filter.") else if (!refreshed or !table.queried)
+        w("Reading a fresh local service list...")
+    else if (table.unavailable) w("Local service list unavailable to this account.") else if (target) |scope|
+        win.decimal("PID {d}: {d} services   |   Esc clears", .{ scope.id.pid, app.service_visible }, &buf)
+    else
+        win.decimal("{d}{s} visible Windows services. Read-only. Drivers excluded.", .{ app.service_visible, if (table.truncated) "+" else "" }, &buf);
     _ = c.SetWindowTextW(app.services_summary, status);
 }
 
@@ -1339,14 +1368,15 @@ fn architectureName(architecture: ?sampler.Architecture) []const u8 {
     };
 }
 
-const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name };
+const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services };
 
 fn createProcessMenu(has_identity: bool) ?c.HMENU {
     const menu = c.CreatePopupMenu() orelse return null;
     const detail_flags: c.UINT = if (has_identity) c.MF_STRING else c.MF_STRING | c.MF_GRAYED;
     if (c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.details), w("&Details")) == 0 or
         c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_pid), w("Copy &PID")) == 0 or
-        c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_name), w("Copy &name")) == 0)
+        c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_name), w("Copy &name")) == 0 or
+        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.services), w("Go to &services")) == 0)
     {
         _ = c.DestroyMenu(menu);
         return null;
@@ -1417,6 +1447,7 @@ fn contextProcess(lp: c.LPARAM) void {
         @backingInt(ProcessCommand.details) => if (snapshot().lookup(id.pid)) |current| {
             if (id.same(current.counters.id)) showProcessDetails(current);
         },
+        @backingInt(ProcessCommand.services) => showServicesFor(id),
         @backingInt(ProcessCommand.copy_pid), @backingInt(ProcessCommand.copy_name) => {
             var buf: [16]u16 = undefined;
             const text = if (selected_command == @backingInt(ProcessCommand.copy_pid))
@@ -1782,8 +1813,10 @@ fn smokeCheck() void {
     if (createProcessMenu(false)) |menu| {
         defer _ = c.DestroyMenu(menu);
         const unavailable = c.GetMenuState(menu, @backingInt(ProcessCommand.details), c.MF_BYCOMMAND);
-        smokeExpect(c.GetMenuItemCount(menu) == 3 and unavailable != std.math.maxInt(c.UINT) and
-            unavailable & c.MF_GRAYED != 0, "native process menu did not gate unverified Details");
+        const unavailable_services = c.GetMenuState(menu, @backingInt(ProcessCommand.services), c.MF_BYCOMMAND);
+        smokeExpect(c.GetMenuItemCount(menu) == 4 and unavailable != std.math.maxInt(c.UINT) and
+            unavailable & c.MF_GRAYED != 0 and unavailable_services != std.math.maxInt(c.UINT) and
+            unavailable_services & c.MF_GRAYED != 0, "native process menu did not gate unverified details or service scope");
     } else smokeExpect(false, "native process menu creation failed");
     smokeExpect(current, "system CPU or memory missing");
     smokeExpect(io.disk.first != null and io.disk.second != null, "disk read or write rate missing");
@@ -1942,6 +1975,14 @@ fn smokeCheck() void {
             }
         }
         smokeExpect(checked_service, "no accessible configurations in the service probe");
+    }
+    if (row) |self| {
+        showServicesFor(self.counters.id);
+        smokeExpect(app.page == .services and app.service_target != null and
+            app.service_target.?.id.same(self.counters.id) and app.service_visible == 0, "service navigation did not scope to verified PID or wait for a fresh service sample");
+        showServices();
+        smokeExpect(app.service_target == null, "ordinary Services page retained the PID filter");
+        if (app.passed) smokeLog("Verified process-to-services identity and fresh-snapshot guard\r\n");
     }
     smokePage(apps_id, app.apps_tab);
     const application_rows = &app.app_rows[app.front];
@@ -2150,7 +2191,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == device_track_id and wp >> 16 == c.BN_CLICKED and app.page == .devices) trackSelectedDevice();
             if (id == users_id and wp >> 16 == c.BN_CLICKED) switchPage(.users);
             if (id == startup_id and wp >> 16 == c.BN_CLICKED) switchPage(.startup);
-            if (id == services_id and wp >> 16 == c.BN_CLICKED) switchPage(.services);
+            if (id == services_id and wp >> 16 == c.BN_CLICKED) showServices();
             if (id == apps_id and wp >> 16 == c.BN_CLICKED) switchPage(.applications);
             if (id == net_id and wp >> 16 == c.BN_CLICKED) switchPage(.endpoints);
             if (id == file_id and wp >> 16 == c.BN_CLICKED) switchPage(.file_usage);
@@ -2178,8 +2219,11 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (wp != 0) {
                 const keep = if (selected()) |r| r.counters.id else null;
                 const old = snapshot();
-                const changed_services = app.page == .services and app.services_revision[app.front] != app.services_revision[app.front ^ 1];
-                const keep_service = if (changed_services) serviceSelectionKey() else null;
+                const on_services = app.page == .services;
+                const changed_services = on_services and app.services_revision[app.front] != app.services_revision[app.front ^ 1];
+                const scope = if (on_services) app.service_target else null;
+                const was_live = if (scope) |target| serviceTargetLive(target.id) else false;
+                const keep_service = if (changed_services or scope != null) serviceSelectionKey() else null;
                 app.front ^= 1;
                 if (sameOrder(old, snapshot())) {
                     _ = c.InvalidateRect(app.list, null, 0);
@@ -2206,7 +2250,8 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 }
                 if (app.page == .users) updateUsers();
                 if (app.page == .startup) updateStartup();
-                if (changed_services) updateServices(keep_service);
+                const scope_changed = if (scope) |target| was_live != serviceTargetLive(target.id) else false;
+                if (changed_services or scope_changed) updateServices(keep_service);
                 if (app.page == .applications) updateApps();
                 if (app.file_generation == app.file_revisions[app.front]) app.file_pending = false;
                 if (app.page == .endpoints) updateEndpoints();
@@ -2237,6 +2282,7 @@ fn shortcut(msg: *const c.MSG) bool {
     switch (msg.wParam) {
         '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
+            if (msg.wParam == '6') app.service_target = null;
             switchPage(switch (msg.wParam) {
                 '1' => .processes,
                 '2' => .performance,
@@ -2265,6 +2311,11 @@ fn shortcut(msg: *const c.MSG) bool {
             _ = c.SendMessageW(app.edit, c.EM_SETSEL, 0, -1);
         },
         c.VK_ESCAPE => {
+            if (app.page == .services and app.service_target != null) {
+                app.service_target = null;
+                updateServices(null);
+                return true;
+            }
             if (app.page != .processes) return false;
             _ = c.SetWindowTextW(app.edit, w(""));
             _ = c.SetFocus(app.list);
