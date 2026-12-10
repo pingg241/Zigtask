@@ -1,4 +1,5 @@
 import csv
+from datetime import datetime, timedelta, timezone
 import json
 import tempfile
 import unittest
@@ -36,9 +37,54 @@ class CompareTest(unittest.TestCase):
                     encoding="utf-8",
                 )
 
+    def record_timestamps(self):
+        start = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
+        for trial in self.manifest["trials"]:
+            for name in trial["order"]:
+                path = (self.root / trial["runs"][name]).with_suffix(".meta.json")
+                meta = json.loads(path.read_text(encoding="utf-8"))
+                sample = start + timedelta(seconds=meta["warmup_s"])
+                end = sample + timedelta(seconds=meta["duration_s"])
+                meta.update(warmup_started_utc=start.isoformat(), sample_started_utc=sample.isoformat(),
+                            sample_ended_utc=end.isoformat())
+                path.write_text(json.dumps(meta), encoding="utf-8")
+                start = end + timedelta(seconds=2)
+
+    def test_overlapping_or_misordered_windows_fail(self):
+        self.record_timestamps()
+        self.assertTrue(compare(self.manifest, self.root, diagnostic=True)["run_chronology_verified"])
+        trial = self.manifest["trials"][0]
+        trial["order"] = list(reversed(trial["order"]))
+        with self.assertRaisesRegex(ValueError, "overlap or measured launch order"):
+            compare(self.manifest, self.root, diagnostic=True)
+
+    def test_window_wall_clock_must_match_elapsed_sample_time(self):
+        self.record_timestamps()
+        path = self.root / "argus-4.meta.json"
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        meta["sample_ended_utc"] = (datetime.fromisoformat(meta["sample_ended_utc"]) + timedelta(seconds=10)).isoformat()
+        path.write_text(json.dumps(meta), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "disagrees with elapsed samples"):
+            compare(self.manifest, self.root, diagnostic=True)
+
+    def test_requires_explicit_utc_and_refuses_mixed_capture_versions(self):
+        self.record_timestamps()
+        path = self.root / "argus-4.meta.json"
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        meta["sample_ended_utc"] = meta["sample_ended_utc"].removesuffix("+00:00")
+        path.write_text(json.dumps(meta), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must specify UTC"):
+            compare(self.manifest, self.root, diagnostic=True)
+        for field in ("warmup_started_utc", "sample_started_utc", "sample_ended_utc"):
+            del meta[field]
+        path.write_text(json.dumps(meta), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "cannot mix"):
+            compare(self.manifest, self.root, diagnostic=True)
+
     def test_compares_trial_medians_and_spread_not_pooled_samples(self):
         report = compare(self.manifest, self.root, diagnostic=True)
         self.assertEqual(report["matched_trials"], 5)
+        self.assertFalse(report["run_chronology_verified"])
         result = report["comparison"]["argus"]["handles"]["median"]
         self.assertEqual(result["median_paired_delta"], -2)
         self.assertEqual(result["paired_delta_range"], [-2, -2])
@@ -61,8 +107,12 @@ class CompareTest(unittest.TestCase):
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             meta.update(duration_s=300, samples=300)
             meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "three recorded UTC"):
+            compare(self.manifest, self.root)
+        self.record_timestamps()
         report = compare(self.manifest, self.root)
         self.assertIs(report["diagnostic_only"], False)
+        self.assertIs(report["run_chronology_verified"], True)
         self.assertEqual(report["matched_trials"], 5)
 
     def test_rejects_metadata_window_that_does_not_match_samples(self):
