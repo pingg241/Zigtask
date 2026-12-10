@@ -1985,14 +1985,18 @@ fn showProcessDetails(row: *const sampler.Row) void {
     var scheduling_buf: [544]u16 = undefined;
     const scheduling = if (live) |d| processSchedulingText(d, &scheduling_buf) else w("");
     var file_buf: [64]u16 = undefined;
-    const observed = if (live) |d| if (d.image) |path_text| file_version.read(alloc, path[0..path_text.len :0]) else null else null;
-    const version = if (observed) |v|
-        win.decimal("File version (on disk)  {d}.{d}.{d}.{d}\r\n", .{ v[0], v[1], v[2], v[3] }, &file_buf)
-    else
-        w("File version (on disk)  --\r\n");
+    const observed = if (live) |d| if (d.image) |path_text| file_version.readMetadata(alloc, path[0..path_text.len :0]) else null else null;
+    const version = if (observed) |m| blk: {
+        const v = m.version;
+        break :blk win.decimal("File version (on disk)  {d}.{d}.{d}.{d}\r\n", .{ v[0], v[1], v[2], v[3] }, &file_buf);
+    } else w("File version (on disk)  --\r\n");
+    const description = if (observed) |*m| m.description.get() else w("");
+    const product = if (observed) |*m| m.product.get() else w("");
     const package = packageLabel(if (live) |d| d.package else .unavailable);
     const text = std.mem.concatWithSentinel(alloc, u16, &.{
-        name(row), fields, stats, runtime, scheduling, version, w("Windows package  "), package, w("\r\n\r\nImage path\r\n"), image,
+        name(row),                                                                fields,      stats,                                         runtime,                                                           scheduling, version,
+        if (description.len > 0) w("File description (unverified)  ") else w(""), description, if (description.len > 0) w("\r\n") else w(""), if (product.len > 0) w("Product label (unverified)  ") else w(""), product,    if (product.len > 0) w("\r\n") else w(""),
+        w("Windows package  "),                                                   package,     w("\r\n\r\nImage path\r\n"),                   image,
     }, 0) catch return;
     defer alloc.free(text);
     showReadOnlyDetails(w("Process details"), text);
@@ -2926,6 +2930,13 @@ fn smokeColumnMenu() bool {
 fn smokeProcessScheduling(id: model.Identity) bool {
     var path: [32768]u16 = undefined;
     const live = sampler.detailsFor(id, &path, null) orelse return false;
+    if (live.image) |image| {
+        const metadata = file_version.readMetadata(alloc, path[0..image.len :0]);
+        const labels = if (metadata) |m| std.mem.eql(u16, m.description.get(), w("Zigtask native Windows task manager")) and
+            std.mem.eql(u16, m.product.get(), w("Zigtask")) else false;
+        smokeExpect(labels, "on-disk executable version labels did not match the packaged resource");
+        if (labels) smokeLog("Native process Details read its on-disk description and product labels\r\n");
+    } else smokeExpect(false, "Own process image path unavailable for file label smoke");
     const groups = live.groups orelse return false;
     const priority = live.memory_priority orelse return false;
     var out: [544]u16 = undefined;
