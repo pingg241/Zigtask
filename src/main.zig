@@ -33,6 +33,7 @@ const endpoints = @import("endpoints.zig");
 const file_usage_model = @import("file_usage_model.zig");
 const file_usage = @import("file_usage.zig");
 const image_location = @import("image_location.zig");
+const file_version = @import("file_version.zig");
 const task_launcher = @import("task_launcher.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
@@ -1421,7 +1422,13 @@ fn showProcessDetails(row: *const sampler.Row) void {
     );
     var runtime_buf: [224]u16 = undefined;
     const runtime = if (live) |d| processRuntimeText(d, &runtime_buf) else w("");
-    const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, runtime, w("\r\nImage path\r\n"), image }, 0) catch return;
+    var file_buf: [64]u16 = undefined;
+    const observed = if (live) |d| if (d.image) |path_text| file_version.read(alloc, path[0..path_text.len :0]) else null else null;
+    const version = if (observed) |v|
+        win.decimal("File version (on disk)  {d}.{d}.{d}.{d}\r\n", .{ v[0], v[1], v[2], v[3] }, &file_buf)
+    else
+        w("File version (on disk)  --\r\n");
+    const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, runtime, version, w("\r\nImage path\r\n"), image }, 0) catch return;
     defer alloc.free(text);
     showReadOnlyDetails(w("Process details"), text);
 }
@@ -2191,6 +2198,12 @@ fn smokeCheck() void {
                 const local = image_location.localRegularImage(path[0..image.len :0]);
                 smokeExpect(local, "own ordinary local process image failed file-location safety checks");
                 if (local) smokeLog("Native Explorer file-location input validated on own image without opening Explorer\r\n");
+                const fixed = file_version.read(alloc, path[0..image.len :0]);
+                const version_ok = if (fixed) |v| std.mem.eql(u16, &v, &@import("app_options").file_version) else false;
+                var missing = w("C:\\Zigtask-Nonexistent-Location-0241742\\Zigtask.exe").*;
+                const no_version = file_version.read(alloc, missing[0..missing.len :0]) == null;
+                smokeExpect(version_ok and no_version, "on-demand image version not verified");
+                if (version_ok and no_version) smokeLog("Native on-demand file version verified from the owned packaged image\r\n");
             }
             const expected: u16 = switch (@import("builtin").cpu.arch) {
                 .x86_64 => c.IMAGE_FILE_MACHINE_AMD64,

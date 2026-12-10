@@ -32,6 +32,9 @@ pub fn build(b: *std.Build) void {
     if (version.pre != null or version.build != null or
         version.major > std.math.maxInt(u16) or version.minor > std.math.maxInt(u16) or version.patch > std.math.maxInt(u16))
         @panic("VERSION must be a three-part release version with 16-bit components");
+    const app_options = b.addOptions();
+    app_options.addOption([4]u16, "file_version", .{ @intCast(version.major), @intCast(version.minor), @intCast(version.patch), 0 });
+    module.addOptions("app_options", app_options);
     const resources = b.addWriteFiles();
     const version_rc = resources.add("version.rc", b.fmt(@embedFile("src/version.rc.in"), .{
         version.major, version.minor, version.patch, version_text,
