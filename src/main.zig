@@ -31,6 +31,7 @@ const startup_id = 110;
 const startup_list_id = 111;
 const Page = enum { processes, performance, devices, users, startup };
 const graph_class = w("ZigtaskPerformance");
+const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
 
 const App = struct {
     window: c.HWND = null,
@@ -98,7 +99,7 @@ fn worker() void {
         if (include_users and ok) {
             sessions.collect(users);
             for (back.rows.items) |*row| {
-                if (row.session) |id| users.addProcess(id, row.work_delta, row.memory);
+                if (row.session) |id| users.addProcess(id, row.work_delta, if (row.memory) |m| m.working_set else null);
             }
         } else users.* = .{};
         const startup_list = &app.startup_rows[app.front ^ 1];
@@ -184,7 +185,7 @@ fn controls() !void {
     app.edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, search_id);
     _ = c.SendMessageW(app.edit, c.EM_LIMITTEXT, 255, 0);
     app.detail = try child(w("BUTTON"), w("Details"), c.WS_TABSTOP, detail_id);
-    app.list = try makeList(list_id, .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads" }, .{ 300, 90, 100, 175, 100 }, 1);
+    app.list = try makeList(list_id, .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)" }, .{ 220, 78, 82, 145, 84, 155 }, 1);
     fonts();
     layout();
     switchPage(.processes);
@@ -381,7 +382,8 @@ fn less(_: void, lhs: u16, rhs: u16) bool {
         },
         .pid => std.math.order(p, q),
         .threads => std.math.order(a.threads, b.threads),
-        .memory => return view.metricLess(app.sort, a.memory, b.memory, p, q),
+        .memory => return view.metricLess(app.sort, workingSet(a), workingSet(b), p, q),
+        .private_commit => return view.metricLess(app.sort, privateCommit(a), privateCommit(b), p, q),
         .cpu => return view.metricLess(app.sort, a.cpu, b.cpu, p, q),
     };
     return app.sort.precedes(order, p, q);
@@ -426,7 +428,8 @@ fn sameOrder(old: *const sampler.Snapshot, new: *const sampler.Snapshot) bool {
         if (!std.meta.eql(a.counters.id, b.counters.id) or !std.mem.eql(u16, name(a), name(b))) return false;
         const changed = switch (app.sort.column) {
             .name, .pid => false,
-            .memory => a.memory != b.memory,
+            .memory => workingSet(a) != workingSet(b),
+            .private_commit => privateCommit(a) != privateCommit(b),
             .cpu => a.cpu != b.cpu,
             .threads => a.threads != b.threads,
         };
@@ -440,13 +443,27 @@ fn refreshView() void {
     rebuild(keep);
 }
 
+fn workingSet(row: *const sampler.Row) ?u64 {
+    return if (row.memory) |value| value.working_set else null;
+}
+
+fn privateCommit(row: *const sampler.Row) ?u64 {
+    return if (row.memory) |value| value.private_commit else null;
+}
+
+fn cellMib(value: ?u64, buf: []u16) []const u16 {
+    const bytes = value orelse return w("—");
+    return win.decimal("{d}.{d}", .{ bytes / 1048576, (bytes % 1048576) * 10 / 1048576 }, buf);
+}
+
 fn cell(row: *const sampler.Row, column: i32, buf: []u16) []const u16 {
     return switch (column) {
         0 => name(row),
         1 => win.decimal("{d}", .{row.counters.id.pid}, buf),
         2 => if (row.cpu) |v| win.decimal("{d}.{d}", .{ v / 10, v % 10 }, buf) else w("—"),
-        3 => if (row.memory) |v| win.decimal("{d}.{d}", .{ v / 1048576, (v % 1048576) * 10 / 1048576 }, buf) else w("—"),
+        3 => cellMib(workingSet(row), buf),
         4 => win.decimal("{d}", .{row.threads}, buf),
+        5 => cellMib(privateCommit(row), buf),
         else => w(""),
     };
 }
@@ -457,12 +474,40 @@ fn showDetails() void {
         return;
     };
     var path: [32768]u16 = undefined;
-    const image = sampler.pathFor(row.counters.id, &path) orelse w("Unavailable (access restricted or process exited)");
+    const live = sampler.detailsFor(row.counters.id, &path);
+    const image = if (live) |d| d.image orelse w("Unavailable") else w("Unavailable (access restricted or process exited)");
     var buf: [160]u16 = undefined;
-    const fields = win.decimal("\r\nPID  {d}\r\nParent PID (sampled)  {d}\r\nThreads  {d}\r\n\r\nImage path\r\n", .{ row.counters.id.pid, row.parent, row.threads }, &buf);
-    const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, image }, 0) catch return;
+    const fields = win.decimal("\r\nPID  {d}\r\nParent PID (sampled)  {d}\r\nThreads  {d}\r\n", .{ row.counters.id.pid, row.parent, row.threads }, &buf);
+    var metric: [192]u16 = undefined;
+    var handles_buf: [24]u8 = undefined;
+    var read_buf: [32]u8 = undefined;
+    var write_buf: [32]u8 = undefined;
+    const handles = if (live) |d| d.handles else null;
+    const io = if (live) |d| d.io else null;
+    const stats = win.decimal(
+        "Handles  {s}\r\nPriority class  {s}\r\nProcess I/O read  {s} bytes\r\nProcess I/O write  {s} bytes\r\n\r\nImage path\r\n",
+        .{ unitCount(if (handles) |v| @as(u64, v) else null, &handles_buf), priorityName(if (live) |d| d.priority_class else null), unitCount(if (io) |v| v.ReadTransferCount else null, &read_buf), unitCount(if (io) |v| v.WriteTransferCount else null, &write_buf) },
+        &metric,
+    );
+    const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, image }, 0) catch return;
     defer alloc.free(text);
     _ = c.MessageBoxW(app.window, text.ptr, w("Process details"), c.MB_OK | c.MB_ICONINFORMATION);
+}
+
+fn unitCount(count: ?u64, buf: []u8) []const u8 {
+    return std.mem.print(buf, "{d}", .{count orelse return "--"}) catch "?";
+}
+
+fn priorityName(priority: ?u32) []const u8 {
+    return switch (priority orelse return "--") {
+        c.IDLE_PRIORITY_CLASS => "Idle",
+        c.BELOW_NORMAL_PRIORITY_CLASS => "Below normal",
+        c.NORMAL_PRIORITY_CLASS => "Normal",
+        c.ABOVE_NORMAL_PRIORITY_CLASS => "Above normal",
+        c.HIGH_PRIORITY_CLASS => "High",
+        c.REALTIME_PRIORITY_CLASS => "Real time",
+        else => "--",
+    };
 }
 
 fn updateSummary() void {
@@ -519,7 +564,12 @@ fn smokeCheck() void {
     if (io.network.first != null and io.network.second != null) smokeLog("Live Ethernet/Wi-Fi receive and send rates sampled\r\n");
     if (row) |self| {
         var path: [32768]u16 = undefined;
-        smokeExpect(sampler.pathFor(self.counters.id, &path) != null, "current process path missing");
+        const detail = sampler.detailsFor(self.counters.id, &path);
+        smokeExpect(if (detail) |d| d.image != null and d.handles != null and d.io != null and d.priority_class != null else false, "current process restricted details missing");
+        smokeExpect(privateCommit(self) != null, "current process private commit missing");
+        var wrong = self.counters.id;
+        wrong.born +%= 1;
+        smokeExpect(sampler.detailsFor(wrong, &path) == null, "detail query accepted stale process identity");
         _ = c.SetWindowTextW(app.edit, w("Zigtask"));
         var found_self = false;
         for (app.order.items) |idx| {
@@ -633,7 +683,7 @@ fn notify(lp: c.LPARAM) void {
         c.ZT_COLUMN => {
             if (device or users or startup_entry) return;
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
-            if (info.iSubItem >= 0 and info.iSubItem <= 4) {
+            if (info.iSubItem >= 0 and info.iSubItem < process_column_count) {
                 app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
                 refreshView();
             }
@@ -649,7 +699,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
-            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list }, [_]usize{ 5, 4, 8, 3 }) |list, cols| {
+            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list }, [_]usize{ process_column_count, 4, 8, 3 }) |list, cols| {
                 for (0..cols) |i| {
                     const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
                     _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(app.dpi), @intCast(old)));
