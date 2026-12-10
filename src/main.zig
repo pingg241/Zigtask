@@ -132,6 +132,9 @@ const App = struct {
     accessibility: ?*anyopaque = null,
     users_tab: c.HWND = null,
     users_list: c.HWND = null,
+    user_indexes: [session_model.Table.limit]u16 = undefined,
+    user_visible: usize = 0,
+    user_sort: ?inventory_order.UserSort = null,
     users_summary: c.HWND = null,
     startup_tab: c.HWND = null,
     startup_list: c.HWND = null,
@@ -790,7 +793,7 @@ fn switchPage(page: Page) void {
         },
         .users => {
             _ = c.SetFocus(app.users_list);
-            updateUsers();
+            updateUsers(null);
             request();
         },
         .startup => {
@@ -1225,9 +1228,40 @@ fn updateStartup() void {
     _ = c.SetWindowTextW(app.startup_summary, message);
 }
 
-fn updateUsers() void {
+const UserSelection = union(enum) { source: u16, identity: session_model.Identity };
+
+fn selectedUserSource() ?u16 {
+    const i = inventorySelection(app.users_list, app.user_visible) orelse return null;
+    return app.user_indexes[i];
+}
+
+fn userSelectionIdentity() ?UserSelection {
+    const i = selectedUserSource() orelse return null;
+    const rows = app.user_rows[app.front].slice();
+    if (i >= rows.len) return null;
+    const row = &rows[i];
+    return .{ .identity = .{ .id = row.id, .logon = row.logon orelse return null } };
+}
+
+fn updateUsers(keep: ?UserSelection) void {
     const table = &app.user_rows[app.front];
-    updateReadOnlyList(app.users_list, table.count);
+    const rows = table.slice();
+    app.user_visible = rows.len;
+    const indexes = app.user_indexes[0..rows.len];
+    for (indexes, 0..) |*index, i| index.* = @intCast(i);
+    if (app.user_sort) |sort| {
+        const cpu_capacity = snapshot().capacity orelse 0;
+        inventory_order.userIndexes(rows, indexes, sort, cpu_capacity != 0, ordinalOrder);
+    }
+    const selected_index = if (keep) |expected| for (indexes, 0..) |index, i| {
+        const matches = switch (expected) {
+            .source => |source| index == source,
+            .identity => |identity| identity.same(.{ .id = rows[index].id, .logon = rows[index].logon orelse 0 }),
+        };
+        if (matches) break i;
+    } else null else null;
+    updateReadOnlyList(app.users_list, app.user_visible);
+    setInventorySelection(app.users_list, app.user_visible, selected_index);
     const text = switch (table.state) {
         .not_requested => w("Querying local Windows sessions..."),
         .unavailable => w("Session data unavailable. Windows may restrict access for this account."),
@@ -1379,7 +1413,8 @@ fn showSessionProcesses(expected: session_model.Identity) bool {
 fn showSelectedSessionProcesses() void {
     if (app.page != .users) return;
     const rows = app.user_rows[app.front].slice();
-    const i = inventorySelection(app.users_list, rows.len) orelse return;
+    const i = selectedUserSource() orelse return;
+    if (i >= rows.len) return;
     const row = &rows[i];
     if (row.logon) |logon| if (showSessionProcesses(.{ .id = row.id, .logon = logon })) return;
     _ = c.MessageBoxW(app.window, w("This Windows session ended or could not be verified."), w("Go to session processes"), c.MB_OK);
@@ -2141,7 +2176,17 @@ fn smokeSessionProcessScope(session: session_model.Identity, own: model.Identity
     const stale = session_model.Identity{ .id = session.id, .logon = session.logon +% 1 };
     if (showSessionProcesses(stale)) return false;
     _ = c.SetWindowTextW(app.edit, w(""));
-    if (!showSessionProcesses(session)) return false;
+    const sort_col = @backingInt(inventory_order.UserColumn.id);
+    smokeHeaderClick(app.users_list, users_list_id, sort_col);
+    smokeHeaderClick(app.users_list, users_list_id, sort_col);
+    const rows = app.user_rows[app.front].slice();
+    const visible_index = for (app.user_indexes[0..app.user_visible], 0..) |source, i| {
+        const row = &rows[source];
+        if (session.same(.{ .id = row.id, .logon = row.logon orelse 0 })) break i;
+    } else return false;
+    setInventorySelection(app.users_list, app.user_visible, visible_index);
+    var invoke: c.NMHDR = .{ .hwndFrom = app.users_list, .idFrom = users_list_id, .code = c.ZT_DOUBLECLICK };
+    _ = c.SendMessageW(app.window, c.WM_NOTIFY, users_list_id, @bitCast(@intFromPtr(&invoke)));
     const own_visible = processIndex(own) != null and app.page == .processes and
         c.IsWindowEnabled(app.tree_toggle) == 0;
     const only_session = for (app.order.items) |index| {
@@ -2212,6 +2257,28 @@ fn smokeCpuTimeColumn() bool {
     }
     smokePage(column_command + index, null);
     return columnWidth(index) == 0 and app.sort.column == .name;
+}
+
+fn smokeUsersSorting() bool {
+    const rows = app.user_rows[app.front].slice();
+    if (rows.len == 0) return false;
+    const original = app.user_indexes[0];
+    setInventorySelection(app.users_list, app.user_visible, 0);
+    const column = @backingInt(inventory_order.UserColumn.id);
+    defer {
+        app.user_sort = null;
+        updateUsers(null);
+        sortMarker(app.users_list, null, false);
+    }
+    for ([_]bool{ false, true }) |descending| {
+        smokeHeaderClick(app.users_list, users_list_id, column);
+        if (!smokeArrow(app.users_list, column, descending) or selectedUserSource() != original) return false;
+        const indexes = app.user_indexes[0..app.user_visible];
+        for (indexes[0 .. indexes.len - 1], indexes[1..]) |a, b| {
+            if (if (descending) rows[a].id < rows[b].id else rows[a].id > rows[b].id) return false;
+        }
+    }
+    return true;
 }
 
 fn smokeStartupSorting() bool {
@@ -2604,6 +2671,9 @@ fn smokeCheck() void {
         smokeLog("Local session enumeration succeeded; no interactive rows visible\r\n");
     } else {
         smokeLog("Live local session rows enumerated\r\n");
+        const users_sorted = smokeUsersSorting();
+        smokeExpect(users_sorted, "Users native sort order, arrow, or selection was wrong");
+        if (users_sorted) smokeLog("Native Users column sorted live sessions and kept selected row\r\n");
         var id: u32 = 0;
         var checked = false;
         if (c.ProcessIdToSessionId(c.GetCurrentProcessId(), &id) != 0 and id != 0) {
@@ -2838,6 +2908,16 @@ fn updateProcessSortMarker() void {
     sortMarker(app.list, if (treeEnabled()) null else @backingInt(app.sort.column), app.sort.descending);
 }
 
+fn sortUsersColumn(column: i32) void {
+    if (column < 0 or column >= @typeInfo(inventory_order.UserColumn).@"enum".field_names.len) return;
+    const keep: ?UserSelection = if (selectedUserSource()) |source| .{ .source = source } else null;
+    const sort = inventory_order.UserSort.click(app.user_sort, @fromBackingInt(@intCast(column)));
+    app.user_sort = sort;
+    updateUsers(keep);
+    sortMarker(app.users_list, @intCast(column), sort.descending);
+    if (inventorySelection(app.users_list, app.user_visible)) |i| _ = c.SendMessageW(app.users_list, c.LVM_ENSUREVISIBLE, i, 0);
+}
+
 fn sortServicesColumn(column: i32) void {
     if (column < 0 or column >= @typeInfo(inventory_order.ServiceColumn).@"enum".field_names.len) return;
     const keep = serviceSelectionKey();
@@ -2924,8 +3004,10 @@ fn notify(lp: c.LPARAM) void {
                 break :blk inventory_text.startupCell(&entries[app.startup_index[i]], item.iSubItem);
             } else if (users) blk: {
                 const user_rows = app.user_rows[app.front].slice();
-                if (i >= user_rows.len) return;
-                break :blk inventory_text.userCell(&user_rows[i], item.iSubItem, snapshot().capacity, &buf);
+                if (i >= app.user_visible) return;
+                const row = app.user_indexes[i];
+                if (row >= user_rows.len) return;
+                break :blk inventory_text.userCell(&user_rows[row], item.iSubItem, snapshot().capacity, &buf);
             } else blk: {
                 if (i >= app.order.items.len) return;
                 const index = app.order.items[i];
@@ -2941,7 +3023,8 @@ fn notify(lp: c.LPARAM) void {
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
             if (startup_entry) return sortStartupColumn(info.iSubItem);
             if (service) return sortServicesColumn(info.iSubItem);
-            if (device or users or application or net or file or core or gpu or gpu_memory or treeEnabled()) return;
+            if (users) return sortUsersColumn(info.iSubItem);
+            if (device or application or net or file or core or gpu or gpu_memory or treeEnabled()) return;
             if (info.iSubItem >= 0 and info.iSubItem < Column.count) {
                 const i: usize = @intCast(info.iSubItem);
                 if (columnWidth(i) == 0) return;
@@ -3070,6 +3153,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 const scope = if (on_services) app.service_target else null;
                 const was_live = if (scope) |target| serviceTargetLive(target.id) else false;
                 const keep_service = if (changed_services or scope != null) serviceSelectionKey() else null;
+                const keep_user = if (app.page == .users) userSelectionIdentity() else null;
                 app.front ^= 1;
                 const session_changed = observeSessionScope();
                 if (!session_changed and sameOrder(old, snapshot())) {
@@ -3095,7 +3179,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                     app.device_track.observe(table);
                     updateDevices();
                 }
-                if (app.page == .users) updateUsers();
+                if (app.page == .users) updateUsers(keep_user);
                 if (app.page == .startup and app.startup_revisions[app.front] != app.startup_revisions[app.front ^ 1]) updateStartup();
                 const scope_changed = if (scope) |target| was_live != serviceTargetLive(target.id) else false;
                 if (changed_services or scope_changed) updateServices(keep_service);

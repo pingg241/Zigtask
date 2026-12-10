@@ -113,20 +113,24 @@ pub fn sessionMemory(value: session_model.Resources.Subtotal, sampled: usize, ou
     }, out);
 }
 
+pub fn sessionState(state: session_model.State) []const u16 {
+    return switch (state) {
+        .active => w("Active"),
+        .connected => w("Connected"),
+        .connecting => w("Connecting"),
+        .shadow => w("Shadow"),
+        .disconnected => w("Disconnected"),
+        .idle => w("Idle"),
+        .unknown => w(""),
+    };
+}
+
 pub fn userCell(row: *const session_model.Row, column: i32, capacity: ?u64, text: []u16) []const u16 {
     return switch (column) {
         0 => if (row.user.get().len > 0) row.user.get() else w("--"),
         1 => if (row.domain.get().len > 0) row.domain.get() else w("--"),
         2 => if (row.station.get().len > 0) row.station.get() else w("--"),
-        3 => switch (row.state) {
-            .active => w("Active"),
-            .connected => w("Connected"),
-            .connecting => w("Connecting"),
-            .shadow => w("Shadow"),
-            .disconnected => w("Disconnected"),
-            .idle => w("Idle"),
-            .unknown => w("--"),
-        },
+        3 => if (row.state == .unknown) w("--") else sessionState(row.state),
         4 => win.decimal("{d}", .{row.id}, text),
         5 => win.decimal("{d}", .{row.resources.count}, text),
         6 => blk: {

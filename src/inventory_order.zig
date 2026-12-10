@@ -1,10 +1,13 @@
 const std = @import("std");
 const services = @import("service_model.zig");
 const startup = @import("startup_model.zig");
+const sessions = @import("session_model.zig");
 const text = @import("inventory_text.zig");
 
 pub const ServiceColumn = enum(u8) { key, display, state, pid };
 pub const StartupColumn = enum(u8) { name, source, command };
+pub const UserColumn = enum(u8) { user, domain, station, state, id, sampled, cpu, working_set, private_commit };
+pub const UserSort = Sort(UserColumn);
 pub const ServiceSort = Sort(ServiceColumn);
 pub const StartupSort = Sort(StartupColumn);
 
@@ -86,6 +89,45 @@ pub fn startupIndexes(rows: []const startup.Row, indexes: []u16, sort: StartupSo
     std.sort.pdq(u16, indexes, Context{ .rows = rows, .sort = sort, .cmp = comparator }, Context.less);
 }
 
+pub fn userIndexes(rows: []const sessions.Row, indexes: []u16, sort: UserSort, cpu_available: bool, comparator: TextOrder) void {
+    const Context = struct {
+        rows: []const sessions.Row,
+        sort: UserSort,
+        cmp: TextOrder,
+        cpu_available: bool,
+
+        fn optionalText(self: @This(), a: []const u16, b: []const u16, i: u16, j: u16) bool {
+            if (orderOptional(if (a.len == 0) null else a, if (b.len == 0) null else b, i, j)) |result| return result;
+            return orderKnown(self.cmp(a, b), self.sort.descending, i, j);
+        }
+
+        fn numeric(self: @This(), a: ?u64, b: ?u64, i: u16, j: u16) bool {
+            if (orderOptional(a, b, i, j)) |result| return result;
+            return orderKnown(std.math.order(a.?, b.?), self.sort.descending, i, j);
+        }
+
+        fn subtotal(m: sessions.Resources.Subtotal) ?u64 {
+            return if (m.contributors == 0) null else m.value;
+        }
+
+        fn less(self: @This(), i: u16, j: u16) bool {
+            const a, const b = .{ &self.rows[i], &self.rows[j] };
+            return switch (self.sort.column) {
+                .user => self.optionalText(a.user.get(), b.user.get(), i, j),
+                .domain => self.optionalText(a.domain.get(), b.domain.get(), i, j),
+                .station => self.optionalText(a.station.get(), b.station.get(), i, j),
+                .state => self.optionalText(text.sessionState(a.state), text.sessionState(b.state), i, j),
+                .id => self.numeric(a.id, b.id, i, j),
+                .sampled => self.numeric(a.resources.count, b.resources.count, i, j),
+                .cpu => self.numeric(if (self.cpu_available) subtotal(a.resources.cpu) else null, if (self.cpu_available) subtotal(b.resources.cpu) else null, i, j),
+                .working_set => self.numeric(subtotal(a.resources.working_set), subtotal(b.resources.working_set), i, j),
+                .private_commit => self.numeric(subtotal(a.resources.private_commit), subtotal(b.resources.private_commit), i, j),
+            };
+        }
+    };
+    std.sort.pdq(u16, indexes, Context{ .rows = rows, .sort = sort, .cmp = comparator, .cpu_available = cpu_available }, Context.less);
+}
+
 fn ordinalFixture(a: []const u16, b: []const u16) std.math.Order {
     return std.mem.order(u16, a, b);
 }
@@ -123,4 +165,24 @@ test "startup sorting only reorders matching indexes and keeps a missing command
     try std.testing.expectEqualSlices(u16, &.{ 3, 0, 2 }, &indexes);
     startupIndexes(table.items(), &indexes, .{ .column = .command, .descending = true }, ordinalFixture);
     try std.testing.expectEqualSlices(u16, &.{ 0, 3, 2 }, &indexes);
+}
+
+test "user session sort puts missing resources and text last in either direction" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    var rows = [_]sessions.Row{
+        .{ .id = 1, .state = .unknown }, .{ .id = 2, .state = .active }, .{ .id = 4, .state = .idle },
+    };
+    rows[1].user.set(w("a"));
+    rows[2].user.set(w("b"));
+    rows[1].resources.cpu = .{ .value = 0, .contributors = 1 };
+    rows[2].resources.cpu = .{ .value = 50, .contributors = 1 };
+    var indexes = [_]u16{ 0, 1, 2 };
+    for ([_]UserColumn{ .user, .cpu, .state }) |column| {
+        userIndexes(&rows, &indexes, .{ .column = column }, true, ordinalFixture);
+        try std.testing.expectEqualSlices(u16, &.{ 1, 2, 0 }, &indexes);
+        userIndexes(&rows, &indexes, .{ .column = column, .descending = true }, true, ordinalFixture);
+        try std.testing.expectEqualSlices(u16, &.{ 2, 1, 0 }, &indexes);
+    }
+    userIndexes(&rows, &indexes, .{ .column = .cpu, .descending = true }, false, ordinalFixture);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 2 }, &indexes);
 }
