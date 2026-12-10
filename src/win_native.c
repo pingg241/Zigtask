@@ -155,3 +155,7 @@ int zt_argument_template_valid(HWND owner) {
     DestroyWindow(dialog);
     return valid;
 }
+
+int zt_open_startup_settings(HWND window) {
+    return (INT_PTR)ShellExecuteW(window, L"open", L"ms-settings:startupapps", NULL, NULL, SW_SHOWNORMAL) > 32;
+}
