@@ -64,7 +64,7 @@ jobs:
         run: ./ci/benchmark.ps1
 
   hosted_comparison:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'dot/hosted-benchmark'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.event.pull_request.head.ref == 'dot/hosted-benchmark' || github.event.pull_request.head.ref == 'dot/hosted-tree-memory')
     needs: [executable]
     runs-on: windows-2022
     timeout-minutes: 10
@@ -76,7 +76,10 @@ jobs:
         with:
           name: Zigtask-windows-x64-${{ github.sha }}
           path: hosted-preview
+      - name: Check exact process identity and ancestry fixtures
+        run: ./ci/test-process-tree-memory.ps1
       - name: Attempt an isolated preliminary Windows Server comparison
+        if: ${{ !cancelled() }}
         run: ./ci/hosted-comparison.ps1 -PreviewDir ./hosted-preview -Output ./hosted-results
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

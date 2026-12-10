@@ -26,3 +26,10 @@ on a user's desktop. Argus is the pinned official non-installer EXE; if the
 digest fails or any app cannot open a window, the result explicitly says the
 comparison is incomplete. It is not a substitute for the longer, same-view
 desktop protocol.
+
+At the end of each hosted trial, a separate read-only observation records the
+private bytes of the verified visible descendant tree, rather than omitting all
+subprocesses. It is a point-in-time value, not an interval median; an exited
+root, inaccessible descendant, or identity change suppresses the total. Shared
+or already-reparented helpers outside the visible tree are not included. The CPU
+and working-set CSV metrics remain root-only.

@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $Output
 )
 $ErrorActionPreference = 'Stop'
+. ./ci/process-tree-memory.ps1
 $ProgressPreference = 'SilentlyContinue'
 $root = Join-Path ([IO.Path]::GetTempPath()) ('zigtask-comparison-' + [Guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $root, $Output)
@@ -60,6 +61,7 @@ function Measure-App($spec, [int] $Round) {
             $record.outcome = 'window_not_live_after_sampling'
             return [pscustomobject]$record
         }
+        $record.private_tree_after_run = Measure-ObservedTreePrivateBytes $child
         $record.outcome = 'sampled'
         return [pscustomobject]$record
     } catch {
@@ -122,7 +124,7 @@ try {
     [ordered]@{
         scope = 'Exploratory hosted Windows Server default-view resource samples; not desktop or parity.'
         common_host_complete = $all
-        limitations = @('No fixed active view or window dimensions', 'Root PID only', 'No UI latency', 'Two short runs')
+        limitations = @('No fixed active view or window dimensions', 'CPU and working set are root PID only', 'Private process tree bytes are a separate point-in-time observation', 'Orphaned or shared external related processes are not included', 'No UI latency', 'Two short runs')
         results = $results.ToArray()
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Output 'results.json') -Encoding utf8
     if ($all) { Write-Host 'Hosted resource samples collected for all three tools; do not treat as desktop comparison.' }
