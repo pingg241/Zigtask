@@ -39,6 +39,9 @@ int zt_choose_arguments(HWND owner, WCHAR *out, DWORD capacity);
 int zt_argument_template_valid(HWND owner);
 int zt_show_readonly_details(HWND owner, const WCHAR *title, const WCHAR *text);
 int zt_test_readonly_details(HWND owner, const WCHAR *text, DWORD length);
+typedef int (*ZtLiveTextRead)(void *context, WCHAR *text, DWORD capacity);
+int zt_show_live_text(HWND owner, const WCHAR *title, void *context, ZtLiveTextRead read);
+int zt_test_live_text(HWND owner, void *context, ZtLiveTextRead read);
 
 /* HWND_TOPMOST/NOTOPMOST are Win32 insertion tokens, not pointers. */
 int zt_set_topmost(HWND window, int enabled);

@@ -34,6 +34,7 @@ const file_usage_model = @import("file_usage_model.zig");
 const file_usage = @import("file_usage.zig");
 const image_location = @import("image_location.zig");
 const file_version = @import("file_version.zig");
+const process_io = @import("process_io.zig");
 const task_launcher = @import("task_launcher.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
@@ -1554,6 +1555,10 @@ fn contextProcess(lp: c.LPARAM) void {
         },
         @backingInt(ProcessCommand.services) => showServicesFor(id),
         @backingInt(ProcessCommand.reveal) => revealProcessImage(id),
+        @backingInt(ProcessCommand.io_monitor) => {
+            if (!process_io.show(app.window, id))
+                _ = c.MessageBoxW(app.window, w("The process changed, exited, or could not be monitored."), w("Monitor process I/O"), c.MB_OK);
+        },
         @backingInt(ProcessCommand.copy_pid), @backingInt(ProcessCommand.copy_name) => {
             var buf: [16]u16 = undefined;
             const text = if (selected_command == @backingInt(ProcessCommand.copy_pid))
@@ -2180,7 +2185,9 @@ fn smokeCheck() void {
         const unavailable = c.GetMenuState(menu, @backingInt(ProcessCommand.details), c.MF_BYCOMMAND);
         const unavailable_services = c.GetMenuState(menu, @backingInt(ProcessCommand.services), c.MF_BYCOMMAND);
         const unavailable_location = c.GetMenuState(menu, @backingInt(ProcessCommand.reveal), c.MF_BYCOMMAND);
-        smokeExpect(c.GetMenuItemCount(menu) == 5 and unavailable_location != std.math.maxInt(c.UINT) and
+        const unavailable_io = c.GetMenuState(menu, @backingInt(ProcessCommand.io_monitor), c.MF_BYCOMMAND);
+        smokeExpect(c.GetMenuItemCount(menu) == 6 and unavailable_io != std.math.maxInt(c.UINT) and
+            unavailable_io & c.MF_GRAYED != 0 and unavailable_location != std.math.maxInt(c.UINT) and
             unavailable_location & c.MF_GRAYED != 0 and unavailable != std.math.maxInt(c.UINT) and
             unavailable & c.MF_GRAYED != 0 and unavailable_services != std.math.maxInt(c.UINT) and
             unavailable_services & c.MF_GRAYED != 0, "native process menu did not gate unverified details or service scope");
@@ -2193,6 +2200,9 @@ fn smokeCheck() void {
     if (row) |self| {
         var path: [32768]u16 = undefined;
         const detail = sampler.detailsFor(self.counters.id, &path);
+        const monitor_ok = process_io.smoke(app.window, self.counters.id);
+        smokeExpect(monitor_ok, "own native I/O monitor did not verify process identity and counters");
+        if (monitor_ok) smokeLog("Native process I/O monitor observed an owned file write rate and rejected stale identity\r\n");
         if (detail) |details| {
             if (details.image) |image| {
                 const local = image_location.localRegularImage(path[0..image.len :0]);
