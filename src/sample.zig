@@ -179,8 +179,30 @@ pub const Affinity = struct {
     active: u7,
 };
 
+pub const PackageIdentity = union(enum) {
+    unavailable,
+    unpackaged,
+    name: []const u16,
+};
+
+// The public AppModel limit is 127 UTF-16 units, excluding the terminator.
+pub const PackageBuffer = [128]u16;
+
+fn queryPackage(h: c.HANDLE, output: *PackageBuffer) PackageIdentity {
+    var len: u32 = output.len;
+    return switch (c.GetPackageFullName(h, &len, output)) {
+        c.APPMODEL_ERROR_NO_PACKAGE => .unpackaged,
+        c.ERROR_SUCCESS => if (len > 1 and len <= output.len and output[len - 1] == 0)
+            .{ .name = output[0 .. len - 1] }
+        else
+            .unavailable,
+        else => .unavailable,
+    };
+}
+
 pub const Details = struct {
     image: ?[:0]const u16,
+    package: PackageIdentity,
     handles: ?u32,
     priority_class: ?u32,
     io: ?c.IO_COUNTERS,
@@ -230,7 +252,7 @@ fn queryElevation(h: c.HANDLE) ?bool {
 }
 
 // All live detail queries use the same revalidated, limited-access handle.
-pub fn detailsFor(id: model.Identity, buf: []u16) ?Details {
+pub fn detailsFor(id: model.Identity, buf: []u16, package: ?*PackageBuffer) ?Details {
     if (id.born == 0) return null;
     const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) orelse return null;
     defer _ = c.CloseHandle(h);
@@ -248,6 +270,7 @@ pub fn detailsFor(id: model.Identity, buf: []u16) ?Details {
     var started: c.SYSTEMTIME = undefined;
     return .{
         .image = image,
+        .package = if (package) |out| queryPackage(h, out) else .unavailable,
         .handles = count,
         .priority_class = if (priority == 0) null else priority,
         .io = if (c.GetProcessIoCounters(h, &io) != 0) io else null,

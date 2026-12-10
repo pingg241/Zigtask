@@ -1491,7 +1491,8 @@ fn showDetails() void {
 
 fn showProcessDetails(row: *const sampler.Row) void {
     var path: [32768]u16 = undefined;
-    const live = sampler.detailsFor(row.counters.id, &path);
+    var package_buf: sampler.PackageBuffer = undefined;
+    const live = sampler.detailsFor(row.counters.id, &path, &package_buf);
     const image = if (live) |d| d.image orelse w("Unavailable") else w("Unavailable (access restricted or process exited)");
     var buf: [160]u16 = undefined;
     const fields = win.decimal("\r\nPID  {d}\r\nParent PID (sampled)  {d}\r\nThreads  {d}\r\n", .{ row.counters.id.pid, row.parent, row.threads }, &buf);
@@ -1521,9 +1522,20 @@ fn showProcessDetails(row: *const sampler.Row) void {
         win.decimal("File version (on disk)  {d}.{d}.{d}.{d}\r\n", .{ v[0], v[1], v[2], v[3] }, &file_buf)
     else
         w("File version (on disk)  --\r\n");
-    const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, runtime, version, w("\r\nImage path\r\n"), image }, 0) catch return;
+    const package = packageLabel(if (live) |d| d.package else .unavailable);
+    const text = std.mem.concatWithSentinel(alloc, u16, &.{
+        name(row), fields, stats, runtime, version, w("Windows package  "), package, w("\r\n\r\nImage path\r\n"), image,
+    }, 0) catch return;
     defer alloc.free(text);
     showReadOnlyDetails(w("Process details"), text);
+}
+
+fn packageLabel(identity: sampler.PackageIdentity) []const u16 {
+    return switch (identity) {
+        .unavailable => w("Unavailable"),
+        .unpackaged => w("Not packaged"),
+        .name => |value| value,
+    };
 }
 
 fn showReadOnlyDetails(title: [:0]const u16, text: [:0]const u16) void {
@@ -1573,7 +1585,7 @@ fn architectureName(architecture: ?sampler.Architecture) []const u8 {
 
 fn revealProcessImage(id: model.Identity) void {
     var path: [32768]u16 = undefined;
-    if (sampler.detailsFor(id, &path)) |details| {
+    if (sampler.detailsFor(id, &path, null)) |details| {
         if (details.image) |image| if (image_location.reveal(path[0..image.len :0])) return;
     }
     _ = c.MessageBoxW(app.window, w("Could not reveal a verified local image for that process."), w("Open file location"), c.MB_OK);
@@ -2346,7 +2358,11 @@ fn smokeCheck() void {
     if (io.network.first != null and io.network.second != null) smokeLog("Live Ethernet/Wi-Fi receive and send rates sampled\r\n");
     if (row) |self| {
         var path: [32768]u16 = undefined;
-        const detail = sampler.detailsFor(self.counters.id, &path);
+        var package_buf: sampler.PackageBuffer = undefined;
+        const detail = sampler.detailsFor(self.counters.id, &path, &package_buf);
+        const package_ok = if (detail) |d| d.package == .unpackaged and std.mem.eql(u16, packageLabel(d.package), w("Not packaged")) else false;
+        smokeExpect(package_ok, "portable EXE package query did not distinguish unpackaged from unavailable");
+        if (package_ok) smokeLog("Native package query distinguished the portable EXE from unavailable identity\r\n");
         const monitor_ok = process_io.smoke(app.window, self.counters.id);
         smokeExpect(monitor_ok, "own native I/O monitor did not verify process identity and counters");
         if (monitor_ok) smokeLog("Native process I/O monitor observed an owned file write rate and rejected stale identity\r\n");
@@ -2393,7 +2409,7 @@ fn smokeCheck() void {
         smokeExpect(privateCommit(self) != null, "current process private commit missing");
         var wrong = self.counters.id;
         wrong.born +%= 1;
-        smokeExpect(sampler.detailsFor(wrong, &path) == null, "detail query accepted stale process identity");
+        smokeExpect(sampler.detailsFor(wrong, &path, &package_buf) == null, "detail query accepted stale process identity");
         _ = c.SetWindowTextW(app.edit, w("Zigtask"));
         var found_self = false;
         for (app.order.items) |idx| {
