@@ -1115,20 +1115,38 @@ fn showProcessDetails(row: *const sampler.Row) void {
     const image = if (live) |d| d.image orelse w("Unavailable") else w("Unavailable (access restricted or process exited)");
     var buf: [160]u16 = undefined;
     const fields = win.decimal("\r\nPID  {d}\r\nParent PID (sampled)  {d}\r\nThreads  {d}\r\n", .{ row.counters.id.pid, row.parent, row.threads }, &buf);
-    var metric: [192]u16 = undefined;
+    var metric: [280]u16 = undefined;
     var handles_buf: [24]u8 = undefined;
     var read_buf: [32]u8 = undefined;
     var write_buf: [32]u8 = undefined;
     const handles = if (live) |d| d.handles else null;
     const io = if (live) |d| d.io else null;
+    const elevated = if (live) |d| d.elevated else null;
+    const architecture = if (live) |d| d.architecture else null;
     const stats = win.decimal(
-        "Handles  {s}\r\nPriority class  {s}\r\nProcess I/O read  {s} bytes\r\nProcess I/O write  {s} bytes\r\n\r\nImage path\r\n",
-        .{ unitCount(if (handles) |v| @as(u64, v) else null, &handles_buf), priorityName(if (live) |d| d.priority_class else null), unitCount(if (io) |v| v.ReadTransferCount else null, &read_buf), unitCount(if (io) |v| v.WriteTransferCount else null, &write_buf) },
+        "Architecture  {s}{s}\r\nElevated  {s}\r\nHandles  {s}\r\nPriority class  {s}\r\nProcess I/O read  {s} bytes\r\nProcess I/O write  {s} bytes\r\n\r\nImage path\r\n",
+        .{
+            architectureName(architecture),                                    if (architecture != null and architecture.?.translated) " (WOW64)" else "",
+            if (elevated) |v| (if (v) "Yes" else "No") else "--",              unitCount(if (handles) |v| @as(u64, v) else null, &handles_buf),
+            priorityName(if (live) |d| d.priority_class else null),            unitCount(if (io) |v| v.ReadTransferCount else null, &read_buf),
+            unitCount(if (io) |v| v.WriteTransferCount else null, &write_buf),
+        },
         &metric,
     );
     const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, image }, 0) catch return;
     defer alloc.free(text);
     _ = c.MessageBoxW(app.window, text.ptr, w("Process details"), c.MB_OK | c.MB_ICONINFORMATION);
+}
+
+fn architectureName(architecture: ?sampler.Architecture) []const u8 {
+    const a = architecture orelse return "--";
+    return switch (a.machine) {
+        c.IMAGE_FILE_MACHINE_I386 => "x86",
+        c.IMAGE_FILE_MACHINE_AMD64 => "x64",
+        c.IMAGE_FILE_MACHINE_ARMNT => "ARM",
+        c.IMAGE_FILE_MACHINE_ARM64 => "ARM64",
+        else => "Unknown",
+    };
 }
 
 const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name };
@@ -1573,6 +1591,16 @@ fn smokeCheck() void {
     if (row) |self| {
         var path: [32768]u16 = undefined;
         const detail = sampler.detailsFor(self.counters.id, &path);
+        if (detail) |details| {
+            const expected: u16 = switch (@import("builtin").cpu.arch) {
+                .x86_64 => c.IMAGE_FILE_MACHINE_AMD64,
+                .aarch64 => c.IMAGE_FILE_MACHINE_ARM64,
+                else => unreachable,
+            };
+            const verified = details.elevated != null and details.architecture != null and details.architecture.?.machine == expected;
+            smokeExpect(verified, "own process architecture or token elevation missing");
+            if (verified) smokeLog("Verified read-only process architecture and token elevation on self\r\n");
+        }
         smokeExpect(if (detail) |d| d.image != null and d.handles != null and d.io != null and d.priority_class != null else false, "current process restricted details missing");
         smokeExpect(privateCommit(self) != null, "current process private commit missing");
         var wrong = self.counters.id;
