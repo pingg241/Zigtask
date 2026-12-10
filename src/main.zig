@@ -188,6 +188,8 @@ const App = struct {
     startup_rows: [2]startup_model.Table = .{ .{}, .{} },
     startup_revisions: [2]u64 = .{ 0, 0 },
     wants_users: std.atomic.Value(bool) = .init(false),
+    wants_scoped_sessions: std.atomic.Value(bool) = .init(false),
+    session_scope: ?session_model.Scope = null,
     user_rows: [2]session_model.Table = .{ .{}, .{} },
     graph: c.HWND = null,
     system: c.HWND = null,
@@ -263,7 +265,7 @@ fn worker() void {
         if (app.stopping.load(.acquire)) return;
         const back = &app.snapshots[app.front ^ 1];
         const include_users = app.smoke or app.wants_users.load(.acquire);
-        const ok = if (back.collect(snapshot(), alloc, &cpu_query, include_users)) |_| true else |_| false;
+        const ok = if (back.collect(snapshot(), alloc, &cpu_query, include_users or app.wants_scoped_sessions.load(.acquire))) |_| true else |_| false;
         const gp = &app.gpu_rows[app.front ^ 1];
         const include_gpu = app.smoke or app.wants_gpu.load(.acquire);
         if (!include_gpu) {
@@ -710,6 +712,7 @@ fn switchPage(page: Page) void {
         _ = c.SendMessageW(app.device_list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
         layout();
     }
+    if (page != .processes and app.session_scope != null) clearSessionScope();
     app.page = page;
     app.wants_performance.store(page == .performance, .release);
     app.wants_users.store(page == .users, .release);
@@ -1308,7 +1311,54 @@ fn selected() ?*const sampler.Row {
     return &snapshot().rows.items[app.order.items[@intCast(idx)]];
 }
 
+fn treeEnabled() bool {
+    return app.show_tree and app.session_scope == null;
+}
+
+fn clearSessionScope() void {
+    app.session_scope = null;
+    app.wants_scoped_sessions.store(false, .release);
+    _ = c.EnableWindow(app.tree_toggle, 1);
+    refreshView();
+    updateSummary();
+}
+
+fn showSessionProcesses(expected: session_model.Identity) bool {
+    const live = sessions.liveIdentity(expected.id) orelse return false;
+    if (!expected.same(live)) return false;
+    app.session_scope = .{ .expected = expected };
+    app.wants_scoped_sessions.store(true, .release);
+    switchPage(.processes);
+    _ = c.EnableWindow(app.tree_toggle, 0);
+    rebuild(null);
+    updateSummary();
+    request();
+    return true;
+}
+
+fn showSelectedSessionProcesses() void {
+    if (app.page != .users) return;
+    const rows = app.user_rows[app.front].slice();
+    const i = inventorySelection(app.users_list, rows.len) orelse return;
+    const row = &rows[i];
+    if (row.logon) |logon| if (showSessionProcesses(.{ .id = row.id, .logon = logon })) return;
+    _ = c.MessageBoxW(app.window, w("This Windows session ended or could not be verified."), w("Go to session processes"), c.MB_OK);
+}
+
+fn observeSessionScope() bool {
+    if (app.session_scope) |*scope| {
+        if (!scope.valid) return false;
+        const changed = scope.observe(sessions.liveIdentity(scope.expected.id));
+        if (changed) app.wants_scoped_sessions.store(false, .release);
+        return changed;
+    }
+    return false;
+}
+
 fn matchesProcess(row: *const sampler.Row, query: []const u16) bool {
+    if (app.session_scope) |scope| {
+        if (!scope.includes(row.session)) return false;
+    }
     return query.len == 0 or view.pidMatches(row.counters.id.pid, query) or
         c.FindStringOrdinal(c.FIND_FROMSTART, &row.name, @intCast(name(row).len), query.ptr, @intCast(query.len), 1) >= 0;
 }
@@ -1325,7 +1375,7 @@ fn rebuild(keep: ?model.Identity) void {
     const rows = snapshot().rows.items;
     app.order.clearRetainingCapacity();
     // The row index buffer is reserved before the worker starts.
-    if (app.show_tree) {
+    if (treeEnabled()) {
         for (rows, 0..) |*row, i| {
             app.tree_nodes[i] = .{ .pid = row.counters.id.pid, .parent = row.parent, .born = row.counters.id.born };
             app.tree_enabled_rows[i] = matchesProcess(row, query);
@@ -1360,9 +1410,12 @@ fn rebuild(keep: ?model.Identity) void {
 // Reuse indices and native selection while membership and sort keys are stable.
 fn sameOrder(old: *const sampler.Snapshot, new: *const sampler.Snapshot) bool {
     if (old.rows.items.len != new.rows.items.len) return false;
+    const scoped = app.session_scope != null;
+    const tree = treeEnabled();
     for (old.rows.items, new.rows.items) |*a, *b| {
         if (!std.meta.eql(a.counters.id, b.counters.id) or !std.mem.eql(u16, name(a), name(b))) return false;
-        if (app.show_tree) {
+        if (scoped and a.session != b.session) return false;
+        if (tree) {
             if (a.parent != b.parent) return false;
             continue;
         }
@@ -1961,6 +2014,15 @@ fn confirmEco() void {
 }
 
 fn updateSummary() void {
+    if (app.session_scope) |scope| {
+        var scoped: [144]u16 = undefined;
+        const message = if (scope.valid)
+            win.decimal("Session {d}: {d} sampled processes    |    Esc clears session filter", .{ scope.expected.id, app.order.items.len }, &scoped)
+        else
+            w("Session changed or could not be verified. Esc clears the session filter.");
+        _ = c.SetWindowTextW(app.summary, message);
+        return;
+    }
     const s = snapshot();
     var cpu: [48]u8 = undefined;
     var ram: [80]u8 = undefined;
@@ -1989,6 +2051,22 @@ fn smokeExpect(ok: bool, comptime failure: []const u8) void {
 fn smokePage(id: usize, control: c.HWND) void {
     // Exercise the window command handler without requiring a foreground desktop.
     _ = c.SendMessageW(app.window, c.WM_COMMAND, id | (c.BN_CLICKED << 16), @bitCast(@intFromPtr(control)));
+}
+
+fn smokeSessionProcessScope(session: session_model.Identity, own: model.Identity) bool {
+    const stale = session_model.Identity{ .id = session.id, .logon = session.logon +% 1 };
+    if (showSessionProcesses(stale)) return false;
+    _ = c.SetWindowTextW(app.edit, w(""));
+    if (!showSessionProcesses(session)) return false;
+    const own_visible = processIndex(own) != null and app.page == .processes and
+        c.IsWindowEnabled(app.tree_toggle) == 0;
+    const only_session = for (app.order.items) |index| {
+        if (snapshot().rows.items[index].session != session.id) break false;
+    } else true;
+    const esc: c.MSG = .{ .message = c.WM_KEYDOWN, .wParam = c.VK_ESCAPE };
+    const cleared = shortcut(&esc) and app.session_scope == null and c.IsWindowEnabled(app.tree_toggle) != 0;
+    switchPage(.users);
+    return own_visible and only_session and cleared;
 }
 
 fn smokeHeaderClick(list: c.HWND, id: usize, column: i32) void {
@@ -2393,6 +2471,13 @@ fn smokeCheck() void {
                 if (ok and entry.resources.count > 0) smokeLog("Live current-session process attribution checked\r\n");
                 if (ok and entry.resources.private_commit.contributors > 0)
                     smokeLog("Native current-session private commit and sampled coverage verified\r\n");
+                if (ok) {
+                    if (entry.logon) |logon| {
+                        const scope_ok = smokeSessionProcessScope(.{ .id = entry.id, .logon = logon }, row.?.counters.id);
+                        smokeExpect(scope_ok, "native session scope did not keep exact attribution or clear with Escape");
+                        if (scope_ok) smokeLog("Native user session process scope verified against a live logon identity\r\n");
+                    } else smokeLog("Current session logon identity unavailable; scope state exercised in model tests\r\n");
+                }
                 break;
             }
         }
@@ -2692,7 +2777,7 @@ fn notify(lp: c.LPARAM) void {
                 if (i >= app.order.items.len) return;
                 const index = app.order.items[i];
                 const process = &snapshot().rows.items[index];
-                if (app.show_tree and item.iSubItem == 0) break :blk treeName(process, app.tree_depth[index], &buf);
+                if (treeEnabled() and item.iSubItem == 0) break :blk treeName(process, app.tree_depth[index], &buf);
                 break :blk cell(process, item.iSubItem, &buf);
             };
             const n = @min(str.len, @as(usize, @intCast(item.cchTextMax - 1)));
@@ -2703,13 +2788,16 @@ fn notify(lp: c.LPARAM) void {
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
             if (startup_entry) return sortStartupColumn(info.iSubItem);
             if (service) return sortServicesColumn(info.iSubItem);
-            if (device or users or application or net or file or core or gpu or gpu_memory or app.show_tree) return;
+            if (device or users or application or net or file or core or gpu or gpu_memory or treeEnabled()) return;
             if (info.iSubItem >= 0 and info.iSubItem < process_column_count) {
                 app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
                 refreshView();
             }
         },
-        c.ZT_DOUBLECLICK => if (service) showServiceDetails() else if (!device and !users and !startup_entry and !application and !net and !file and !core and !gpu and !gpu_memory) showDetails(),
+        c.ZT_DOUBLECLICK => {
+            if (service) showServiceDetails() else if (users) showSelectedSessionProcesses() else if (!device and !startup_entry and !application and !net and !file and !core and !gpu and !gpu_memory)
+                showDetails();
+        },
         else => {},
     }
 }
@@ -2826,7 +2914,8 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 const was_live = if (scope) |target| serviceTargetLive(target.id) else false;
                 const keep_service = if (changed_services or scope != null) serviceSelectionKey() else null;
                 app.front ^= 1;
-                if (sameOrder(old, snapshot())) {
+                const session_changed = observeSessionScope();
+                if (!session_changed and sameOrder(old, snapshot())) {
                     _ = c.InvalidateRect(app.list, null, 0);
                 } else rebuild(keep);
                 updateSummary();
@@ -2921,6 +3010,11 @@ fn shortcut(msg: *const c.MSG) bool {
                 return true;
             }
             if (app.page != .processes) return false;
+            if (app.session_scope != null) {
+                clearSessionScope();
+                _ = c.SetFocus(app.list);
+                return true;
+            }
             _ = c.SetWindowTextW(app.edit, w(""));
             _ = c.SetFocus(app.list);
         },
@@ -2930,7 +3024,10 @@ fn shortcut(msg: *const c.MSG) bool {
             .file_usage => inspectSelectedFile(),
             else => request(),
         },
-        c.VK_RETURN => if (c.GetFocus() == app.list) showDetails() else return false,
+        c.VK_RETURN => {
+            const focus = c.GetFocus();
+            if (focus == app.list) showDetails() else if (focus == app.users_list) showSelectedSessionProcesses() else return false;
+        },
         else => return false,
     }
     return true;

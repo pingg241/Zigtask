@@ -22,8 +22,33 @@ pub fn Text(comptime max: usize) type {
     };
 }
 
+pub const Identity = struct {
+    id: u32,
+    logon: u64,
+
+    pub fn same(a: Identity, b: Identity) bool {
+        return a.logon != 0 and a.id == b.id and a.logon == b.logon;
+    }
+};
+
+pub const Scope = struct {
+    expected: Identity,
+    valid: bool = true,
+
+    pub fn observe(self: *Scope, current: ?Identity) bool {
+        const changed = self.valid and !(if (current) |identity| self.expected.same(identity) else false);
+        if (changed) self.valid = false;
+        return changed;
+    }
+
+    pub fn includes(self: Scope, id: ?u32) bool {
+        return self.valid and id == self.expected.id;
+    }
+};
+
 pub const Row = struct {
     id: u32,
+    logon: ?u64 = null,
     state: State,
     user: Text(128) = .{},
     domain: Text(128) = .{},
@@ -159,4 +184,14 @@ test "session subtotals count real zero and saturate cleanly" {
     r.add(.{ .work = std.math.maxInt(u64), .memory = null });
     r.add(.{ .work = 1, .memory = null });
     try std.testing.expectEqual(Resources.Subtotal{ .value = std.math.maxInt(u64), .contributors = 3 }, r.cpu);
+}
+
+test "session scope never reopens for a reused session number" {
+    const original = Identity{ .id = 7, .logon = 12345 };
+    var scope = Scope{ .expected = original };
+    try std.testing.expect(!scope.observe(original) and scope.includes(7));
+    try std.testing.expect(!scope.includes(null) and !scope.includes(8));
+    try std.testing.expect(scope.observe(.{ .id = 7, .logon = 54321 }));
+    try std.testing.expect(!scope.includes(7));
+    try std.testing.expect(!scope.observe(original) and !scope.includes(7));
 }
