@@ -210,6 +210,41 @@ jobs:
           path: host-cost-pilot/
           if-no-files-found: error
 
+  service_memory_pilot:
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'dot/lazy-service-memory-pilot'
+    needs: executable
+    runs-on: windows-2022
+    timeout-minutes: 7
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch the fixed pre-change Windows baseline
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 48569454723
+          github-token: ${{ github.token }}
+          name: Zigtask-windows-x64-d2a6107b0e698d6ccb20d8528bc048b05807c351
+          path: dist/before
+      - name: Fetch this exact Windows candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-x64-${{ github.sha }}
+          path: dist/after
+      - name: Capture alternating owned foreground process samples
+        run: ./ci/lazy-service-memory-pilot.ps1 -BaselinePackage dist/before -CandidatePackage dist/after
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: service-memory-pilot-${{ github.sha }}
+          path: service-memory-pilot/
+          if-no-files-found: error
+
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [executable, arm64_preview, suite, release_contract]
