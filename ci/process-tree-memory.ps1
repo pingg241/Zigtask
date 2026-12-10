@@ -32,11 +32,59 @@ function Get-ObservedDescendants([array] $Rows, [int] $RootPid, [datetime] $Born
     }
 }
 
-function Measure-ObservedTreePrivateBytes([Diagnostics.Process] $Root) {
+# WebView2 may start through a broker rather than an attributable parent PID.
+# Read command lines only for WebView2 processes on an ephemeral test runner,
+# and never persist them in the result. Exact per-trial folder association only.
+if (-not ('ZtBenchmarkWindowsArgv' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ZtBenchmarkWindowsArgv {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr CommandLineToArgvW(string cmd, out int argc);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr LocalFree(IntPtr ptr);
+    public static string[] Parse(string cmd) {
+        if (String.IsNullOrEmpty(cmd)) return Array.Empty<string>();
+        IntPtr ptr = CommandLineToArgvW(cmd, out int count);
+        if (ptr == IntPtr.Zero) return Array.Empty<string>();
+        try {
+            var args = new string[count];
+            for (int i = 0; i < count; ++i)
+                args[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(ptr, i * IntPtr.Size));
+            return args;
+        } finally { LocalFree(ptr); }
+    }
+}
+'@
+}
+
+function Test-WebViewProfile([string] $CommandLine, [string] $ExpectedProfile) {
+    if ([string]::IsNullOrEmpty($ExpectedProfile)) { return $false }
+    $key = '--user-data-dir='
+    $expected = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($ExpectedProfile))
+    $webview = Join-Path $expected 'EBWebView'
+    foreach ($arg in [ZtBenchmarkWindowsArgv]::Parse($CommandLine)) {
+        if (-not $arg -or -not $arg.StartsWith($key, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $value = $arg.Substring($key.Length)
+        if (-not [IO.Path]::IsPathFullyQualified($value)) { continue }
+        try {
+            $normalized = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($value))
+            if ([string]::Equals($normalized, $expected, [StringComparison]::OrdinalIgnoreCase) -or
+                [string]::Equals($normalized, $webview, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        } catch { }
+    }
+    return $false
+}
+
+function Measure-ObservedTreePrivateBytes([Diagnostics.Process] $Root, [string] $Profile) {
     $summary = [ordered]@{
-        scope = 'Point-in-time sum of private bytes over observed live ancestry; not shared working set.'
+        scope = 'Point-in-time sum of private bytes over observed ancestry and exactly matched WebView2 profile; not shared working set.'
         outcome = 'unavailable'
         observed = 0
+        ancestry_observed = 0
+        profile_observed = $null
+        profile_only = 0
         readable = 0
         private_bytes = $null
     }
@@ -44,11 +92,29 @@ function Measure-ObservedTreePrivateBytes([Diagnostics.Process] $Root) {
         if ($Root.HasExited) { return [pscustomobject]$summary }
         $bornUtc = $Root.StartTime.ToUniversalTime()
         $list = Get-CimInstance -Query 'SELECT ProcessId,ParentProcessId,CreationDate FROM Win32_Process' -OperationTimeoutSec 8
-        $members = @(Get-ObservedDescendants $list $Root.Id $bornUtc)
-        $summary.observed = $members.Count
+        $members = @{}
+        foreach ($entry in @(Get-ObservedDescendants $list $Root.Id $bornUtc)) {
+            $members[[int]$entry.ProcessId] = $entry
+        }
+        $summary.ancestry_observed = $members.Count
         if (-not $members.Count) { return [pscustomobject]$summary }
+        try {
+            $webViews = Get-CimInstance -Query "SELECT ProcessId,ParentProcessId,CreationDate,CommandLine FROM Win32_Process WHERE Name='msedgewebview2.exe'" -OperationTimeoutSec 8
+            $summary.profile_observed = 0
+            foreach ($entry in $webViews) {
+                if (-not (Test-WebViewProfile $entry.CommandLine $Profile)) { continue }
+                if ($entry.CreationDate -and $entry.CreationDate.ToUniversalTime() -lt $bornUtc) { continue }
+                $summary.profile_observed++
+                $pidNumber = [int]$entry.ProcessId
+                if (-not $members.ContainsKey($pidNumber)) {
+                    $members[$pidNumber] = $entry
+                    $summary.profile_only++
+                }
+            }
+        } catch { $summary.profile_observed = $null }
+        $summary.observed = $members.Count
         [uint64]$total = 0
-        foreach ($entry in $members) {
+        foreach ($entry in $members.Values) {
             if (-not $entry.CreationDate) { continue }
             $p = $null
             try {

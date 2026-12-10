@@ -33,3 +33,10 @@ subprocesses. It is a point-in-time value, not an interval median; an exited
 root, inaccessible descendant, or identity change suppresses the total. Shared
 or already-reparented helpers outside the visible tree are not included. The CPU
 and working-set CSV metrics remain root-only.
+
+Each new hosted trial supplies a unique WebView2 user data folder. The observation
+may include matching WebView2 helpers whose parsed --user-data-dir names that
+exact folder (or its EBWebView child), even if a broker started the helper.
+Command lines are never included in the artifact. A zero match does not prove
+that no helper exists; profile overrides can be ignored and detached helpers
+without the known argument remain unattributed.
