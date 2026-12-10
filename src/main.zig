@@ -68,6 +68,8 @@ const gpu_id = 130;
 const gpu_list_id = 131;
 const gpu_memory_list_id = 132;
 const app_group_id = 133;
+const startup_filter_id = 134;
+const startup_settings_id = 135;
 const sample_timer = 1;
 const topmost_id = 220;
 const column_command = 230;
@@ -142,6 +144,10 @@ const App = struct {
     startup_tab: c.HWND = null,
     startup_list: c.HWND = null,
     startup_summary: c.HWND = null,
+    startup_filter: c.HWND = null,
+    startup_settings: c.HWND = null,
+    startup_visible: usize = 0,
+    startup_index: [startup_model.Table.limit]u16 = undefined,
     services_tab: c.HWND = null,
     services_list: c.HWND = null,
     services_summary: c.HWND = null,
@@ -434,8 +440,12 @@ fn layout() void {
     move(app.file_list, gap, file_y, body_width, r.bottom - file_y - gap);
 
     const y = px(121) + shift;
-    for ([_]c.HWND{ app.list, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list }) |panel|
+    for ([_]c.HWND{ app.list, app.users_list, app.apps_list, app.net_list, app.cores_list }) |panel|
         move(panel, gap, y, body_width, r.bottom - y - gap);
+    const startup_top = y + px(24);
+    move(app.startup_filter, gap, y - px(9), body_width - px(177), px(26));
+    move(app.startup_settings, width - px(174), y - px(10), px(162), px(28));
+    move(app.startup_list, gap, startup_top, body_width, r.bottom - gap - startup_top);
     const gpu_height = @max(0, r.bottom - gap - y);
     const adapter_height = @min(px(150), @divTrunc(gpu_height, 2));
     const adapter_y = r.bottom - gap - adapter_height;
@@ -458,7 +468,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -578,6 +588,10 @@ fn controls() !void {
     _ = c.SendMessageW(app.services_filter, c.EM_SETCUEBANNER, 1, @bitCast(@intFromPtr(w("Filter services"))));
     app.services_list = try makeList(services_list_id, .{ "Service name", "Display name", "State", "PID" }, .{ 210, 310, 150, 80 }, 3);
     app.startup_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.startup_filter = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, startup_filter_id);
+    _ = c.SendMessageW(app.startup_filter, c.EM_LIMITTEXT, 127, 0);
+    _ = c.SendMessageW(app.startup_filter, c.EM_SETCUEBANNER, 1, @bitCast(@intFromPtr(w("Filter entry, source or command"))));
+    app.startup_settings = try child(w("BUTTON"), w("Windows Startup settings"), c.WS_TABSTOP, startup_settings_id);
     app.startup_list = try makeList(startup_list_id, .{ "Entry", "Source", "Command / file" }, .{ 190, 180, 415 }, 3);
     app.users_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130 }, 4);
@@ -638,7 +652,7 @@ fn switchPage(page: Page) void {
         _ = c.ShowWindow(h, if (page == .devices) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.users_list, app.users_summary }) |h|
         _ = c.ShowWindow(h, if (page == .users) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.startup_list, app.startup_summary }) |h|
+    for ([_]c.HWND{ app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings }) |h|
         _ = c.ShowWindow(h, if (page == .startup) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.services_list, app.services_summary, app.services_filter }) |h|
         _ = c.ShowWindow(h, if (page == .services) c.SW_SHOWNA else c.SW_HIDE);
@@ -678,7 +692,7 @@ fn switchPage(page: Page) void {
             request();
         },
         .startup => {
-            _ = c.SetFocus(app.startup_list);
+            _ = c.SetFocus(app.startup_filter);
             updateStartup();
             requestStartup();
         },
@@ -1096,29 +1110,41 @@ fn requestStartup() void {
 
 fn updateStartup() void {
     const table = &app.startup_rows[app.front];
-    updateReadOnlyList(app.startup_list, table.count);
-    var text: [128]u16 = undefined;
-    const message = if (table.queried == 0) w("Reading local startup entries...") else if (table.truncated or table.unavailable > 0)
-        win.decimal("Showing {d} entries; sources unavailable {d}/{d}{s}. No settings changed.", .{
-            table.count, table.unavailable, table.queried, if (table.truncated) "; results truncated" else "",
-        }, &text)
-    else if (table.count == 0) w("No entries in the common startup sources checked.") else w("Read-only inventory of common startup sources. Enablement is not inferred.");
+    var filter_buf: [128]u16 = undefined;
+    const n: usize = @intCast(c.GetWindowTextW(app.startup_filter, &filter_buf, filter_buf.len));
+    app.startup_visible = 0;
+    for (table.items(), 0..) |*entry, i| {
+        const filter = filter_buf[0..n];
+        if (n != 0 and !containsOrdinal(entry.name.get(), filter) and
+            !containsOrdinal(entry.target.get(), filter) and !containsOrdinal(startupSourceName(entry.source), filter)) continue;
+        app.startup_index[app.startup_visible] = @intCast(i);
+        app.startup_visible += 1;
+    }
+    updateReadOnlyList(app.startup_list, app.startup_visible);
+    var words: [128]u16 = undefined;
+    const message = if (table.queried == 0) w("Reading local startup sources...") else win.decimal("{d} of {d}{s} entries   |   {d} of {d} sources unavailable   |   Read-only", .{
+        app.startup_visible, table.count, if (table.truncated) "+" else "", table.unavailable, table.queried,
+    }, &words);
     _ = c.SetWindowTextW(app.startup_summary, message);
+}
+
+fn startupSourceName(source: startup_model.Source) [:0]const u16 {
+    return switch (source) {
+        .current_user_run => w("Current user Run"),
+        .machine_run => w("All users Run (64-bit)"),
+        .machine_run_32 => w("All users Run (32-bit)"),
+        .current_user_folder => w("Current user folder"),
+        .shared_folder => w("All users folder"),
+        .current_user_once => w("Current user RunOnce"),
+        .machine_once => w("All users RunOnce (64-bit)"),
+        .machine_once_32 => w("All users RunOnce (32-bit)"),
+    };
 }
 
 fn startupCell(row: *const startup_model.Row, column: i32) []const u16 {
     return switch (column) {
         0 => row.name.get(),
-        1 => switch (row.source) {
-            .current_user_run => w("Current user Run"),
-            .machine_run => w("All users Run (64-bit)"),
-            .machine_run_32 => w("All users Run (32-bit)"),
-            .current_user_folder => w("Current user folder"),
-            .shared_folder => w("All users folder"),
-            .current_user_once => w("Current user RunOnce"),
-            .machine_once => w("All users RunOnce (64-bit)"),
-            .machine_once_32 => w("All users RunOnce (32-bit)"),
-        },
+        1 => startupSourceName(row.source),
         2 => if (row.target.get().len == 0) w("--") else row.target.get(),
         else => w(""),
     };
@@ -2041,7 +2067,16 @@ fn smokeCheck() void {
     smokeExpect(app.page == .startup and c.IsWindowVisible(app.startup_list) != 0, "switch to startup");
     smokeExpect(startup_list.queried == startup_model.source_count and startup_list.unavailable < startup_model.source_count, "local startup inventory did not attempt all documented registry and folder sources");
     smokeExpect(c.SendMessageW(app.startup_list, c.LVM_GETITEMCOUNT, 0, 0) == startup_list.count, "startup list count");
-    smokeLog("Read-only Run, RunOnce and startup folder sources probed\r\n");
+    smokeExpect(c.IsWindowVisible(app.startup_filter) != 0 and c.IsWindowVisible(app.startup_settings) != 0, "startup filter or Windows Settings control not visible");
+    if (startup_list.count != 0) {
+        _ = c.SetWindowTextW(app.startup_filter, startup_list.items()[0].name.get());
+        smokeExpect(app.startup_visible > 0 and app.startup_index[0] == 0, "matching startup entry lost by filter");
+    }
+    _ = c.SetWindowTextW(app.startup_filter, w("Zigtask-NoSuchStartupEntry-01495636"));
+    smokeExpect(app.startup_visible == 0, "startup filter didn't clear unmatched rows");
+    _ = c.SetWindowTextW(app.startup_filter, w(""));
+    smokeExpect(app.startup_visible == startup_list.count, "clearing startup filter didn't restore rows");
+    smokeLog("Read-only Run, RunOnce and startup folder sources probed; filtered view verified\r\n");
     smokePage(services_id, app.services_tab);
     const service_rows = &app.service_rows[app.front];
     smokeExpect(app.page == .services and c.IsWindowVisible(app.services_list) != 0, "switch to services");
@@ -2238,8 +2273,8 @@ fn notify(lp: c.LPARAM) void {
                 break :blk serviceCell(&entries[app.service_index[i]], item.iSubItem, &buf);
             } else if (startup_entry) blk: {
                 const entries = app.startup_rows[app.front].items();
-                if (i >= entries.len) return;
-                break :blk startupCell(&entries[i], item.iSubItem);
+                if (i >= app.startup_visible or app.startup_index[i] >= entries.len) return;
+                break :blk startupCell(&entries[app.startup_index[i]], item.iSubItem);
             } else if (users) blk: {
                 const user_rows = app.user_rows[app.front].slice();
                 if (i >= user_rows.len) return;
@@ -2320,6 +2355,11 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == device_track_id and wp >> 16 == c.BN_CLICKED and app.page == .devices) trackSelectedDevice();
             if (id == users_id and wp >> 16 == c.BN_CLICKED) switchPage(.users);
             if (id == startup_id and wp >> 16 == c.BN_CLICKED) switchPage(.startup);
+            if (id == startup_filter_id and wp >> 16 == c.EN_CHANGE and app.startup_list != null) updateStartup();
+            if (id == startup_settings_id and wp >> 16 == c.BN_CLICKED and app.page == .startup) {
+                if (c.zt_open_startup_settings(app.window) == 0)
+                    _ = c.SetWindowTextW(app.startup_summary, w("Windows could not open its Startup Apps settings."));
+            }
             if (id == services_id and wp >> 16 == c.BN_CLICKED) showServices();
             if (id == apps_id and wp >> 16 == c.BN_CLICKED) switchPage(.applications);
             if (id == app_group_id and wp >> 16 == c.BN_CLICKED) refreshAppGrouping();

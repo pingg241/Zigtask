@@ -19,6 +19,7 @@
 #include <restartmanager.h>
 #include <dwmapi.h>
 #include <shlobj.h>
+#include <shellapi.h>
 
 /* Evaluate unsigned notification constants in the Windows headers. */
 enum { ZT_DISPLAY = LVN_GETDISPINFOW, ZT_COLUMN = LVN_COLUMNCLICK, ZT_DOUBLECLICK = NM_DBLCLK };
@@ -37,3 +38,4 @@ int zt_argument_template_valid(HWND owner);
 
 /* HWND_TOPMOST/NOTOPMOST are Win32 insertion tokens, not pointers. */
 int zt_set_topmost(HWND window, int enabled);
+int zt_open_startup_settings(HWND window);
