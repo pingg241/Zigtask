@@ -7,6 +7,7 @@ const model = @import("model.zig");
 const view = @import("view.zig");
 const menus = @import("window_menu.zig");
 const view_layout = @import("view_layout.zig");
+const inventory_text = @import("inventory_text.zig");
 const series = @import("history.zig");
 const memory_stats = @import("memory_stats.zig");
 const launch = @import("launch.zig");
@@ -271,7 +272,10 @@ fn worker() void {
         if (include_users and ok) {
             sessions.collect(users);
             for (back.rows.items) |*row| {
-                if (row.session) |id| users.addProcess(id, row.work_delta, if (row.memory) |m| m.working_set else null);
+                if (row.session) |id| users.addProcess(id, .{
+                    .work = row.work_delta,
+                    .memory = if (row.memory) |m| .{ .working_set = m.working_set, .private_commit = m.private_commit } else null,
+                });
             }
         } else users.* = .{};
         const startup_list = &app.startup_rows[app.front ^ 1];
@@ -631,7 +635,7 @@ fn controls() !void {
     app.startup_settings = try child(w("BUTTON"), w("Windows Startup settings"), c.WS_TABSTOP, startup_settings_id);
     app.startup_list = try makeList(startup_list_id, .{ "Entry", "Source", "Command / file" }, .{ 190, 180, 415 }, 3);
     app.users_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
-    app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130 }, 4);
+    app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB", "Private commit MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130, 145 }, 4);
     app.device_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send", "Active %", "Avg response ms" }, .{ 220, 88, 120, 116, 87, 128 }, 2);
     app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
@@ -1099,45 +1103,13 @@ fn containsOrdinal(text: []const u16, query: []const u16) bool {
 fn showServiceDetails() void {
     const entry = selectedService() orelse return;
     if (!entry.key_complete) return;
-    const info = services.queryDetails(entry.key.get()) orelse {
+    const info = services.queryDetails(alloc, entry.key.get()) orelse {
         _ = c.MessageBoxW(app.window, w("Service configuration is unavailable to this account."), w("Service details"), c.MB_OK);
         return;
     };
-    const mode = switch (info.mode) {
-        .boot => w("Boot"),
-        .system => w("System"),
-        .automatic => w("Automatic"),
-        .delayed => w("Automatic (delayed)"),
-        .manual => w("Manual"),
-        .disabled => w("Disabled"),
-        .unknown => w("--"),
-    };
-    const dialog = std.mem.concatWithSentinel(alloc, u16, &.{
-        entry.display.get(),    w("\r\nService: "), entry.key.get(),                     w("\r\nStart type: "), mode,
-        w("\r\nLog on as: "),   info.account.get(), w("\r\n\r\nConfigured command\r\n"), info.image.get(),      w("\r\n\r\nDescription\r\n"),
-        info.description.get(),
-    }, 0) catch return;
+    const dialog = inventory_text.serviceDetails(alloc, entry, &info) catch return;
     defer alloc.free(dialog);
-    _ = c.MessageBoxW(app.window, dialog.ptr, w("Service details (read-only)"), c.MB_OK | c.MB_ICONINFORMATION);
-}
-
-fn serviceCell(row: *const service_model.Row, column: i32, buf: []u16) []const u16 {
-    return switch (column) {
-        0 => row.key.get(),
-        1 => row.display.get(),
-        2 => switch (row.state) {
-            .stopped => w("Stopped"),
-            .start_pending => w("Starting"),
-            .stop_pending => w("Stopping"),
-            .running => w("Running"),
-            .continue_pending => w("Resuming"),
-            .pause_pending => w("Pausing"),
-            .paused => w("Paused"),
-            .unknown => w("--"),
-        },
-        3 => if (row.pid) |pid| win.decimal("{d}", .{pid}, buf) else w("--"),
-        else => w(""),
-    };
+    showReadOnlyDetails(w("Service details (read-only)"), dialog);
 }
 
 fn requestStartup() void {
@@ -1153,7 +1125,7 @@ fn updateStartup() void {
     for (table.items(), 0..) |*entry, i| {
         const filter = filter_buf[0..n];
         if (n != 0 and !containsOrdinal(entry.name.get(), filter) and
-            !containsOrdinal(entry.target.get(), filter) and !containsOrdinal(startupSourceName(entry.source), filter)) continue;
+            !containsOrdinal(entry.target.get(), filter) and !containsOrdinal(inventory_text.startupSourceName(entry.source), filter)) continue;
         app.startup_index[app.startup_visible] = @intCast(i);
         app.startup_visible += 1;
     }
@@ -1165,28 +1137,6 @@ fn updateStartup() void {
     _ = c.SetWindowTextW(app.startup_summary, message);
 }
 
-fn startupSourceName(source: startup_model.Source) [:0]const u16 {
-    return switch (source) {
-        .current_user_run => w("Current user Run"),
-        .machine_run => w("All users Run (64-bit)"),
-        .machine_run_32 => w("All users Run (32-bit)"),
-        .current_user_folder => w("Current user folder"),
-        .shared_folder => w("All users folder"),
-        .current_user_once => w("Current user RunOnce"),
-        .machine_once => w("All users RunOnce (64-bit)"),
-        .machine_once_32 => w("All users RunOnce (32-bit)"),
-    };
-}
-
-fn startupCell(row: *const startup_model.Row, column: i32) []const u16 {
-    return switch (column) {
-        0 => row.name.get(),
-        1 => startupSourceName(row.source),
-        2 => if (row.target.get().len == 0) w("--") else row.target.get(),
-        else => w(""),
-    };
-}
-
 fn updateUsers() void {
     const table = &app.user_rows[app.front];
     updateReadOnlyList(app.users_list, table.count);
@@ -1196,35 +1146,9 @@ fn updateUsers() void {
         .available => if (table.truncated) w("Showing the first 128 sessions.") else if (table.count == 0)
             w("No visible interactive sessions.")
         else
-            w("Local sessions. Totals cover sampled processes only; working sets can include shared pages."),
+            w("Sampled processes only. * Partial metric. Working sets can include shared pages."),
     };
     _ = c.SetWindowTextW(app.users_summary, text);
-}
-
-fn userCell(row: *const session_model.Row, column: i32, text: []u16) []const u16 {
-    return switch (column) {
-        0 => if (row.user.get().len > 0) row.user.get() else w("--"),
-        1 => if (row.domain.get().len > 0) row.domain.get() else w("--"),
-        2 => if (row.station.get().len > 0) row.station.get() else w("--"),
-        3 => switch (row.state) {
-            .active => w("Active"),
-            .connected => w("Connected"),
-            .connecting => w("Connecting"),
-            .shadow => w("Shadow"),
-            .disconnected => w("Disconnected"),
-            .idle => w("Idle"),
-            .unknown => w("--"),
-        },
-        4 => win.decimal("{d}", .{row.id}, text),
-        5 => win.decimal("{d}", .{row.resources.count}, text),
-        6 => blk: {
-            const work = row.resources.cpu_ticks orelse break :blk w("--");
-            const cpu = model.percent(work, snapshot().capacity orelse break :blk w("--")) orelse break :blk w("--");
-            break :blk win.decimal("{d}.{d}", .{ cpu / 10, cpu % 10 }, text);
-        },
-        7 => if (row.resources.working_set) |bytes| win.decimal("{d}", .{bytes / 1048576}, text) else w("--"),
-        else => w(""),
-    };
 }
 
 fn deviceCell(row: *const devices.Row, column: i32, text: []u16) []const u16 {
@@ -1482,7 +1406,12 @@ fn showProcessDetails(row: *const sampler.Row) void {
     const runtime = if (live) |d| processRuntimeText(d, &runtime_buf) else w("");
     const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, runtime, w("\r\nImage path\r\n"), image }, 0) catch return;
     defer alloc.free(text);
-    _ = c.MessageBoxW(app.window, text.ptr, w("Process details"), c.MB_OK | c.MB_ICONINFORMATION);
+    showReadOnlyDetails(w("Process details"), text);
+}
+
+fn showReadOnlyDetails(title: [:0]const u16, text: [:0]const u16) void {
+    if (c.zt_show_readonly_details(app.window, title.ptr, text.ptr) == 0)
+        _ = c.MessageBoxW(app.window, text.ptr, title.ptr, c.MB_OK | c.MB_ICONINFORMATION);
 }
 
 fn processRuntimeText(details: sampler.Details, out: []u16) []const u16 {
@@ -1989,6 +1918,14 @@ fn smokeSavedView() bool {
     return c.RegDeleteKeyW(root, &path) == c.ERROR_SUCCESS and verified;
 }
 
+fn smokeDetailsDialog() bool {
+    const text = alloc.allocSentinel(u16, 36_000, 0) catch return false;
+    defer alloc.free(text);
+    @memset(text, 'x');
+    @memcpy(text[text.len - 5 ..], w(" end!"));
+    return c.zt_test_readonly_details(app.window, text.ptr, @intCast(text.len)) != 0;
+}
+
 fn smokeCheck() void {
     const row = snapshot().lookup(c.GetCurrentProcessId());
     const metrics = if (row) |self| self.counters.id.born != 0 and self.cpu != null and self.memory != null else false;
@@ -2006,6 +1943,9 @@ fn smokeCheck() void {
     if ((!metrics or !current or !sampled_io) and app.observations < 6) return;
 
     app.passed = true;
+    const details_dialog = smokeDetailsDialog();
+    smokeExpect(details_dialog, "native read-only details did not retain or select long text");
+    if (details_dialog) smokeLog("Native read-only details retained and selected 36000 UTF-16 units without clipboard access\r\n");
     smokeExpect(!isTopmost(), "normal launch unexpectedly pinned the window");
     smokePage(topmost_id, null);
     smokeExpect(isTopmost(), "View did not pin the window");
@@ -2173,6 +2113,21 @@ fn smokeCheck() void {
     smokeExpect(app.page == .users and c.IsWindowVisible(app.users_list) != 0, "switch to users");
     smokeExpect(user_rows.state != .not_requested, "local session query was never attempted");
     smokeExpect(c.SendMessageW(app.users_list, c.LVM_GETITEMCOUNT, 0, 0) == user_rows.count, "users list count");
+    var session_text: [40]u16 = undefined;
+    const missing = std.mem.eql(u16, inventory_text.sessionMemory(.{}, 2, &session_text), w("--"));
+    const partial_zero = std.mem.eql(u16, inventory_text.sessionMemory(.{ .contributors = 1 }, 2, &session_text), w("0.0*"));
+    const full_zero = std.mem.eql(u16, inventory_text.sessionMemory(.{ .contributors = 2 }, 2, &session_text), w("0.0"));
+    smokeExpect(missing and partial_zero and full_zero, "session metrics did not distinguish missing, partial zero, and measured zero");
+    const private_col = 8;
+    const original_width = c.SendMessageW(app.users_list, c.LVM_GETCOLUMNWIDTH, private_col, 0);
+    rescaleListColumns(app.users_list, 96, 192);
+    const expanded_width = c.SendMessageW(app.users_list, c.LVM_GETCOLUMNWIDTH, private_col, 0);
+    rescaleListColumns(app.users_list, 192, 96);
+    const reset_width = c.SendMessageW(app.users_list, c.LVM_GETCOLUMNWIDTH, private_col, 0);
+    smokeExpect(original_width > 0 and expanded_width == original_width * 2 and reset_width == original_width, "native list column scaling missed the private commit column");
+    if (missing and partial_zero and full_zero and original_width > 0 and expanded_width == original_width * 2 and reset_width == original_width)
+        smokeLog("Native session metric coverage and dynamic column scaling verified\r\n");
+
     if (user_rows.state == .unavailable) {
         smokeLog("Local session information unavailable to this runner account\r\n");
     } else if (user_rows.count == 0) {
@@ -2185,10 +2140,12 @@ fn smokeCheck() void {
             for (user_rows.slice()) |*entry| {
                 if (entry.id != id) continue;
                 const ok = if (row) |self| self.session == id and self.work_delta != null else false;
-                smokeExpect(ok and entry.resources.count > 0 and entry.resources.cpu_ticks != null and
-                    entry.resources.working_set != null, "current session CPU or memory attribution missing");
+                smokeExpect(ok and entry.resources.count > 0 and entry.resources.cpu.contributors > 0 and entry.resources.working_set.contributors > 0 and
+                    entry.resources.private_commit.contributors == entry.resources.working_set.contributors, "current session CPU or memory attribution missing");
                 checked = true;
                 if (ok and entry.resources.count > 0) smokeLog("Live current-session process attribution checked\r\n");
+                if (ok and entry.resources.private_commit.contributors > 0)
+                    smokeLog("Native current-session private commit and sampled coverage verified\r\n");
                 break;
             }
         }
@@ -2236,14 +2193,38 @@ fn smokeCheck() void {
         _ = c.SetWindowTextW(app.services_filter, w(""));
         smokeLog("Live read-only services and key-stable filtering checked\r\n");
         var checked_service = false;
-        for (service_rows.items()[0..@min(service_rows.count, 16)]) |*svc| {
+        var checked_requirements = false;
+        var checked_dependents = false;
+        var live_relation_seen = false;
+        for (service_rows.items()[0..@min(service_rows.count, 24)]) |*svc| {
             if (!svc.key_complete) continue;
-            if (services.queryDetails(svc.key.get())) |config| {
-                smokeExpect(config.mode != .unknown and config.image.get().len > 0, "service configuration missing start type or command");
-                checked_service = true;
-                smokeLog("Read-only service configuration checked\r\n");
-                break;
+            if (services.queryDetails(alloc, svc.key.get())) |config| {
+                if (!checked_service) {
+                    smokeExpect(config.mode != .unknown and config.image.get().len > 0, "service configuration missing start type or command");
+                    checked_service = true;
+                    smokeLog("Read-only service configuration checked\r\n");
+                }
+                if (config.requires) |*rel| {
+                    checked_requirements = true;
+                    live_relation_seen = live_relation_seen or rel.count > 0;
+                }
+                if (config.depended_on_by) |*rel| {
+                    checked_dependents = true;
+                    live_relation_seen = live_relation_seen or rel.count > 0;
+                }
+                if (checked_requirements and checked_dependents and live_relation_seen) break;
             }
+        }
+        var unknown_out: inventory_text.ServiceRelationBuffer = undefined;
+        const unknown_label = std.mem.eql(u16, inventory_text.relatedServices(null, &unknown_out), w("Unavailable"));
+        const empty = service_model.Relations{};
+        const empty_label = std.mem.eql(u16, inventory_text.relatedServices(&empty, &unknown_out), w("None"));
+        smokeExpect(unknown_label and empty_label, "service dependency labels did not distinguish unavailable from empty");
+        smokeExpect(checked_requirements and checked_dependents, "native forward or reverse service dependency query was unavailable for all probed services");
+        if (checked_requirements and checked_dependents and live_relation_seen) {
+            smokeLog("Native Windows service dependencies read in both directions; a live relationship was present\r\n");
+        } else if (checked_requirements and checked_dependents) {
+            smokeLog("Native Windows service dependencies read in both directions; no live relationship in the probed sample\r\n");
         }
         smokeExpect(checked_service, "no accessible configurations in the service probe");
     }
@@ -2402,15 +2383,15 @@ fn notify(lp: c.LPARAM) void {
             } else if (service) blk: {
                 const entries = app.service_rows[app.front].items();
                 if (i >= app.service_visible) return;
-                break :blk serviceCell(&entries[app.service_index[i]], item.iSubItem, &buf);
+                break :blk inventory_text.serviceCell(&entries[app.service_index[i]], item.iSubItem, &buf);
             } else if (startup_entry) blk: {
                 const entries = app.startup_rows[app.front].items();
                 if (i >= app.startup_visible or app.startup_index[i] >= entries.len) return;
-                break :blk startupCell(&entries[app.startup_index[i]], item.iSubItem);
+                break :blk inventory_text.startupCell(&entries[app.startup_index[i]], item.iSubItem);
             } else if (users) blk: {
                 const user_rows = app.user_rows[app.front].slice();
                 if (i >= user_rows.len) return;
-                break :blk userCell(&user_rows[i], item.iSubItem, &buf);
+                break :blk inventory_text.userCell(&user_rows[i], item.iSubItem, snapshot().capacity, &buf);
             } else blk: {
                 if (i >= app.order.items.len) return;
                 const index = app.order.items[i];
@@ -2435,18 +2416,26 @@ fn notify(lp: c.LPARAM) void {
     }
 }
 
+fn rescaleListColumns(list: c.HWND, old_dpi: u32, new_dpi: u32) void {
+    const header_value = c.SendMessageW(list, c.LVM_GETHEADER, 0, 0);
+    if (header_value == 0) return;
+    const header: c.HWND = @ptrFromInt(@as(usize, @bitCast(header_value)));
+    const columns = c.SendMessageW(header, c.HDM_GETITEMCOUNT, 0, 0);
+    if (columns <= 0) return;
+    for (0..@intCast(columns)) |i| {
+        const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
+        _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(new_dpi), @intCast(old_dpi)));
+    }
+}
+
 fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.LRESULT {
     switch (msg) {
         c.WM_SIZE => sizeChanged(wp == c.SIZE_MINIMIZED),
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
-            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list, app.file_list, app.cores_list, app.gpu_list, app.gpu_memory_list }, [_]usize{ process_column_count, 6, 8, 3, 4, 8, 5, 3, 3, 5, 4 }) |list, cols| {
-                for (0..cols) |i| {
-                    const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
-                    _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(app.dpi), @intCast(old)));
-                }
-            }
+            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list, app.services_list, app.apps_list, app.net_list, app.file_list, app.cores_list, app.gpu_list, app.gpu_memory_list }) |list|
+                rescaleListColumns(list, old, app.dpi);
             const r: *const c.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
             _ = c.SetWindowPos(h, null, r.left, r.top, r.right - r.left, r.bottom - r.top, c.SWP_NOZORDER | c.SWP_NOACTIVATE);
             fonts();

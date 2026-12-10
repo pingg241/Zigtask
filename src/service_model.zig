@@ -90,11 +90,51 @@ test "service snapshot copy preserves failure and truncation without leaking old
 
 pub const StartMode = enum { boot, system, automatic, delayed, manual, disabled, unknown };
 
+pub const Relations = struct {
+    const limit = 6;
+    const max_name = 80;
+    const Name = Text(max_name);
+    pub const display_capacity = limit * (max_name + 2);
+
+    names: [limit]Name = undefined,
+    count: usize = 0,
+    omitted: bool = false,
+
+    pub fn append(self: *Relations, name: []const u16) void {
+        if (self.count == self.names.len) {
+            self.omitted = true;
+            return;
+        }
+        if (name.len > max_name) self.omitted = true;
+        self.names[self.count] = .{};
+        self.names[self.count].set(name);
+        self.count += 1;
+    }
+
+    pub fn items(self: *const Relations) []const Name {
+        return self.names[0..self.count];
+    }
+
+    pub fn parseList(raw: []const u16) ?Relations {
+        var result: Relations = .{};
+        var tail = raw;
+        while (tail.len != 0) {
+            const end = std.mem.indexOfScalar(u16, tail, 0) orelse return null;
+            if (end == 0) return result;
+            result.append(tail[0..end]);
+            tail = tail[end + 1 ..];
+        }
+        return null;
+    }
+};
+
 pub const Details = struct {
     mode: StartMode = .unknown,
     image: Text(1024) = .{},
     description: Text(512) = .{},
     account: Text(128) = .{},
+    requires: ?Relations = null,
+    depended_on_by: ?Relations = null,
 };
 
 test "oversized service keys remain visible but cannot identify a service for details" {
@@ -104,4 +144,27 @@ test "oversized service keys remain visible but cannot identify a service for de
     try std.testing.expect(table.append(&key, &.{}, .running, 27));
     try std.testing.expect(!table.items()[0].key_complete);
     try std.testing.expectEqual(@as(usize, 256), table.items()[0].key.get().len);
+}
+
+test "service dependencies preserve group markers and reject an unterminated list" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    const parsed = Relations.parseList(w("EventLog\x00+NetworkGroup\x00\x00")) orelse return error.InvalidList;
+    try std.testing.expectEqual(@as(usize, 2), parsed.items().len);
+    try std.testing.expectEqualSlices(u16, w("EventLog"), parsed.items()[0].get());
+    try std.testing.expectEqualSlices(u16, w("+NetworkGroup"), parsed.items()[1].get());
+    try std.testing.expectEqual(@as(usize, 0), Relations.parseList(&.{0}).?.count);
+    try std.testing.expect(Relations.parseList(&.{ 'x', 0 }) == null);
+    try std.testing.expect(Relations.parseList(&.{'x'}) == null);
+}
+
+test "service dependency display limits count and doesn't split UTF-16" {
+    var result: Relations = .{};
+    var long: [82]u16 = @splat('x');
+    long[79] = 0xd83d;
+    long[80] = 0xde00;
+    result.append(&long);
+    try std.testing.expectEqual(@as(usize, 79), result.items()[0].get().len);
+    try std.testing.expect(result.omitted);
+    for (0..10) |_| result.append(&.{'x'});
+    try std.testing.expectEqual(@as(usize, 6), result.count);
 }
