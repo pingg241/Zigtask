@@ -3,6 +3,7 @@ const c = win.c;
 const w = win.wide;
 const series = @import("history.zig");
 const rates = @import("rates.zig");
+const device_history = @import("device_history.zig");
 
 const Metric = enum {
     cpu,
@@ -40,11 +41,33 @@ pub fn draw(dc: c.HDC, bounds: c.RECT, history: *const series.History, dpi: u32,
             .top = @divTrunc(bounds.bottom * row, rows),
             .right = @divTrunc(bounds.right * (if (metric == .gpu) columns else col + 1), columns),
             .bottom = @divTrunc(bounds.bottom * (row + 1), rows),
-        }, history, scale, metric);
+        }, history, scale, metric, metric.label());
     }
 }
 
-fn chart(dc: c.HDC, r: c.RECT, history: *const series.History, row_height: i32, comptime metric: Metric) void {
+pub fn drawDevice(dc: c.HDC, bounds: c.RECT, track: *const device_history.Track, dpi: u32, font: c.HFONT) void {
+    const kind = track.kind() orelse return;
+    const title = track.label() orelse return;
+    const old_pen = c.SelectObject(dc, c.GetStockObject(c.DC_PEN));
+    defer _ = c.SelectObject(dc, old_pen);
+    const old_font = c.SelectObject(dc, if (font != null) font else c.GetStockObject(c.DEFAULT_GUI_FONT));
+    defer _ = c.SelectObject(dc, old_font);
+    _ = c.SetBkMode(dc, c.TRANSPARENT);
+    const scale = c.MulDiv(20, @intCast(dpi), 96);
+    switch (kind) {
+        .disk => chart(dc, bounds, track, scale, .disk, title),
+        .network => chart(dc, bounds, track, scale, .network, title),
+    }
+}
+
+fn rateAt(history: anytype, i: usize, comptime metric: Metric) rates.Pair {
+    return if (@TypeOf(history.*) == device_history.Track)
+        history.at(i)
+    else
+        @field(history.at(i), @tagName(metric));
+}
+
+fn chart(dc: c.HDC, r: c.RECT, history: anytype, row_height: i32, comptime metric: Metric, label: [:0]const u16) void {
     const throughput = metric == .disk or metric == .network;
     const x0 = r.left + 5;
     const x1 = r.right - 6;
@@ -55,17 +78,16 @@ fn chart(dc: c.HDC, r: c.RECT, history: *const series.History, row_height: i32, 
     const secondary: c.COLORREF = 0x2A5DC6;
     const ink = c.GetSysColor(c.COLOR_WINDOWTEXT);
     _ = c.SetTextColor(dc, ink);
-    const label = metric.label();
     _ = c.TextOutW(dc, x0, r.top + 2, label.ptr, @intCast(label.len));
 
     var max: u64 = 1000;
     if (throughput) {
         max = 1024;
         for (0..history.count) |i| {
-            const sample = @field(history.at(i), @tagName(metric));
+            const sample = rateAt(history, i, metric);
             max = @max(max, sample.first orelse 0, sample.second orelse 0);
         }
-        const last: rates.Pair = if (history.count == 0) .{} else @field(history.at(history.count - 1), @tagName(metric));
+        const last: rates.Pair = if (history.count == 0) .{} else rateAt(history, history.count - 1, metric);
         const control = c.SaveDC(dc);
         if (control != 0) {
             _ = c.IntersectClipRect(dc, x0, r.top, x1, top);
@@ -101,19 +123,20 @@ fn chart(dc: c.HDC, r: c.RECT, history: *const series.History, row_height: i32, 
     if (throughput) trace(dc, plot, history, max, secondary, metric, true);
 }
 
-fn trace(dc: c.HDC, r: c.RECT, history: *const series.History, max: u64, color: c.COLORREF, comptime metric: Metric, comptime second: bool) void {
+fn trace(dc: c.HDC, r: c.RECT, history: anytype, max: u64, color: c.COLORREF, comptime metric: Metric, comptime second: bool) void {
     _ = c.SetDCPenColor(dc, color);
     var previous = false;
     for (0..history.count) |i| {
-        const field = @field(history.at(i), @tagName(metric));
-        const value = (if (metric == .disk or metric == .network)
-            (if (second) field.second else field.first)
-        else if (field) |v| @as(?u64, v) else null) orelse {
+        const value = (if (metric == .disk or metric == .network) blk: {
+            const pair = rateAt(history, i, metric);
+            break :blk if (second) pair.second else pair.first;
+        } else if (@field(history.at(i), @tagName(metric))) |v| @as(?u64, v) else null) orelse {
             previous = false;
             continue;
         };
-        const offset: i32 = @intCast(series.length - history.count + i);
-        const x = r.left + @divTrunc((r.right - r.left) * offset, series.length - 1);
+        const length = if (@TypeOf(history.*) == device_history.Track) device_history.capacity else series.length;
+        const offset: i32 = @intCast(length - history.count + i);
+        const x = r.left + @divTrunc((r.right - r.left) * offset, length - 1);
         const height: u128 = @intCast(r.bottom - r.top);
         const y = r.bottom - @as(i32, @intCast(height * @min(value, max) / max));
         if (previous) {
