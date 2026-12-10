@@ -7,6 +7,7 @@ const columns = shape.field_names.len;
 
 pub const sample_timer = 1;
 pub const topmost_id = 220;
+pub const pause_minimized_id = 221;
 pub const column_command = 230;
 pub const Refresh = enum(u16) {
     high = 200,
@@ -41,11 +42,13 @@ pub const Handles = struct {
 pub const Command = union(enum) {
     refresh: Refresh,
     topmost,
+    pause_minimized,
     column: usize,
 };
 
 pub fn command(id: usize) ?Command {
     if (id == topmost_id) return .topmost;
+    if (id == pause_minimized_id) return .pause_minimized;
     if (id >= column_command + 2 and id < column_command + columns)
         return .{ .column = id - column_command };
     if (id >= @backingInt(Refresh.high) and id <= @backingInt(Refresh.paused))
@@ -73,6 +76,7 @@ pub fn attach(window: c.HWND) !Handles {
         return error.ViewMenu;
     }
     if (c.AppendMenuW(display, c.MF_STRING, topmost_id, w("Always on &top")) == 0 or
+        c.AppendMenuW(display, c.MF_STRING, pause_minimized_id, w("Pause refresh when &minimized")) == 0 or
         c.AppendMenuW(display, c.MF_SEPARATOR, 0, null) == 0) return error.ViewMenu;
     inline for (.{ "CPU column", "Working set column", "Threads column", "Private commit column" }, 2..) |title, index| {
         if (c.AppendMenuW(display, c.MF_STRING | c.MF_CHECKED, column_command + index, w(title)) == 0)
@@ -108,4 +112,15 @@ test "main menu IDs select only view controls and don't overlap native toolbar I
     for ([_]usize{ 0, 104, 135, 199, 204, 219, 230, 231, 236 }) |id| {
         try std.testing.expect(command(id) == null);
     }
+}
+
+pub fn effectivePeriod(mode: Refresh, pause_minimized: bool, minimized: bool) ?u32 {
+    return if (pause_minimized and minimized) null else mode.period();
+}
+
+test "minimize suspension preserves chosen refresh rate and manual pause" {
+    try std.testing.expectEqual(@as(?u32, 4000), effectivePeriod(.low, false, true));
+    try std.testing.expectEqual(@as(?u32, null), effectivePeriod(.low, true, true));
+    try std.testing.expectEqual(@as(?u32, 4000), effectivePeriod(.low, true, false));
+    try std.testing.expectEqual(@as(?u32, null), effectivePeriod(.paused, true, false));
 }
