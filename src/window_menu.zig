@@ -110,7 +110,7 @@ pub fn createColumnMenu(hidden: Column.Hidden) ?c.HMENU {
     return menu;
 }
 
-pub const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal, io_monitor, endpoints, threads, parent, copy_row };
+pub const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal, io_monitor, endpoints, threads, parent, copy_row, image_properties };
 
 pub const end_tree_command = 30;
 
@@ -122,6 +122,7 @@ pub fn createProcessMenu(has_identity: bool, tree_visible: bool, has_parent: boo
         c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_name), w("Copy &name")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.services), w("Go to &services")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.reveal), w("Open file &location")) == 0 or
+        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.image_properties), w("Image properties...")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.io_monitor), w("Monitor process &I/O")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.endpoints), w("Show local &endpoints")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.threads), w("Inspect &threads")) == 0 or

@@ -31,3 +31,20 @@ pub fn reveal(path: [:0]u16) bool {
     // and selects only the item. No command-line or association execution.
     return c.SHOpenFolderAndSelectItems(item, 0, null, 0) >= 0;
 }
+
+/// Use the Windows properties verb, never the executable's default action.
+/// No executable arguments, text-tokens or shell command construction.
+pub fn properties(owner: c.HWND, path: [:0]u16) bool {
+    if (!localRegularImage(path)) return false;
+    if (c.CoInitializeEx(null, c.COINIT_APARTMENTTHREADED | c.COINIT_DISABLE_OLE1DDE) < 0) return false;
+    defer c.CoUninitialize();
+    var info: c.SHELLEXECUTEINFOW = .{
+        .cbSize = @sizeOf(c.SHELLEXECUTEINFOW),
+        .fMask = c.SEE_MASK_INVOKEIDLIST | c.SEE_MASK_FLAG_NO_UI,
+        .hwnd = owner,
+        .lpVerb = win.wide("properties"),
+        .lpFile = path.ptr,
+        .nShow = c.SW_SHOW,
+    };
+    return c.ShellExecuteExW(&info) != 0;
+}

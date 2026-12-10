@@ -2293,12 +2293,32 @@ fn architectureName(architecture: ?sampler.Architecture) []const u8 {
     };
 }
 
-fn revealProcessImage(id: model.Identity) void {
+fn smokeImagePropertyValidation(valid_own_path: bool) void {
+    var invalid_image = w("C:\\Unverified-Zigtask-Image-239154\\..\\image.exe").*;
+    const safe_property_ip = !image_location.properties(app.window, invalid_image[0..invalid_image.len :0]);
+    smokeExpect(safe_property_ip, "image properties did not reject an ambiguous local spelling");
+    if (safe_property_ip and valid_own_path)
+        smokeLog("Image properties route refused ambiguous path; shell dialog not opened in CI\r\n");
+}
+
+const ImageAction = enum { reveal, properties };
+
+fn processImageAction(id: model.Identity, action: ImageAction) void {
     var path: [32768]u16 = undefined;
-    if (sampler.detailsFor(id, &path, null)) |details| {
-        if (details.image) |image| if (image_location.reveal(path[0..image.len :0])) return;
-    }
-    _ = c.MessageBoxW(app.window, w("Could not reveal a verified local image for that process."), w("Open file location"), c.MB_OK);
+    if (app.page != .processes) return;
+    if (sampler.detailsFor(id, &path, null)) |details| if (details.image) |image| {
+        const local = path[0..image.len :0];
+        const opened = switch (action) {
+            .reveal => image_location.reveal(local),
+            .properties => image_location.properties(app.window, local),
+        };
+        if (opened) return;
+    };
+    const title = switch (action) {
+        .reveal => w("Open file location"),
+        .properties => w("Image properties"),
+    };
+    _ = c.MessageBoxW(app.window, w("Could not open a verified local image for that process."), title, c.MB_OK);
 }
 
 const ProcessCommand = menus.ProcessCommand;
@@ -2557,7 +2577,8 @@ fn contextProcess(lp: c.LPARAM) void {
             if (id.same(current.counters.id)) showProcessDetails(current);
         },
         @backingInt(ProcessCommand.services) => showServicesFor(id),
-        @backingInt(ProcessCommand.reveal) => revealProcessImage(id),
+        @backingInt(ProcessCommand.reveal) => processImageAction(id, .reveal),
+        @backingInt(ProcessCommand.image_properties) => processImageAction(id, .properties),
         @backingInt(ProcessCommand.threads) => requestProcessInspection(.{ .threads = id }),
         @backingInt(ProcessCommand.parent) => if (parent) |expected| {
             if (!followSampledParent(id, expected))
@@ -4151,6 +4172,7 @@ fn smokeCheck() void {
                 const local = image_location.localRegularImage(path[0..image.len :0]);
                 smokeExpect(local, "own ordinary local process image failed file-location safety checks");
                 if (local) smokeLog("Native Explorer file-location input validated on own image without opening Explorer\r\n");
+                smokeImagePropertyValidation(local);
                 const fixed = file_version.read(alloc, path[0..image.len :0]);
                 const version_ok = if (fixed) |v| std.mem.eql(u16, &v, &@import("app_options").file_version) else false;
                 var missing = w("C:\\Zigtask-Nonexistent-Location-0241742\\Zigtask.exe").*;
