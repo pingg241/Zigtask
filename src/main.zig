@@ -30,6 +30,7 @@ const app_model = @import("app_model.zig");
 const applications = @import("apps.zig");
 const endpoint_model = @import("endpoint_model.zig");
 const clipboard_table = @import("clipboard_table.zig");
+const ui_timing = @import("ui_timing.zig");
 const endpoints = @import("endpoints.zig");
 const file_usage_model = @import("file_usage_model.zig");
 const file_usage = @import("file_usage.zig");
@@ -3945,6 +3946,64 @@ fn smokeGpuInventory() void {
     } else smokeLog("Native DXGI adapter inventory unavailable on this runner\r\n");
 }
 
+fn timeFilterPaint(text: [:0]const u16, rows: usize, frequency: i64) ?u64 {
+    const previous = app.observations;
+    var start: c.LARGE_INTEGER = undefined;
+    var end: c.LARGE_INTEGER = undefined;
+    if (c.QueryPerformanceCounter(&start) == 0 or c.SetWindowTextW(app.edit, text) == 0 or
+        c.RedrawWindow(app.list, null, null, c.RDW_INVALIDATE | c.RDW_UPDATENOW) == 0 or
+        c.QueryPerformanceCounter(&end) == 0) return null;
+    if (app.observations != previous or app.order.items.len != rows or
+        c.SendMessageW(app.list, c.LVM_GETITEMCOUNT, 0, 0) != rows) return null;
+    return ui_timing.micros(start.QuadPart, end.QuadPart, frequency);
+}
+
+fn smokeFilterPaintTiming() void {
+    const active_rows = snapshot().rows.items.len;
+    var frequency: c.LARGE_INTEGER = undefined;
+    if (active_rows < 2 or app.page != .processes or c.IsWindowVisible(app.list) == 0 or
+        c.QueryPerformanceFrequency(&frequency) == 0 or frequency.QuadPart <= 0)
+    {
+        smokeExpect(false, "native synchronous filter paint diagnostic could not start");
+        return;
+    }
+    var prior: [256]u16 = undefined;
+    _ = c.GetWindowTextW(app.edit, &prior, prior.len);
+    const old = if (selected()) |row| row.counters.id else null;
+    defer {
+        _ = c.SetWindowTextW(app.edit, &prior);
+        setInventorySelection(app.list, app.order.items.len, if (old) |id| processIndex(id) else null);
+    }
+    var pid_buf: [40]u16 = undefined;
+    const exact = win.decimal("pid:{d}", .{c.GetCurrentProcessId()}, &pid_buf);
+    var filtered: [12]u64 = undefined;
+    var cleared: [12]u64 = undefined;
+    const deadline = c.GetTickCount64() +| 4000;
+    for (0..filtered.len + 4) |trial| {
+        if (c.GetTickCount64() >= deadline) {
+            smokeExpect(false, "native filter paint diagnostic ran out of its budget");
+            return;
+        }
+        const narrow = timeFilterPaint(exact, 1, frequency.QuadPart);
+        const broad = timeFilterPaint(w(""), active_rows, frequency.QuadPart);
+        if (narrow == null or broad == null) {
+            smokeExpect(false, "native filter paint diagnostic did not complete both control updates");
+            return;
+        }
+        if (trial >= 4) {
+            filtered[trial - 4] = narrow.?;
+            cleared[trial - 4] = broad.?;
+        }
+    }
+    const f = ui_timing.summarize(&filtered).?;
+    const c0 = ui_timing.summarize(&cleared).?;
+    var line: [224]u8 = undefined;
+    const rendered = std.mem.print(&line, "Native filter + synchronous redraw diagnostic: view={s}, rows={d}, samples={d}, exact PID median/p95={d}/{d} us, clear median/p95={d}/{d} us; not input-to-display\r\n", .{
+        if (treeEnabled()) "tree" else "flat", active_rows, filtered.len, f.median, f.p95, c0.median, c0.p95,
+    }) catch return;
+    smokeLog(rendered);
+}
+
 fn smokeProcessPidQuery() void {
     const own_pid = c.GetCurrentProcessId();
     var pid_query: [24]u16 = undefined;
@@ -4569,6 +4628,7 @@ fn smokeCheck() void {
     smokePage(tree_id, app.tree_toggle);
     smokeExpect(app.show_tree and app.order.items.len == snapshot().rows.items.len, "tree view lost unfiltered process rows");
     smokeProcessPidQuery();
+    smokeFilterPaintTiming();
     _ = c.SendMessageW(app.tree_toggle, c.BM_SETCHECK, c.BST_UNCHECKED, 0);
     smokePage(tree_id, app.tree_toggle);
     smokeExpect(!app.show_tree, "process list did not leave tree mode");
