@@ -4,6 +4,13 @@ pub const Node = struct { pid: u32, parent: u32, born: u64 };
 pub const Placement = struct { index: u16, depth: u16 };
 const none = std.math.maxInt(u16);
 
+pub fn matchesParent(child: Node, ancestor: Node) bool {
+    // An older creation time isn't proof of security ownership, but a newer
+    // process cannot be the parent recorded when the child was created.
+    return child.parent == ancestor.pid and child.pid != ancestor.pid and
+        ancestor.pid != 0 and ancestor.born != 0 and child.born > ancestor.born;
+}
+
 pub fn Tree(comptime capacity: usize) type {
     if (capacity >= none) @compileError("process indices must fit in u16");
     return struct {
@@ -28,7 +35,7 @@ pub fn Tree(comptime capacity: usize) type {
                 const ancestor = nodes[found];
                 // If the stored parent PID has been recycled, its current holder
                 // cannot have been alive before the sampled child was created.
-                if (ancestor.born == 0 or child.born == 0 or ancestor.born >= child.born) continue;
+                if (!matchesParent(child, ancestor)) continue;
                 self.parent[r] = @intCast(found);
                 self.next[r] = self.first[found];
                 self.first[found] = @intCast(r);
@@ -102,4 +109,13 @@ test "deep process tree walks iteratively across multiple roots" {
     try std.testing.expectEqual(@as(usize, 257), built.len);
     try std.testing.expectEqual(@as(u16, 255), built[255].depth);
     try std.testing.expectEqual(@as(u16, 0), built[256].depth);
+}
+
+test "a parent jump needs the sampled PID and distinct earlier creation" {
+    const child = Node{ .pid = 21, .parent = 20, .born = 9 };
+    try std.testing.expect(matchesParent(child, .{ .pid = 20, .parent = 1, .born = 8 }));
+    try std.testing.expect(!matchesParent(child, .{ .pid = 20, .parent = 1, .born = 9 }));
+    try std.testing.expect(!matchesParent(child, .{ .pid = 20, .parent = 1, .born = 10 }));
+    try std.testing.expect(!matchesParent(child, .{ .pid = 20, .parent = 1, .born = 0 }));
+    try std.testing.expect(!matchesParent(child, .{ .pid = 22, .parent = 1, .born = 8 }));
 }

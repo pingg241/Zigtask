@@ -2459,7 +2459,8 @@ fn contextProcess(lp: c.LPARAM) void {
     const id = row.counters.id;
     const caption = row.name;
     const show_tree_action = app.allow_end_tree and app.tree_control == null;
-    const menu = menus.createProcessMenu(id.born != 0, show_tree_action) orelse return;
+    const parent = sampledParent(row);
+    const menu = menus.createProcessMenu(id.born != 0, show_tree_action, parent != null) orelse return;
     defer _ = c.DestroyMenu(menu);
     const selected_command = c.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_NONOTIFY, target.point.x, target.point.y, 0, app.window, null);
     // Windows pumps messages while the popup is open: do not keep a row pointer.
@@ -2470,6 +2471,10 @@ fn contextProcess(lp: c.LPARAM) void {
         @backingInt(ProcessCommand.services) => showServicesFor(id),
         @backingInt(ProcessCommand.reveal) => revealProcessImage(id),
         @backingInt(ProcessCommand.threads) => requestProcessInspection(.{ .threads = id }),
+        @backingInt(ProcessCommand.parent) => if (parent) |expected| {
+            if (!followSampledParent(id, expected))
+                _ = c.MessageBoxW(app.window, w("The parent exited, changed identity, or could not be verified."), w("Go to parent process"), c.MB_OK);
+        },
         menus.end_tree_command => if (show_tree_action) requestTreeEnd(id),
         @backingInt(ProcessCommand.endpoints) => {
             if (!followProcessEndpoints(id))
@@ -2489,6 +2494,25 @@ fn contextProcess(lp: c.LPARAM) void {
         },
         else => {},
     }
+}
+
+fn sampledParent(row: *const sampler.Row) ?model.Identity {
+    const candidate = snapshot().lookup(row.parent) orelse return null;
+    const child_id = row.counters.id;
+    const parent_id = candidate.counters.id;
+    if (!process_tree.matchesParent(
+        .{ .pid = child_id.pid, .parent = row.parent, .born = child_id.born },
+        .{ .pid = parent_id.pid, .parent = candidate.parent, .born = parent_id.born },
+    )) return null;
+    return parent_id;
+}
+
+fn followSampledParent(id: model.Identity, expected: model.Identity) bool {
+    if (app.page != .processes or !sampler.stillLive(id)) return false;
+    const row = snapshot().lookup(id.pid) orelse return false;
+    if (!id.same(row.counters.id)) return false;
+    const parent = sampledParent(row) orelse return false;
+    return parent.same(expected) and goToVerifiedProcess(parent);
 }
 
 fn followProcessEndpoints(id: model.Identity) bool {
@@ -2744,12 +2768,14 @@ fn smokeFileInput(path: [:0]const u16) void {
     long_path[0..3].* = .{ 'C', ':', '\\' };
     const long_drop = sendFixtureDrop(&long_path, 1) and app.file_input_issue == .too_long and app.file_generation == prior;
     const input = c.SetWindowTextW(app.file_edit, &long_path) != 0;
-    inspectSelectedFile();
-    const long_edit = input and app.file_input_issue == .too_long and !app.file_requested;
+    _ = c.SetFocus(app.file_edit);
+    const enter: c.MSG = .{ .message = c.WM_KEYDOWN, .wParam = c.VK_RETURN };
+    const via_keyboard = shortcut(&enter);
+    const long_edit = input and via_keyboard and app.file_input_issue == .too_long and !app.file_requested;
     _ = c.SetWindowTextW(app.file_edit, w(""));
     const ok = active and staged and multi and long_drop and long_edit;
     smokeExpect(ok, "native file drop lost path or inspected a truncated or ambiguous file");
-    if (ok) smokeLog("Native single-file drop queued the exact path; multi-file and overlong input rejected\r\n");
+    if (ok) smokeLog("Native single-file drop queued the exact path; multi-file and overlong input rejected; Enter routed to file inspection\r\n");
 }
 
 fn smokeFileUsage() void {
@@ -2922,9 +2948,9 @@ fn disposableTreeFixture() c_int {
 }
 
 fn smokeEndTree() bool {
-    const hidden = menus.createProcessMenu(true, false) orelse return false;
+    const hidden = menus.createProcessMenu(true, false, false) orelse return false;
     defer _ = c.DestroyMenu(hidden);
-    const enabled = menus.createProcessMenu(true, true) orelse return false;
+    const enabled = menus.createProcessMenu(true, true, false) orelse return false;
     defer _ = c.DestroyMenu(enabled);
     const hidden_state = c.GetMenuState(hidden, menus.end_tree_command, c.MF_BYCOMMAND);
     const active_state = c.GetMenuState(enabled, menus.end_tree_command, c.MF_BYCOMMAND);
@@ -3240,6 +3266,32 @@ fn smokeArrow(list: c.HWND, column: usize, descending: bool) bool {
     if (c.SendMessageW(header, c.HDM_GETITEMW, column, @bitCast(@intFromPtr(&item))) == 0) return false;
     const expected: c_int = if (descending) c.HDF_SORTDOWN else c.HDF_SORTUP;
     return (item.fmt & (c.HDF_SORTUP | c.HDF_SORTDOWN)) == expected;
+}
+
+fn smokeParentNavigation() void {
+    const with_parent = menus.createProcessMenu(true, false, true) orelse {
+        smokeExpect(false, "could not create native parent navigation menu");
+        return;
+    };
+    defer _ = c.DestroyMenu(with_parent);
+    const state = c.GetMenuState(with_parent, @backingInt(ProcessCommand.parent), c.MF_BYCOMMAND);
+    smokeExpect(state != std.math.maxInt(c.UINT) and state & c.MF_GRAYED == 0, "verified parent menu item was not available");
+    const self = snapshot().lookup(c.GetCurrentProcessId()) orelse return;
+    const id = self.counters.id;
+    const parent = sampledParent(self) orelse {
+        smokeLog("Live parent unavailable; native menu and model ownership checks ran\r\n");
+        return;
+    };
+    if (!sampler.stillLive(parent)) {
+        smokeLog("Live parent exited; native menu and model ownership checks ran\r\n");
+        return;
+    }
+    const prior = if (selected()) |row| row.counters.id else null;
+    defer setInventorySelection(app.list, app.order.items.len, if (prior) |old| processIndex(old) else null);
+    const stale: model.Identity = .{ .pid = parent.pid, .born = parent.born +% 1 };
+    const ok = !followSampledParent(id, stale) and followSampledParent(id, parent);
+    smokeExpect(ok, "live parent navigation did not refuse stale identity or select the actual row");
+    if (ok) smokeLog("Native process navigation selected a verified live parent and rejected a stale identity\r\n");
 }
 
 fn smokeParentColumn() bool {
@@ -3921,6 +3973,7 @@ fn smokeCheck() void {
     const parent_column = smokeParentColumn();
     smokeExpect(parent_column, "Native process parent column visibility, order or sort marker failed");
     if (parent_column) smokeLog("Native optional parent PID column sorted sampled rows in both directions\r\n");
+    smokeParentNavigation();
     const cpu_time_column = smokeCpuTimeColumn();
     smokeExpect(cpu_time_column, "Native CPU time column did not format/sort sampled values or keep unavailable values last");
     if (cpu_time_column) smokeLog("Native optional cumulative CPU time column verified with sampled values\r\n");
@@ -3954,7 +4007,7 @@ fn smokeCheck() void {
     if (app.passed) smokeLog("Native refresh controls and paused timer suppression checked\r\n");
     smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
     smokeExpect(metrics, "current process identity, CPU or working set missing");
-    if (menus.createProcessMenu(false, false)) |menu| {
+    if (menus.createProcessMenu(false, false, false)) |menu| {
         defer _ = c.DestroyMenu(menu);
         const commands = @typeInfo(ProcessCommand).@"enum".field_names;
         smokeExpect(c.GetMenuItemCount(menu) == commands.len, "native process menu lost a command");
@@ -4855,7 +4908,14 @@ fn shortcut(msg: *const c.MSG) bool {
         },
         c.VK_RETURN => {
             const focus = c.GetFocus();
-            if (focus == app.list) showDetails() else if (focus == app.users_list) showSelectedSessionProcesses() else return false;
+            switch (app.page) {
+                .processes => if (focus == app.list) showDetails() else return false,
+                .users => if (focus == app.users_list) showSelectedSessionProcesses() else return false,
+                .services => if (focus == app.services_list) showServiceDetails() else return false,
+                .devices => if (focus == app.device_list and selectedDeviceKey() != null) requestDeviceDetails() else return false,
+                .file_usage => if (focus == app.file_edit) inspectSelectedFile() else return false,
+                else => return false,
+            }
         },
         else => return false,
     }

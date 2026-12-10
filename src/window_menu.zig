@@ -110,11 +110,11 @@ pub fn createColumnMenu(hidden: Column.Hidden) ?c.HMENU {
     return menu;
 }
 
-pub const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal, io_monitor, endpoints, threads };
+pub const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal, io_monitor, endpoints, threads, parent };
 
 pub const end_tree_command = 30;
 
-pub fn createProcessMenu(has_identity: bool, tree_visible: bool) ?c.HMENU {
+pub fn createProcessMenu(has_identity: bool, tree_visible: bool, has_parent: bool) ?c.HMENU {
     const menu = c.CreatePopupMenu() orelse return null;
     const detail_flags: c.UINT = if (has_identity) c.MF_STRING else c.MF_STRING | c.MF_GRAYED;
     if (c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.details), w("&Details")) == 0 or
@@ -125,6 +125,7 @@ pub fn createProcessMenu(has_identity: bool, tree_visible: bool) ?c.HMENU {
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.io_monitor), w("Monitor process &I/O")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.endpoints), w("Show local &endpoints")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.threads), w("Inspect &threads")) == 0 or
+        c.AppendMenuW(menu, if (has_identity and has_parent) detail_flags else c.MF_STRING | c.MF_GRAYED, @backingInt(ProcessCommand.parent), w("Go to parent process")) == 0 or
         (tree_visible and c.AppendMenuW(menu, detail_flags, end_tree_command, w("End process tree...")) == 0))
     {
         _ = c.DestroyMenu(menu);
