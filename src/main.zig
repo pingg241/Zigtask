@@ -36,6 +36,7 @@ const image_location = @import("image_location.zig");
 const file_version = @import("file_version.zig");
 const process_io = @import("process_io.zig");
 const task_launcher = @import("task_launcher.zig");
+const topology = @import("topology.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
 const process_tree = @import("process_tree.zig");
@@ -200,6 +201,8 @@ const App = struct {
     user_rows: [2]session_model.Table = .{ .{}, .{} },
     graph: c.HWND = null,
     system: c.HWND = null,
+    topology_summary: c.HWND = null,
+    cpu_topology: ?topology.Reading = null,
     memory_summary: c.HWND = null,
     memory_readings: [2]?memory_stats.Bytes = .{ null, null },
     wants_performance: std.atomic.Value(bool) = .init(false),
@@ -477,7 +480,8 @@ fn layout() void {
     move(app.gpu_list, gap, y, body_width, @max(0, adapter_y - y - px(27)));
     move(app.gpu_memory_summary, gap, adapter_y - px(24), body_width, px(20));
     move(app.gpu_memory_list, gap, adapter_y, body_width, adapter_height);
-    const memory_y = y - px(7);
+    move(app.topology_summary, gap, y - px(9), body_width, px(24));
+    const memory_y = y + px(18);
     move(app.memory_summary, gap, memory_y, body_width, px(35));
     const graph_y = memory_y + px(38);
     move(app.graph, gap, graph_y, body_width, r.bottom - graph_y - gap);
@@ -493,7 +497,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -681,6 +685,7 @@ fn controls() !void {
     app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
     app.device_graph = try child(graph_class, w("Selected device throughput history"), 0, 0);
     app.system = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.topology_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.memory_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.graph = try child(graph_class, w("CPU, memory, disk and network history"), 0, 0);
     app.label = try child(w("STATIC"), w("Search"), 0, 0);
@@ -758,7 +763,7 @@ fn switchPage(page: Page) void {
     app.wants_disk_detail.store(page == .devices, .release);
     for ([_]c.HWND{ app.label, app.edit, app.list, app.detail, app.tree_toggle }) |h|
         _ = c.ShowWindow(h, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.system, app.memory_summary, app.graph }) |h|
+    for ([_]c.HWND{ app.system, app.topology_summary, app.memory_summary, app.graph }) |h|
         _ = c.ShowWindow(h, if (page == .performance) c.SW_SHOWNA else c.SW_HIDE);
     _ = c.ShowWindow(app.device_graph, if (page == .devices and app.device_track.kind() != null) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.device_list, app.device_summary, app.device_track_button }) |h|
@@ -791,6 +796,7 @@ fn switchPage(page: Page) void {
         .processes => _ = c.SetFocus(app.list),
         .performance => {
             _ = c.SetFocus(app.performance_tab);
+            if (app.cpu_topology == null) updateCpuTopology();
             updatePerformance();
             request();
         },
@@ -1300,6 +1306,20 @@ fn deviceCell(row: *const devices.Row, column: i32, text: []u16) []const u16 {
     };
 }
 
+fn updateCpuTopology() void {
+    const reading = topology.read(alloc);
+    app.cpu_topology = reading;
+    var core_buf: [16]u8 = undefined;
+    var package_buf: [16]u8 = undefined;
+    var group_buf: [16]u8 = undefined;
+    var text: [144]u16 = undefined;
+    _ = c.SetWindowTextW(app.topology_summary, win.decimal(
+        "CPU threads {d}   Physical cores {s}   Packages {s}   Processor groups {s}",
+        .{ app.cpu_count, unitCount(reading.cores, &core_buf), unitCount(reading.packages, &package_buf), unitCount(reading.groups, &group_buf) },
+        &text,
+    ));
+}
+
 fn updatePerformance() void {
     const uptime = c.GetTickCount64() / 1000;
     var buf: [160]u16 = undefined;
@@ -1308,8 +1328,8 @@ fn updatePerformance() void {
     const graphics = app.io[app.front].graphics;
     var dedicate_buf: [32]u8 = undefined;
     var shared_buf: [32]u8 = undefined;
-    _ = c.SetWindowTextW(app.system, win.decimal("CPU threads {d}   Uptime {d}d {d}h {d}m   Physical NICs {s}   GPU MiB: dedicated {s} / shared {s}", .{
-        app.cpu_count,                          uptime / 86400,                    uptime / 3600 % 24, uptime / 60 % 60, adapters,
+    _ = c.SetWindowTextW(app.system, win.decimal("Uptime {d}d {d}h {d}m   Physical NICs {s}   GPU MiB: dedicated {s} / shared {s}", .{
+        uptime / 86400,                         uptime / 3600 % 24,                uptime / 60 % 60, adapters,
         mib(graphics.dedicated, &dedicate_buf), mib(graphics.shared, &shared_buf),
     }, &buf).ptr);
     if (app.memory_readings[app.front]) |m| {
@@ -1601,7 +1621,7 @@ fn showProcessDetails(row: *const sampler.Row) void {
         "Architecture  {s}{s}\r\nElevated  {s}\r\nHandles  {s}\r\nPriority class  {s}\r\nProcess I/O read  {s} bytes\r\nProcess I/O write  {s} bytes\r\n",
         .{
             architectureName(architecture),                                    if (architecture != null and architecture.?.translated) " (WOW64)" else "",
-            if (elevated) |v| (if (v) "Yes" else "No") else "--",              unitCount(if (handles) |v| @as(u64, v) else null, &handles_buf),
+            if (elevated) |v| (if (v) "Yes" else "No") else "--",              unitCount(handles, &handles_buf),
             priorityName(if (live) |d| d.priority_class else null),            unitCount(if (io) |v| v.ReadTransferCount else null, &read_buf),
             unitCount(if (io) |v| v.WriteTransferCount else null, &write_buf),
         },
@@ -1842,7 +1862,7 @@ fn contextService(lp: c.LPARAM) void {
     }
 }
 
-fn unitCount(count: ?u64, buf: []u8) []const u8 {
+fn unitCount(count: anytype, buf: []u8) []const u8 {
     return std.mem.print(buf, "{d}", .{count orelse return "--"}) catch "?";
 }
 
@@ -2635,6 +2655,14 @@ fn smokeCheck() void {
     smokePage(performance_id, app.performance_tab);
     smokeExpect(app.page == .performance and c.IsWindowVisible(app.graph) != 0 and c.IsWindowVisible(app.list) == 0, "switch to performance and toggle controls");
     smokeExpect(app.history.count >= 2, "less than two history samples");
+    const topology_live = if (app.cpu_topology) |t|
+        t.cores != null and t.cores.? > 0 and t.cores.? <= app.cpu_count and
+            t.packages != null and t.packages.? > 0 and t.packages.? <= t.cores.? and
+            t.groups != null and t.groups.? > 0 and c.IsWindowVisible(app.topology_summary) != 0
+    else
+        false;
+    smokeExpect(topology_live, "native CPU topology counters absent or inconsistent");
+    if (topology_live) smokeLog("Native Windows physical cores, packages and processor groups verified\r\n");
     const mem = app.memory_readings[app.front];
     smokeExpect(mem != null and mem.?.commit_used != null and mem.?.commit_limit != null and
         mem.?.available != null and mem.?.cache != null and mem.?.paged_pool != null and mem.?.nonpaged_pool != null, "live system commit, available memory, cache or kernel pools missing");
