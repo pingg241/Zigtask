@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Mode = enum { normal, smoke, disposable_child, allow_end_task, allow_priority };
+pub const Mode = enum { normal, smoke, disposable_child, allow_end_task, allow_priority, allow_eco };
 
 pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     // Zig's native wWinMain entry receives the full Windows command line.
@@ -9,7 +9,7 @@ pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     if (!args.skip()) return .normal;
     const flag = args.next() orelse return .normal;
     // Iterator memory is only useful until the iterator advances.
-    const selected: Mode = if (std.mem.eql(u8, flag, "--smoke")) .smoke else if (std.mem.eql(u8, flag, "--disposable-child")) .disposable_child else if (std.mem.eql(u8, flag, "--allow-end-task")) .allow_end_task else if (std.mem.eql(u8, flag, "--allow-priority")) .allow_priority else .normal;
+    const selected: Mode = if (std.mem.eql(u8, flag, "--smoke")) .smoke else if (std.mem.eql(u8, flag, "--disposable-child")) .disposable_child else if (std.mem.eql(u8, flag, "--allow-end-task")) .allow_end_task else if (std.mem.eql(u8, flag, "--allow-priority")) .allow_priority else if (std.mem.eql(u8, flag, "--allow-eco-qos")) .allow_eco else .normal;
     return if (args.skip()) .normal else selected;
 }
 
@@ -41,4 +41,11 @@ test "priority mode needs its own explicit flag" {
     const w = std.unicode.utf8ToUtf16LeStringLiteral;
     try std.testing.expectEqual(Mode.allow_priority, try mode(std.testing.allocator, w("Zigtask.exe --allow-priority")));
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-priority --smoke")));
+}
+
+test "EcoQoS is a distinct opt-in, not a side effect of priority or smoke" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expectEqual(Mode.allow_eco, try mode(std.testing.allocator, w("Zigtask.exe --allow-eco-qos")));
+    try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-eco-qos --smoke")));
+    try std.testing.expectEqual(Mode.allow_priority, try mode(std.testing.allocator, w("Zigtask.exe --allow-priority")));
 }

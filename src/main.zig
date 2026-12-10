@@ -12,6 +12,7 @@ const performance = @import("performance.zig");
 const throughput = @import("throughput.zig");
 const cpu_fallback = @import("cpu_fallback.zig");
 const devices = @import("devices.zig");
+const device_history = @import("device_history.zig");
 const rates = @import("rates.zig");
 const session_model = @import("session_model.zig");
 const sessions = @import("sessions.zig");
@@ -58,6 +59,33 @@ const file_inspect_id = 122;
 const run_task_id = 123;
 const tree_id = 124;
 const priority_id = 125;
+const eco_id = 128;
+const device_track_id = 129;
+const sample_timer = 1;
+const Refresh = enum(u16) {
+    high = 200,
+    normal = 201,
+    low = 202,
+    paused = 203,
+
+    fn period(self: Refresh) ?u32 {
+        return switch (self) {
+            .high => 500,
+            .normal => 1000,
+            .low => 4000,
+            .paused => null,
+        };
+    }
+
+    fn caption(self: Refresh) [:0]const u16 {
+        return switch (self) {
+            .high => w("&High (0.5 s)"),
+            .normal => w("&Normal (1 s)"),
+            .low => w("&Low (4 s)"),
+            .paused => w("&Pause automatic refresh"),
+        };
+    }
+};
 const cores_id = 126;
 const cores_list_id = 127;
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage, cores };
@@ -66,6 +94,8 @@ const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
 
 const App = struct {
     window: c.HWND = null,
+    refresh_menu: c.HMENU = null,
+    refresh_mode: Refresh = .normal,
     list: c.HWND = null,
     edit: c.HWND = null,
     label: c.HWND = null,
@@ -80,6 +110,8 @@ const App = struct {
     tree: process_tree.Tree(sampler.limit) = .{},
     end_task: c.HWND = null,
     priority: c.HWND = null,
+    eco: c.HWND = null,
+    allow_eco: bool = false,
     allow_priority: bool = false,
     allow_end_task: bool = false,
     processes_tab: c.HWND = null,
@@ -87,6 +119,10 @@ const App = struct {
     devices_tab: c.HWND = null,
     device_list: c.HWND = null,
     device_summary: c.HWND = null,
+    device_track_button: c.HWND = null,
+    device_graph: c.HWND = null,
+    device_track: device_history.Track = .{},
+    device_graph_painted: bool = false,
     users_tab: c.HWND = null,
     users_list: c.HWND = null,
     users_summary: c.HWND = null,
@@ -160,7 +196,17 @@ const App = struct {
     observations: usize = 0,
     passed: bool = false,
 };
-var app = App{};
+// Keep the fixed-capacity backing buffers out of the on-disk image.
+var app: App = undefined;
+
+fn initApp() void {
+    // Whole-struct assignment materializes a large read-only template in PE.
+    // Load the same defaults field by field before the window or worker starts.
+    const shape = @typeInfo(App).@"struct";
+    inline for (shape.field_names, shape.field_types, shape.field_attrs) |field, Field, attrs| {
+        @field(app, field) = attrs.defaultValue(Field).?;
+    }
+}
 
 fn snapshot() *sampler.Snapshot {
     return &app.snapshots[app.front];
@@ -301,15 +347,16 @@ fn layout() void {
         move(button, p.x, p.y, p.width, px(29));
     }
     const shift = navigation.bodyShift();
-    const extra: i32 = if (app.allow_end_task or app.allow_priority) 104 else 0;
+    const extra: i32 = if (app.allow_end_task or app.allow_priority or app.allow_eco) 104 else 0;
     move(app.label, gap, px(86) + shift, px(54), px(24));
     move(app.edit, px(68), px(81) + shift, width - px(266 + extra), px(28));
     move(app.tree_toggle, width - px(183 + extra), px(80) + shift, px(68), px(30));
     move(app.detail, width - px(108 + extra), px(80) + shift, px(96), px(30));
     move(app.end_task, width - px(108), px(80) + shift, px(96), px(30));
     move(app.priority, width - px(108), px(80) + shift, px(96), px(30));
+    move(app.eco, width - px(108), px(80) + shift, px(96), px(30));
 
-    for ([_]c.HWND{ app.system, app.device_summary, app.users_summary, app.startup_summary, app.apps_summary, app.net_summary, app.cores_summary }) |label|
+    for ([_]c.HWND{ app.system, app.users_summary, app.startup_summary, app.apps_summary, app.net_summary, app.cores_summary }) |label|
         move(label, gap, px(84) + shift, body_width, px(28));
     const search_inline = width >= px(550);
     if (search_inline) {
@@ -327,17 +374,54 @@ fn layout() void {
     move(app.file_list, gap, file_y, body_width, r.bottom - file_y - gap);
 
     const y = px(121) + shift;
-    for ([_]c.HWND{ app.list, app.graph, app.device_list, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list }) |panel|
+    for ([_]c.HWND{ app.list, app.graph, app.users_list, app.startup_list, app.apps_list, app.net_list, app.cores_list }) |panel|
         move(panel, gap, y, body_width, r.bottom - y - gap);
+    move(app.device_summary, gap, px(84) + shift, width - px(174), px(28));
+    move(app.device_track_button, width - px(150), px(80) + shift, px(138), px(30));
+    const device_body = r.bottom - y - gap;
+    const trace_height = if (app.device_track.kind() != null) @min(px(185), @max(0, @divTrunc(device_body, 2))) else 0;
+    move(app.device_list, gap, y, body_width, device_body - trace_height);
+    move(app.device_graph, gap, r.bottom - gap - trace_height, body_width, trace_height);
     const services_y = y + if (search_inline) @as(i32, 0) else px(23);
     move(app.services_list, gap, services_y, body_width, r.bottom - services_y - gap);
 }
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
+}
+
+fn refreshMenu() !void {
+    const bar = c.CreateMenu() orelse return error.RefreshMenu;
+    errdefer _ = c.DestroyMenu(bar);
+    const popup = c.CreatePopupMenu() orelse return error.RefreshMenu;
+    if (c.AppendMenuW(bar, c.MF_POPUP, @intFromPtr(popup), w("&Refresh")) == 0) {
+        _ = c.DestroyMenu(popup);
+        return error.RefreshMenu;
+    }
+    const first = @backingInt(Refresh.high);
+    const last = @backingInt(Refresh.paused);
+    for (first..last + 1) |id| {
+        const mode: Refresh = @fromBackingInt(@intCast(id));
+        if (c.AppendMenuW(popup, c.MF_STRING, id, mode.caption()) == 0) return error.RefreshMenu;
+    }
+    if (c.SetMenu(app.window, bar) == 0) return error.RefreshMenu;
+    // The attached bar owns the popup and Windows destroys both with the window.
+    app.refresh_menu = popup;
+}
+
+fn setRefresh(mode: Refresh) bool {
+    if (mode.period()) |interval| {
+        if (c.SetTimer(app.window, sample_timer, interval, null) == 0) return false;
+    } else if (app.refresh_mode != .paused and c.KillTimer(app.window, sample_timer) == 0) {
+        return false;
+    }
+    app.refresh_mode = mode;
+    _ = c.CheckMenuRadioItem(app.refresh_menu, @backingInt(Refresh.high), @backingInt(Refresh.paused), @backingInt(mode), c.MF_BYCOMMAND);
+    updateSummary();
+    return true;
 }
 
 fn controls() !void {
@@ -377,6 +461,8 @@ fn controls() !void {
     app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130 }, 4);
     app.device_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.device_list = try makeList(device_list_id, .{ "Device", "Type", "Read / Receive", "Write / Send" }, .{ 280, 115, 160, 160 }, 2);
+    app.device_track_button = try child(w("BUTTON"), w("Track history"), c.WS_TABSTOP, device_track_id);
+    app.device_graph = try child(graph_class, w("Selected device throughput history"), 0, 0);
     app.system = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.graph = try child(graph_class, w("CPU, memory, disk and network history"), 0, 0);
     app.label = try child(w("STATIC"), w("Search"), 0, 0);
@@ -386,6 +472,7 @@ fn controls() !void {
     app.tree_toggle = try child(w("BUTTON"), w("Tree"), c.WS_TABSTOP | c.BS_AUTOCHECKBOX, tree_id);
     if (app.allow_end_task) app.end_task = try child(w("BUTTON"), w("End task"), c.WS_TABSTOP, end_id);
     if (app.allow_priority) app.priority = try child(w("BUTTON"), w("Priority"), c.WS_TABSTOP, priority_id);
+    if (app.allow_eco) app.eco = try child(w("BUTTON"), w("EcoQoS"), c.WS_TABSTOP, eco_id);
     app.list = try makeList(list_id, .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)" }, .{ 220, 78, 82, 145, 84, 155 }, 1);
     fonts();
     layout();
@@ -403,6 +490,13 @@ fn makeList(id: usize, comptime titles: anytype, comptime widths: anytype, compt
 }
 
 fn switchPage(page: Page) void {
+    const stop_tracking = app.page == .devices and page != .devices;
+    if (stop_tracking) {
+        app.device_track.clear();
+        const state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED | c.LVIS_FOCUSED };
+        _ = c.SendMessageW(app.device_list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
+        layout();
+    }
     app.page = page;
     app.wants_users.store(page == .users, .release);
     app.services_active.store(page == .services, .release);
@@ -413,7 +507,8 @@ fn switchPage(page: Page) void {
         _ = c.ShowWindow(h, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.system, app.graph }) |h|
         _ = c.ShowWindow(h, if (page == .performance) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.device_list, app.device_summary }) |h|
+    _ = c.ShowWindow(app.device_graph, if (page == .devices and app.device_track.kind() != null) c.SW_SHOWNA else c.SW_HIDE);
+    for ([_]c.HWND{ app.device_list, app.device_summary, app.device_track_button }) |h|
         _ = c.ShowWindow(h, if (page == .devices) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.users_list, app.users_summary }) |h|
         _ = c.ShowWindow(h, if (page == .users) c.SW_SHOWNA else c.SW_HIDE);
@@ -423,6 +518,7 @@ fn switchPage(page: Page) void {
         _ = c.ShowWindow(h, if (page == .services) c.SW_SHOWNA else c.SW_HIDE);
     if (app.end_task != null) _ = c.ShowWindow(app.end_task, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     if (app.priority != null) _ = c.ShowWindow(app.priority, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
+    if (app.eco != null) _ = c.ShowWindow(app.eco, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.apps_list, app.apps_summary }) |h|
         _ = c.ShowWindow(h, if (page == .applications) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.net_list, app.net_summary }) |h|
@@ -487,8 +583,27 @@ fn updateReadOnlyList(list: c.HWND, count: usize) void {
 fn updateDevices() void {
     const table = &app.device_rows[app.front];
     updateReadOnlyList(app.device_list, table.count);
-    const message = if (table.truncated) w("Showing the first 128 devices. Totals on Performance are not limited.") else if (table.count == 0) w("No device counters received yet. Performance may still show totals.") else w("Current rate   |   -- means unavailable or still warming up");
+    const message = if (table.truncated) w("Showing the first 128 devices. Totals on Performance are not limited.") else if (table.count == 0) w("No device counters received yet. Performance may still show totals.") else if (app.device_track.kind() != null) w("Throughput history   |   last 60 samples") else w("Select a row to track its throughput history.");
     _ = c.SetWindowTextW(app.device_summary, message);
+    if (app.device_track.kind() != null) _ = c.InvalidateRect(app.device_graph, null, 1);
+}
+
+fn trackSelectedDevice() void {
+    const table = &app.device_rows[app.front];
+    const idx = c.SendMessageW(app.device_list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED);
+    if (idx < 0 or idx >= table.count) {
+        _ = c.SetWindowTextW(app.device_summary, w("Select a device first."));
+        _ = c.SetFocus(app.device_list);
+        return;
+    }
+    const first = app.device_track.kind() == null;
+    app.device_track.select(&table.items()[@intCast(idx)]);
+    if (app.device_track.count == 0) app.device_track.observe(table);
+    if (first) {
+        layout();
+        _ = c.ShowWindow(app.device_graph, c.SW_SHOWNA);
+    }
+    updateDevices();
 }
 
 fn updateCores() void {
@@ -795,8 +910,13 @@ fn graphProc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winap
     defer _ = c.EndPaint(h, &paint);
     var r: c.RECT = undefined;
     if (c.GetClientRect(h, &r) != 0 and dc != null) {
-        performance.draw(dc, r, &app.history, app.dpi, app.font);
-        app.graph_painted = true;
+        if (h == app.device_graph) {
+            performance.drawDevice(dc, r, &app.device_track, app.dpi, app.font);
+            app.device_graph_painted = true;
+        } else {
+            performance.draw(dc, r, &app.history, app.dpi, app.font);
+            app.graph_painted = true;
+        }
     }
     return 0;
 }
@@ -1007,7 +1127,7 @@ fn confirmEndTask() void {
         .unavailable => w("The process could not be accessed or the request was refused."),
         .already_exited => w("The process has already exited."),
         .request_sent => w("Windows accepted the termination request. Refreshing the process list."),
-        .priority_set => unreachable,
+        .priority_set, .eco_set, .eco_unsupported => unreachable,
     };
     if (result == .request_sent) request();
     _ = c.MessageBoxW(app.window, message, w("End task"), c.MB_OK | c.MB_ICONINFORMATION);
@@ -1146,6 +1266,18 @@ fn smokeEndTask() void {
         c.GetPriorityClass(child_info.hProcess) == c.BELOW_NORMAL_PRIORITY_CLASS;
     smokeExpect(changed, "priority change did not affect the disposable child");
     if (changed) smokeLog("Guarded priority change checked on the disposable child only\r\n");
+    smokeExpect(process_actions.setSelectedEco(key, false, true) == .denied, "EcoQoS change was not opt-in");
+    smokeExpect(process_actions.setSelectedEco(.{ .pid = key.pid, .born = key.born +% 1 }, true, true) == .stale, "EcoQoS accepted stale process identity");
+    switch (process_actions.setSelectedEco(key, true, true)) {
+        .eco_set => {
+            if (process_actions.queryEco(child_info.hProcess)) |on| smokeExpect(on, "disposable child EcoQoS state not applied");
+            smokeExpect(process_actions.setSelectedEco(key, true, false) == .eco_set, "disposable child EcoQoS could not be disabled");
+            if (process_actions.queryEco(child_info.hProcess)) |on| smokeExpect(!on, "disposable child throttling still active");
+            smokeLog("Execution throttling changed on the disposable child only\r\n");
+        },
+        .eco_unsupported => smokeLog("Execution throttling unsupported; policy tests still exercised\r\n"),
+        else => smokeExpect(false, "disposable child EcoQoS not allowed"),
+    }
     smokeExpect(process_actions.endSelected(key, false) == .denied, "end task was not opt-in");
     smokeExpect(process_actions.endSelected(.{ .pid = key.pid, .born = key.born +% 1 }, true) == .stale, "end task accepted stale process identity");
     smokeExpect(process_actions.endSelected(key, true) == .request_sent, "disposable same-user child not accepted");
@@ -1197,6 +1329,41 @@ fn confirmPriority() void {
     } else request();
 }
 
+fn confirmEco() void {
+    @setEvalBranchQuota(3000);
+    if (!app.allow_eco or app.page != .processes) return;
+    const row = selected() orelse return;
+    const id = row.counters.id;
+    var label: [260]u16 = undefined;
+    const len = name(row).len;
+    @memcpy(label[0..len], name(row));
+
+    const menu = c.CreatePopupMenu() orelse return;
+    defer _ = c.DestroyMenu(menu);
+    if (c.AppendMenuW(menu, c.MF_STRING, 1, w("Enable execution throttling (EcoQoS)")) == 0 or
+        c.AppendMenuW(menu, c.MF_STRING, 2, w("Disable execution throttling")) == 0) return;
+    var rc: c.RECT = undefined;
+    if (c.GetWindowRect(app.eco, &rc) == 0) return;
+    const selected_mode = c.TrackPopupMenuEx(menu, c.TPM_RETURNCMD | c.TPM_NONOTIFY, rc.left, rc.bottom, app.window, null);
+    const throttle = switch (selected_mode) {
+        1 => true,
+        2 => false,
+        else => return,
+    };
+    var temp: [128]u16 = undefined;
+    const desc = win.decimal("\r\nPID {d}\r\n{s} execution throttling?", .{ id.pid, if (throttle) "Enable" else "Disable" }, &temp);
+    const prompt = std.mem.concatWithSentinel(alloc, u16, &.{ label[0..len], desc }, 0) catch return;
+    defer alloc.free(prompt);
+    if (c.MessageBoxW(app.window, prompt.ptr, w("Confirm EcoQoS"), c.MB_YESNO | c.MB_DEFBUTTON2) != c.IDYES) return;
+    const result = process_actions.setSelectedEco(id, app.allow_eco, throttle);
+    const message = switch (result) {
+        .eco_set => w("Windows accepted the execution throttling change."),
+        .eco_unsupported => w("Execution throttling is unsupported on this Windows build."),
+        else => w("Could not verify or change this process's execution throttling."),
+    };
+    _ = c.MessageBoxW(app.window, message, w("EcoQoS"), c.MB_OK);
+}
+
 fn updateSummary() void {
     const s = snapshot();
     var cpu: [48]u8 = undefined;
@@ -1204,7 +1371,10 @@ fn updateSummary() void {
     const usage = if (s.cpu) |v| std.mem.print(&cpu, "{d}.{d}%", .{ v / 10, v % 10 }) catch "?" else "--";
     const memory = if (s.memory) |m| std.mem.print(&ram, "{d} / {d} MiB", .{ (m.ullTotalPhys -| m.ullAvailPhys) / 1048576, m.ullTotalPhys / 1048576 }) catch "?" else "--";
     var title: [256]u16 = undefined;
-    _ = c.SetWindowTextW(app.summary, win.decimal("CPU  {s}     Memory  {s}     Processes  {d}{s}", .{ usage, memory, s.rows.items.len, if (s.truncated) "+" else "" }, &title).ptr);
+    _ = c.SetWindowTextW(app.summary, win.decimal("CPU  {s}     Memory  {s}     Processes  {d}{s}{s}", .{
+        usage,                                                                    memory, s.rows.items.len, if (s.truncated) "+" else "",
+        if (app.refresh_mode == .paused) "     Auto-refresh paused (F5)" else "",
+    }, &title).ptr);
 }
 
 fn smokeLog(text: []const u8) void {
@@ -1242,6 +1412,19 @@ fn smokeCheck() void {
     if ((!metrics or !current or !sampled_io) and app.observations < 6) return;
 
     app.passed = true;
+    smokePage(@backingInt(Refresh.low), null);
+    smokeExpect(app.refresh_mode == .low, "low update rate not selected");
+    smokePage(@backingInt(Refresh.paused), null);
+    smokeExpect(app.refresh_mode == .paused, "automatic refresh did not pause");
+    _ = c.SendMessageW(app.window, c.WM_TIMER, sample_timer, 0);
+    smokeExpect(!app.busy, "queued timer sampled while paused");
+    const paused_state = c.GetMenuState(app.refresh_menu, @backingInt(Refresh.paused), c.MF_BYCOMMAND);
+    smokeExpect(paused_state != std.math.maxInt(c.UINT) and paused_state & c.MF_CHECKED != 0, "paused refresh was not checked in the menu");
+    smokePage(@backingInt(Refresh.high), null);
+    smokeExpect(app.refresh_mode == .high, "high update rate did not resume");
+    smokePage(@backingInt(Refresh.normal), null);
+    smokeExpect(app.refresh_mode == .normal, "normal update rate not restored");
+    if (app.passed) smokeLog("Native refresh controls and paused timer suppression checked\r\n");
     smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
     smokeExpect(metrics, "current process identity, CPU or working set missing");
     smokeExpect(current, "system CPU or memory missing");
@@ -1294,8 +1477,17 @@ fn smokeCheck() void {
         };
         _ = c.SendMessageW(app.window, c.WM_NOTIFY, device_list_id, @bitCast(@intFromPtr(&notification)));
         smokeExpect(name_buf[0] != 0, "device list did not provide visible text");
+        var selected_state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED, .state = c.LVIS_SELECTED };
+        _ = c.SendMessageW(app.device_list, c.LVM_SETITEMSTATE, 0, @intCast(@intFromPtr(&selected_state)));
+        smokePage(device_track_id, app.device_track_button);
+        smokeExpect(app.device_track.count == 1 and app.device_track.selection(table) == 0, "device history did not pick the selected live row");
+        smokeExpect(c.IsWindowVisible(app.device_graph) != 0, "device history graph not visible");
+        app.device_graph_painted = false;
+        _ = c.RedrawWindow(app.device_graph, null, null, c.RDW_INVALIDATE | c.RDW_UPDATENOW);
+        smokeExpect(app.device_graph_painted, "device history graph did not receive WM_PAINT");
     }
     smokePage(users_id, app.users_tab);
+    smokeExpect(app.device_track.kind() == null and c.IsWindowVisible(app.device_graph) == 0, "device history did not stop on page leave");
     const user_rows = &app.user_rows[app.front];
     smokeExpect(app.page == .users and c.IsWindowVisible(app.users_list) != 0, "switch to users");
     smokeExpect(user_rows.state != .not_requested, "local session query was never attempted");
@@ -1493,18 +1685,25 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             fonts();
             layout();
         },
-        c.WM_TIMER => request(),
+        c.WM_TIMER => if (wp == sample_timer and app.refresh_mode != .paused) request(),
         c.WM_COMMAND => {
             const id = wp & 0xffff;
+            if (lp == 0 and wp >> 16 == 0 and id >= @backingInt(Refresh.high) and id <= @backingInt(Refresh.paused)) {
+                const mode: Refresh = @fromBackingInt(@intCast(id));
+                if (!setRefresh(mode)) _ = c.SetWindowTextW(app.summary, w("Could not change the automatic refresh rate."));
+                return 0;
+            }
             if (id == search_id and wp >> 16 == c.EN_CHANGE and app.list != null) refreshView();
             if (id == detail_id and wp >> 16 == c.BN_CLICKED) showDetails();
             if (id == tree_id and wp >> 16 == c.BN_CLICKED) updateTreeMode();
             if (id == end_id and wp >> 16 == c.BN_CLICKED) confirmEndTask();
             if (id == priority_id and wp >> 16 == c.BN_CLICKED) confirmPriority();
+            if (id == eco_id and wp >> 16 == c.BN_CLICKED) confirmEco();
             if (id == run_task_id and wp >> 16 == c.BN_CLICKED) runNewTask();
             if (id == processes_id and wp >> 16 == c.BN_CLICKED) switchPage(.processes);
             if (id == performance_id and wp >> 16 == c.BN_CLICKED) switchPage(.performance);
             if (id == devices_id and wp >> 16 == c.BN_CLICKED) switchPage(.devices);
+            if (id == device_track_id and wp >> 16 == c.BN_CLICKED and app.page == .devices) trackSelectedDevice();
             if (id == users_id and wp >> 16 == c.BN_CLICKED) switchPage(.users);
             if (id == startup_id and wp >> 16 == c.BN_CLICKED) switchPage(.startup);
             if (id == services_id and wp >> 16 == c.BN_CLICKED) switchPage(.services);
@@ -1543,7 +1742,15 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                     .ram = if (s.memory) |m| model.percent(m.ullTotalPhys -| m.ullAvailPhys, m.ullTotalPhys) else null,
                 });
                 if (app.page == .performance) updatePerformance();
-                if (app.page == .devices) updateDevices();
+                if (app.page == .devices) {
+                    const table = &app.device_rows[app.front];
+                    if (!device_history.sameLayout(&app.device_rows[app.front ^ 1], table)) {
+                        const state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED | c.LVIS_FOCUSED };
+                        _ = c.SendMessageW(app.device_list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
+                    }
+                    app.device_track.observe(table);
+                    updateDevices();
+                }
                 if (app.page == .users) updateUsers();
                 if (app.page == .startup) updateStartup();
                 if (app.page == .services and app.services_revision[app.front] != app.services_revision[app.front ^ 1]) updateServices();
@@ -1622,9 +1829,11 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
         c.Sleep(15_000);
         return 0;
     }
+    initApp();
     app.smoke = mode == .smoke;
     app.allow_end_task = mode == .allow_end_task;
     app.allow_priority = mode == .allow_priority;
+    app.allow_eco = mode == .allow_eco;
     if (app.smoke) smokeLog("Smoke started\r\n");
     run() catch |err| {
         if (app.smoke) {
@@ -1661,6 +1870,7 @@ fn run() !void {
         _ = c.DestroyWindow(app.window);
     };
     app.dpi = c.GetDpiForWindow(app.window);
+    try refreshMenu();
     try controls();
     defer if (app.font != null) {
         _ = c.DeleteObject(app.font);
@@ -1676,7 +1886,7 @@ fn run() !void {
         _ = c.SetEvent(app.wake);
         thread.join();
     }
-    if (c.SetTimer(app.window, 1, 1000, null) == 0) return error.TimerFailed;
+    if (!setRefresh(.normal)) return error.TimerFailed;
     _ = c.ShowWindow(app.window, c.SW_SHOW);
     _ = c.UpdateWindow(app.window);
     if (app.smoke) smokeLog("Window opened; waiting for live samples\r\n");
