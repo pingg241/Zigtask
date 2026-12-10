@@ -63,9 +63,20 @@ jobs:
         if: ${{ !cancelled() && matrix.suite == 'history' }}
         run: ./ci/benchmark.ps1
 
+  release_contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test release rules without accessing GitHub or publishing
+        shell: bash
+        run: bash ci/test-publish.sh
+
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [executable, suite]
+    needs: [executable, suite, release_contract]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
