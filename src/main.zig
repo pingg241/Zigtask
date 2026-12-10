@@ -29,6 +29,7 @@ const process_actions = @import("process_actions.zig");
 const app_model = @import("app_model.zig");
 const applications = @import("apps.zig");
 const endpoint_model = @import("endpoint_model.zig");
+const clipboard_table = @import("clipboard_table.zig");
 const endpoints = @import("endpoints.zig");
 const file_usage_model = @import("file_usage_model.zig");
 const file_usage = @import("file_usage.zig");
@@ -2303,6 +2304,71 @@ fn copyProcessText(text: []const u16) bool {
     return true;
 }
 
+fn visibleRowTsv(id: model.Identity, out: []u16) ?[]const u16 {
+    var columns: [Column.count]c_int = undefined;
+    if (c.SendMessageW(app.list, c.LVM_GETCOLUMNORDERARRAY, columns.len, @bitCast(@intFromPtr(&columns))) == 0) return null;
+    const captured = blk: {
+        var visible: [Column.count]i32 = undefined;
+        var count: usize = 0;
+        var seen: u16 = 0;
+        for (columns) |index| {
+            if (index < 0 or index >= Column.count) return null;
+            const bit = @as(u16, 1) << @intCast(index);
+            if ((seen & bit) != 0) return null;
+            seen |= bit;
+            if (columnWidth(@intCast(index)) <= 0) continue;
+            visible[count] = index;
+            count += 1;
+        }
+        break :blk .{ .visible = visible, .count = count };
+    };
+    const row = snapshot().lookup(id.pid) orelse return null;
+    if (!id.same(row.counters.id)) return null;
+    const titles: [Column.count][]const u16 = comptime blk: {
+        @setEvalBranchQuota(20_000);
+        var wide: [Column.count][]const u16 = undefined;
+        for (Column.titles, 0..) |title, index| wide[index] = w(title);
+        break :blk wide;
+    };
+    var headings: [Column.count][]const u16 = undefined;
+    var values: [Column.count][]const u16 = undefined;
+    var buffers: [Column.count][80]u16 = undefined;
+    for (captured.visible[0..captured.count], 0..) |index, at| {
+        headings[at] = titles[@intCast(index)];
+        values[at] = cell(row, index, &buffers[at]);
+    }
+    return clipboard_table.render(headings[0..captured.count], values[0..captured.count], out) catch null;
+}
+
+fn copyVisibleRow(id: model.Identity) void {
+    if (app.page != .processes) return;
+    var out: [2048]u16 = undefined;
+    if (visibleRowTsv(id, &out)) |text| if (copyProcessText(text)) return;
+    _ = c.MessageBoxW(app.window, w("The sampled row or the Windows clipboard is no longer available."), w("Copy process row"), c.MB_OK);
+}
+
+fn smokeVisibleRowExport() void {
+    const row = snapshot().lookup(c.GetCurrentProcessId()) orelse return;
+    const id = row.counters.id;
+    var out: [2048]u16 = undefined;
+    var expected: [32]u16 = undefined;
+    const pid = win.decimal("\t{d}\t", .{id.pid}, &expected);
+    const visible = blk: {
+        const initial = visibleRowTsv(id, &out) orelse break :blk false;
+        if (std.mem.find(u16, initial, w("Architecture")) != null or std.mem.find(u16, initial, pid) == null or
+            std.mem.find(u16, initial, w("Process name\tPID")) == null) break :blk false;
+        const arch = @backingInt(Column.machine);
+        smokePage(column_command + arch, null);
+        defer smokePage(column_command + arch, null);
+        const expanded = visibleRowTsv(id, &out) orelse break :blk false;
+        break :blk std.mem.find(u16, expanded, w("\tArchitecture\r\n")) != null;
+    };
+    const old: model.Identity = .{ .pid = id.pid, .born = id.born +% 1 };
+    const ok = visible and visibleRowTsv(old, &out) == null;
+    smokeExpect(ok, "native row TSV did not honor visible columns or reject stale identity");
+    if (ok) smokeLog("Native visible row TSV honored optional columns and stale identity without writing the clipboard\r\n");
+}
+
 fn contextRow(index: usize) ?*const sampler.Row {
     if (index >= app.order.items.len) return null;
     return &snapshot().rows.items[app.order.items[index]];
@@ -2482,6 +2548,7 @@ fn contextProcess(lp: c.LPARAM) void {
                 _ = c.MessageBoxW(app.window, w("The parent exited, changed identity, or could not be verified."), w("Go to parent process"), c.MB_OK);
         },
         menus.end_tree_command => if (show_tree_action) requestTreeEnd(id),
+        @backingInt(ProcessCommand.copy_row) => copyVisibleRow(id),
         @backingInt(ProcessCommand.endpoints) => {
             if (!followProcessEndpoints(id))
                 _ = c.MessageBoxW(app.window, w("The process exited or could not be verified."), w("Show local endpoints"), c.MB_OK);
@@ -4000,6 +4067,7 @@ fn smokeCheck() void {
     smokeExpect(parent_column, "Native process parent column visibility, order or sort marker failed");
     if (parent_column) smokeLog("Native optional parent PID column sorted sampled rows in both directions\r\n");
     smokeParentNavigation();
+    smokeVisibleRowExport();
     const cpu_time_column = smokeCpuTimeColumn();
     smokeExpect(cpu_time_column, "Native CPU time column did not format/sort sampled values or keep unavailable values last");
     if (cpu_time_column) smokeLog("Native optional cumulative CPU time column verified with sampled values\r\n");
@@ -4896,6 +4964,11 @@ fn shortcut(msg: *const c.MSG) bool {
                 '9' => .file_usage,
                 else => .cores,
             });
+        },
+        'C' => {
+            if (c.GetKeyState(c.VK_CONTROL) >= 0 or app.page != .processes or c.GetFocus() != app.list) return false;
+            const row = selected() orelse return false;
+            copyVisibleRow(row.counters.id);
         },
         'G' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
