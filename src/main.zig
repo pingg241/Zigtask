@@ -59,6 +59,31 @@ const run_task_id = 123;
 const tree_id = 124;
 const priority_id = 125;
 const eco_id = 128;
+const sample_timer = 1;
+const Refresh = enum(u16) {
+    high = 200,
+    normal = 201,
+    low = 202,
+    paused = 203,
+
+    fn period(self: Refresh) ?u32 {
+        return switch (self) {
+            .high => 500,
+            .normal => 1000,
+            .low => 4000,
+            .paused => null,
+        };
+    }
+
+    fn caption(self: Refresh) [:0]const u16 {
+        return switch (self) {
+            .high => w("&High (0.5 s)"),
+            .normal => w("&Normal (1 s)"),
+            .low => w("&Low (4 s)"),
+            .paused => w("&Pause automatic refresh"),
+        };
+    }
+};
 const cores_id = 126;
 const cores_list_id = 127;
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage, cores };
@@ -67,6 +92,8 @@ const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
 
 const App = struct {
     window: c.HWND = null,
+    refresh_menu: c.HMENU = null,
+    refresh_mode: Refresh = .normal,
     list: c.HWND = null,
     edit: c.HWND = null,
     label: c.HWND = null,
@@ -342,6 +369,37 @@ fn fonts() void {
     for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.net_tab, app.net_list, app.net_summary, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
+}
+
+fn refreshMenu() !void {
+    const bar = c.CreateMenu() orelse return error.RefreshMenu;
+    errdefer _ = c.DestroyMenu(bar);
+    const popup = c.CreatePopupMenu() orelse return error.RefreshMenu;
+    if (c.AppendMenuW(bar, c.MF_POPUP, @intFromPtr(popup), w("&Refresh")) == 0) {
+        _ = c.DestroyMenu(popup);
+        return error.RefreshMenu;
+    }
+    const first = @backingInt(Refresh.high);
+    const last = @backingInt(Refresh.paused);
+    for (first..last + 1) |id| {
+        const mode: Refresh = @fromBackingInt(@intCast(id));
+        if (c.AppendMenuW(popup, c.MF_STRING, id, mode.caption()) == 0) return error.RefreshMenu;
+    }
+    if (c.SetMenu(app.window, bar) == 0) return error.RefreshMenu;
+    // The attached bar owns the popup and Windows destroys both with the window.
+    app.refresh_menu = popup;
+}
+
+fn setRefresh(mode: Refresh) bool {
+    if (mode.period()) |interval| {
+        if (c.SetTimer(app.window, sample_timer, interval, null) == 0) return false;
+    } else if (app.refresh_mode != .paused and c.KillTimer(app.window, sample_timer) == 0) {
+        return false;
+    }
+    app.refresh_mode = mode;
+    _ = c.CheckMenuRadioItem(app.refresh_menu, @backingInt(Refresh.high), @backingInt(Refresh.paused), @backingInt(mode), c.MF_BYCOMMAND);
+    updateSummary();
+    return true;
 }
 
 fn controls() !void {
@@ -1257,7 +1315,10 @@ fn updateSummary() void {
     const usage = if (s.cpu) |v| std.mem.print(&cpu, "{d}.{d}%", .{ v / 10, v % 10 }) catch "?" else "--";
     const memory = if (s.memory) |m| std.mem.print(&ram, "{d} / {d} MiB", .{ (m.ullTotalPhys -| m.ullAvailPhys) / 1048576, m.ullTotalPhys / 1048576 }) catch "?" else "--";
     var title: [256]u16 = undefined;
-    _ = c.SetWindowTextW(app.summary, win.decimal("CPU  {s}     Memory  {s}     Processes  {d}{s}", .{ usage, memory, s.rows.items.len, if (s.truncated) "+" else "" }, &title).ptr);
+    _ = c.SetWindowTextW(app.summary, win.decimal("CPU  {s}     Memory  {s}     Processes  {d}{s}{s}", .{
+        usage,                                                                    memory, s.rows.items.len, if (s.truncated) "+" else "",
+        if (app.refresh_mode == .paused) "     Auto-refresh paused (F5)" else "",
+    }, &title).ptr);
 }
 
 fn smokeLog(text: []const u8) void {
@@ -1295,6 +1356,19 @@ fn smokeCheck() void {
     if ((!metrics or !current or !sampled_io) and app.observations < 6) return;
 
     app.passed = true;
+    smokePage(@backingInt(Refresh.low), null);
+    smokeExpect(app.refresh_mode == .low, "low update rate not selected");
+    smokePage(@backingInt(Refresh.paused), null);
+    smokeExpect(app.refresh_mode == .paused, "automatic refresh did not pause");
+    _ = c.SendMessageW(app.window, c.WM_TIMER, sample_timer, 0);
+    smokeExpect(!app.busy, "queued timer sampled while paused");
+    const paused_state = c.GetMenuState(app.refresh_menu, @backingInt(Refresh.paused), c.MF_BYCOMMAND);
+    smokeExpect(paused_state != std.math.maxInt(c.UINT) and paused_state & c.MF_CHECKED != 0, "paused refresh was not checked in the menu");
+    smokePage(@backingInt(Refresh.high), null);
+    smokeExpect(app.refresh_mode == .high, "high update rate did not resume");
+    smokePage(@backingInt(Refresh.normal), null);
+    smokeExpect(app.refresh_mode == .normal, "normal update rate not restored");
+    if (app.passed) smokeLog("Native refresh controls and paused timer suppression checked\r\n");
     smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
     smokeExpect(metrics, "current process identity, CPU or working set missing");
     smokeExpect(current, "system CPU or memory missing");
@@ -1546,9 +1620,14 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             fonts();
             layout();
         },
-        c.WM_TIMER => request(),
+        c.WM_TIMER => if (wp == sample_timer and app.refresh_mode != .paused) request(),
         c.WM_COMMAND => {
             const id = wp & 0xffff;
+            if (lp == 0 and wp >> 16 == 0 and id >= @backingInt(Refresh.high) and id <= @backingInt(Refresh.paused)) {
+                const mode: Refresh = @fromBackingInt(@intCast(id));
+                if (!setRefresh(mode)) _ = c.SetWindowTextW(app.summary, w("Could not change the automatic refresh rate."));
+                return 0;
+            }
             if (id == search_id and wp >> 16 == c.EN_CHANGE and app.list != null) refreshView();
             if (id == detail_id and wp >> 16 == c.BN_CLICKED) showDetails();
             if (id == tree_id and wp >> 16 == c.BN_CLICKED) updateTreeMode();
@@ -1716,6 +1795,7 @@ fn run() !void {
         _ = c.DestroyWindow(app.window);
     };
     app.dpi = c.GetDpiForWindow(app.window);
+    try refreshMenu();
     try controls();
     defer if (app.font != null) {
         _ = c.DeleteObject(app.font);
@@ -1731,7 +1811,7 @@ fn run() !void {
         _ = c.SetEvent(app.wake);
         thread.join();
     }
-    if (c.SetTimer(app.window, 1, 1000, null) == 0) return error.TimerFailed;
+    if (!setRefresh(.normal)) return error.TimerFailed;
     _ = c.ShowWindow(app.window, c.SW_SHOW);
     _ = c.UpdateWindow(app.window);
     if (app.smoke) smokeLog("Window opened; waiting for live samples\r\n");
