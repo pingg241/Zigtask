@@ -282,6 +282,15 @@ fn queryPackage(h: c.HANDLE, output: *PackageBuffer) PackageIdentity {
     };
 }
 
+pub const ProcessorGroups = struct {
+    ids: [64]u16 = undefined,
+    count: u8 = 0,
+
+    pub fn items(self: *const ProcessorGroups) []const u16 {
+        return self.ids[0..self.count];
+    }
+};
+
 pub const Details = struct {
     image: ?[:0]const u16,
     package: PackageIdentity,
@@ -294,7 +303,25 @@ pub const Details = struct {
     user_ticks: u64,
     kernel_ticks: u64,
     affinity: ?Affinity,
+    groups: ?ProcessorGroups,
+    memory_priority: ?u32,
 };
+
+fn queryProcessorGroups(handle: c.HANDLE) ?ProcessorGroups {
+    var result: ProcessorGroups = .{};
+    var count: u16 = result.ids.len;
+    if (c.GetProcessGroupAffinity(handle, &count, &result.ids) == 0 or count == 0 or count > result.ids.len) return null;
+    std.sort.pdq(u16, result.ids[0..count], {}, std.sort.asc(u16));
+    for (result.ids[0 .. count - 1], result.ids[1..count]) |a, b| if (a == b) return null;
+    result.count = @intCast(count);
+    return result;
+}
+
+fn queryMemoryPriority(handle: c.HANDLE) ?u32 {
+    var info: c.MEMORY_PRIORITY_INFORMATION = undefined;
+    if (c.GetProcessInformation(handle, c.ProcessMemoryPriority, &info, @sizeOf(@TypeOf(info))) == 0) return null;
+    return info.MemoryPriority;
+}
 
 pub fn hasSingleProcessorGroup() bool {
     return c.GetActiveProcessorGroupCount() == 1;
@@ -369,6 +396,8 @@ pub fn detailsFor(id: model.Identity, buf: []u16, package: ?*PackageBuffer) ?Det
         .user_ticks = times.user,
         .kernel_ticks = times.kernel,
         .affinity = queryAffinity(h),
+        .groups = queryProcessorGroups(h),
+        .memory_priority = queryMemoryPriority(h),
     };
 }
 
