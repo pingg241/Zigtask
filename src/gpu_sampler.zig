@@ -1,0 +1,90 @@
+const std = @import("std");
+const win = @import("win.zig");
+const c = win.c;
+const w = win.wide;
+const model = @import("gpu_model.zig");
+const pdh = @import("pdh_values.zig");
+
+pub const Reading = struct {
+    usage: ?u16 = null,
+    dedicated: ?u64 = null,
+    shared: ?u64 = null,
+};
+
+pub const Sampler = struct {
+    query: c.PDH_HQUERY = null,
+    engine: c.PDH_HCOUNTER = null,
+    dedicated: c.PDH_HCOUNTER = null,
+    shared: c.PDH_HCOUNTER = null,
+    scratch: pdh.Array = .{},
+    engines: model.Engines = .{},
+    retry_ms: u64 = 0,
+    primed: bool = false,
+
+    pub fn deinit(self: *Sampler, allocator: std.mem.Allocator) void {
+        self.close();
+        self.scratch.deinit(allocator);
+        self.engines.samples.deinit(allocator);
+    }
+
+    pub fn read(self: *Sampler, allocator: std.mem.Allocator) Reading {
+        const now = c.GetTickCount64();
+        if (self.query == null and (now < self.retry_ms or !self.open())) {
+            if (now >= self.retry_ms) self.retry(now);
+            return .{};
+        }
+        if (c.PdhCollectQueryData(self.query) != 0) {
+            self.retry(now);
+            return .{};
+        }
+        const usage = if (self.primed) self.busiest(allocator) else null;
+        self.primed = true;
+        const dedicated = self.memory(allocator, self.dedicated);
+        const shared = self.memory(allocator, self.shared);
+        return .{ .usage = usage, .dedicated = dedicated, .shared = shared };
+    }
+
+    fn open(self: *Sampler) bool {
+        if (c.PdhOpenQueryW(null, 0, &self.query) != 0) return false;
+        _ = c.PdhAddEnglishCounterW(self.query, w("\\GPU Engine(*)\\Utilization Percentage"), 0, &self.engine);
+        _ = c.PdhAddEnglishCounterW(self.query, w("\\GPU Adapter Memory(*)\\Dedicated Usage"), 0, &self.dedicated);
+        _ = c.PdhAddEnglishCounterW(self.query, w("\\GPU Adapter Memory(*)\\Shared Usage"), 0, &self.shared);
+        return self.engine != null or self.dedicated != null or self.shared != null;
+    }
+
+    fn busiest(self: *Sampler, allocator: std.mem.Allocator) ?u16 {
+        self.engines.samples.clearRetainingCapacity();
+        for (self.scratch.get(allocator, self.engine, c.PDH_FMT_DOUBLE | c.PDH_FMT_NOCAP100) orelse return null) |*item| {
+            const name = self.scratch.name(item) orelse continue;
+            const instance = model.engineInstance(name) orelse continue;
+            const utilization = pdh.floating(item.FmtValue) orelse continue;
+            self.engines.add(allocator, instance.engine, utilization) catch return null;
+        }
+        return self.engines.busiest(null);
+    }
+
+    fn memory(self: *Sampler, allocator: std.mem.Allocator, counter: c.PDH_HCOUNTER) ?u64 {
+        var total: ?u64 = null;
+        for (self.scratch.get(allocator, counter, c.PDH_FMT_LARGE) orelse return null) |*item| {
+            const name = self.scratch.name(item) orelse continue;
+            if (model.adapterInstance(name) == null) continue;
+            const bytes = pdh.integer(item.FmtValue) orelse return null;
+            total = (total orelse 0) +| bytes;
+        }
+        return total;
+    }
+
+    fn close(self: *Sampler) void {
+        if (self.query != null) _ = c.PdhCloseQuery(self.query);
+        self.query = null;
+        self.engine = null;
+        self.dedicated = null;
+        self.shared = null;
+        self.primed = false;
+    }
+
+    fn retry(self: *Sampler, now: u64) void {
+        self.close();
+        self.retry_ms = now +| 30000;
+    }
+};

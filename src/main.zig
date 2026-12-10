@@ -9,6 +9,7 @@ const series = @import("history.zig");
 const launch = @import("launch.zig");
 const performance = @import("performance.zig");
 const throughput = @import("throughput.zig");
+const cpu_fallback = @import("cpu_fallback.zig");
 const devices = @import("devices.zig");
 const rates = @import("rates.zig");
 const alloc = std.heap.page_allocator;
@@ -66,11 +67,13 @@ fn snapshot() *sampler.Snapshot {
 fn worker() void {
     var collector: throughput.Sampler = .{};
     defer collector.deinit(alloc);
+    var cpu_query: cpu_fallback.Sampler = .{};
+    defer cpu_query.close();
     while (true) {
         if (c.WaitForSingleObject(app.wake, c.INFINITE) != c.WAIT_OBJECT_0) return;
         if (app.stopping.load(.acquire)) return;
         const back = &app.snapshots[app.front ^ 1];
-        const ok = if (back.collect(snapshot(), alloc)) |_| true else |_| false;
+        const ok = if (back.collect(snapshot(), alloc, &cpu_query)) |_| true else |_| false;
         app.io[app.front ^ 1] = collector.collect(alloc, &app.device_rows[app.front ^ 1]);
         app.completed.store(true, .release);
         if (c.PostMessageW(app.window, ready, @intFromBool(ok), 0) == 0) return;
@@ -193,8 +196,18 @@ fn updatePerformance() void {
     var buf: [160]u16 = undefined;
     var count_buf: [24]u8 = undefined;
     const adapters = if (app.io[app.front].adapters) |n| std.mem.print(&count_buf, "{d}", .{n}) catch "?" else "--";
-    _ = c.SetWindowTextW(app.system, win.decimal("Logical processors  {d}     Uptime  {d}d {d}h {d}m     Active physical adapters  {s}", .{ app.cpu_count, uptime / 86400, uptime / 3600 % 24, uptime / 60 % 60, adapters }, &buf).ptr);
+    const graphics = app.io[app.front].graphics;
+    var dedicate_buf: [32]u8 = undefined;
+    var shared_buf: [32]u8 = undefined;
+    _ = c.SetWindowTextW(app.system, win.decimal("CPU threads {d}   Uptime {d}d {d}h {d}m   Physical NICs {s}   GPU MiB: dedicated {s} / shared {s}", .{
+        app.cpu_count,                          uptime / 86400,                    uptime / 3600 % 24, uptime / 60 % 60, adapters,
+        mib(graphics.dedicated, &dedicate_buf), mib(graphics.shared, &shared_buf),
+    }, &buf).ptr);
     _ = c.InvalidateRect(app.graph, null, 1);
+}
+
+fn mib(bytes: ?u64, buf: []u8) []const u8 {
+    return std.mem.print(buf, "{d}", .{(bytes orelse return "--") / (1024 * 1024)}) catch "?";
 }
 
 fn graphProc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.LRESULT {
@@ -390,6 +403,9 @@ fn smokeCheck() void {
     smokeExpect(app.graph_painted, "performance graph did not receive WM_PAINT");
     smokePage(devices_id, app.devices_tab);
     smokeExpect(app.page == .devices and c.IsWindowVisible(app.device_list) != 0 and c.IsWindowVisible(app.graph) == 0, "switch to devices");
+    if (io.graphics.usage) |v| {
+        smokeExpect(v <= 1000, "GPU usage is outside its range");
+    } else smokeLog("GPU counters unavailable on this runner; actual GPU load comparison not exercised\r\n");
     smokeExpect(have_disk, "physical disk wildcard returned no complete per-device rates");
     if (io.adapters) |n| smokeExpect(table.truncated or net_rows == n, "adapter count disagrees with the device snapshot");
     smokeExpect(c.SendMessageW(app.device_list, c.LVM_GETITEMCOUNT, 0, 0) == table.count, "device list count");
@@ -488,6 +504,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                     .cpu = s.cpu,
                     .disk = app.io[app.front].disk,
                     .network = app.io[app.front].network,
+                    .gpu = app.io[app.front].graphics.usage,
                     .ram = if (s.memory) |m| model.percent(m.ullTotalPhys -| m.ullAvailPhys, m.ullTotalPhys) else null,
                 });
                 if (app.page == .performance) updatePerformance();
