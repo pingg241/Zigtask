@@ -110,7 +110,7 @@ pub fn createColumnMenu(hidden: Column.Hidden) ?c.HMENU {
     return menu;
 }
 
-pub const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal, io_monitor, endpoints };
+pub const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal, io_monitor, endpoints, threads };
 
 pub fn createProcessMenu(has_identity: bool) ?c.HMENU {
     const menu = c.CreatePopupMenu() orelse return null;
@@ -121,7 +121,8 @@ pub fn createProcessMenu(has_identity: bool) ?c.HMENU {
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.services), w("Go to &services")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.reveal), w("Open file &location")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.io_monitor), w("Monitor process &I/O")) == 0 or
-        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.endpoints), w("Show local &endpoints")) == 0)
+        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.endpoints), w("Show local &endpoints")) == 0 or
+        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.threads), w("Inspect &threads")) == 0)
     {
         _ = c.DestroyMenu(menu);
         return null;

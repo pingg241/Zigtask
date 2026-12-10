@@ -41,6 +41,7 @@ const disk_metadata = @import("disk_metadata.zig");
 const gpu_inventory = @import("gpu_inventory.zig");
 const scheduled_startup = @import("scheduled_startup.zig");
 const native_job = @import("native_job.zig");
+const thread_inventory = @import("thread_inventory.zig");
 const affinity_dialog = @import("affinity_dialog.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
@@ -50,6 +51,7 @@ const ready = c.WM_APP + 1;
 const gpu_info_ready = c.WM_APP + 2;
 const startup_scan_ready = c.WM_APP + 3;
 const service_control_ready = c.WM_APP + 4;
+const process_inspection_ready = c.WM_APP + 5;
 const list_id = 101;
 const search_id = 102;
 const detail_id = 103;
@@ -153,6 +155,28 @@ const ServiceControl = native_job.Job(struct {
     }
 }, NotifyUi(service_control_ready));
 
+const ProcessInspectionKind = union(enum) { details: sampler.Row, threads: model.Identity };
+const ProcessInspection = native_job.Job(struct {
+    kind: ProcessInspectionKind,
+    report: ?[:0]u16 = null,
+
+    pub fn run(self: *@This(), canceled: *const std.atomic.Value(bool)) void {
+        if (canceled.load(.acquire)) return;
+        self.report = switch (self.kind) {
+            .details => |*row| processDetailsText(row) catch null,
+            .threads => |id| blk: {
+                var table: thread_inventory.Inventory = .{};
+                table.collect(id, canceled);
+                break :blk table.text(alloc) catch null;
+            },
+        };
+    }
+
+    pub fn deinit(self: *@This()) void {
+        if (self.report) |report| alloc.free(report);
+    }
+}, NotifyUi(process_inspection_ready));
+
 const OptionalProcessFields = packed struct(u8) {
     handles: bool = false,
     io: bool = false,
@@ -194,6 +218,7 @@ const App = struct {
     allow_service_start: bool = false,
     allow_service_stop: bool = false,
     service_control: ?*ServiceControl = null,
+    process_inspection: ?*ProcessInspection = null,
     allow_priority: bool = false,
     allow_end_task: bool = false,
     processes_tab: c.HWND = null,
@@ -930,6 +955,7 @@ fn switchPage(page: Page) void {
     if (page != .gpu_engines and app.gpu_info_busy) app.gpu_info_discard = true;
     if (page != .startup) if (app.startup_scan) |scan| scan.cancel();
     if (page != .services) if (app.service_control) |job| job.cancel();
+    if (page != .processes) if (app.process_inspection) |job| job.cancel();
     app.page = page;
     app.wants_performance.store(page == .performance, .release);
     app.wants_users.store(page == .users, .release);
@@ -1956,6 +1982,10 @@ fn showDetails() void {
 }
 
 fn showProcessDetails(row: *const sampler.Row) void {
+    requestProcessInspection(.{ .details = row.* });
+}
+
+fn processDetailsText(row: *const sampler.Row) ![:0]u16 {
     var path: [32768]u16 = undefined;
     var package_buf: sampler.PackageBuffer = undefined;
     const live = sampler.detailsFor(row.counters.id, &path, &package_buf);
@@ -1993,13 +2023,11 @@ fn showProcessDetails(row: *const sampler.Row) void {
     const description = if (observed) |*m| m.description.get() else w("");
     const product = if (observed) |*m| m.product.get() else w("");
     const package = packageLabel(if (live) |d| d.package else .unavailable);
-    const text = std.mem.concatWithSentinel(alloc, u16, &.{
+    return std.mem.concatWithSentinel(alloc, u16, &.{
         name(row),                                                                fields,      stats,                                         runtime,                                                           scheduling, version,
         if (description.len > 0) w("File description (unverified)  ") else w(""), description, if (description.len > 0) w("\r\n") else w(""), if (product.len > 0) w("Product label (unverified)  ") else w(""), product,    if (product.len > 0) w("\r\n") else w(""),
         w("Windows package  "),                                                   package,     w("\r\n\r\nImage path\r\n"),                   image,
-    }, 0) catch return;
-    defer alloc.free(text);
-    showReadOnlyDetails(w("Process details"), text);
+    }, 0);
 }
 
 fn packageLabel(identity: sampler.PackageIdentity) []const u16 {
@@ -2196,6 +2224,38 @@ fn contextColumns(point: c.POINT) void {
     }
 }
 
+fn requestProcessInspection(kind: ProcessInspectionKind) void {
+    if (app.page != .processes or app.process_inspection != null) return;
+    if (kind == .threads and kind.threads.born == 0) return;
+    const work = alloc.create(ProcessInspection) catch return;
+    work.* = .{ .owner = app.window, .payload = .{ .kind = kind } };
+    work.start() catch {
+        work.deinit();
+        alloc.destroy(work);
+        _ = c.SetWindowTextW(app.summary, w("Could not start the selected inspection."));
+        return;
+    };
+    app.process_inspection = work;
+}
+
+fn finishProcessInspection() void {
+    const work = app.process_inspection orelse return;
+    if (!work.takeCompletion()) return;
+    app.process_inspection = null;
+    defer {
+        work.deinit();
+        alloc.destroy(work);
+    }
+    if (app.page != .processes or work.isCanceled()) return;
+    const report = work.payload.report orelse return;
+    var title: [60]u16 = undefined;
+    const caption = switch (work.payload.kind) {
+        .details => w("Process details"),
+        .threads => |id| win.decimal("Sampled threads (PID {d})", .{id.pid}, &title),
+    };
+    showReadOnlyDetails(caption, report);
+}
+
 fn contextProcess(lp: c.LPARAM) void {
     const target = contextAnchor(app.list, app.order.items.len, lp) orelse return;
     const row = contextRow(target.index) orelse return;
@@ -2211,6 +2271,7 @@ fn contextProcess(lp: c.LPARAM) void {
         },
         @backingInt(ProcessCommand.services) => showServicesFor(id),
         @backingInt(ProcessCommand.reveal) => revealProcessImage(id),
+        @backingInt(ProcessCommand.threads) => requestProcessInspection(.{ .threads = id }),
         @backingInt(ProcessCommand.endpoints) => {
             if (!followProcessEndpoints(id))
                 _ = c.MessageBoxW(app.window, w("The process exited or could not be verified."), w("Show local endpoints"), c.MB_OK);
@@ -2927,6 +2988,38 @@ fn smokeColumnMenu() bool {
     return true;
 }
 
+fn smokeProcessDiagnostics(own: *const sampler.Row) void {
+    const threads = smokeThreadInventory(own.counters.id);
+    smokeExpect(threads, "Native thread inventory did not verify its own thread or reject stale process identity");
+    if (threads) smokeLog("Native process threads read the current thread CPU time and rejected stale ownership\r\n");
+    const inspection = processDetailsText(own) catch null;
+    defer if (inspection) |text| alloc.free(text);
+    const composed = if (inspection) |text| std.mem.indexOf(u16, text, w("Reported processor groups")) != null and
+        std.mem.indexOf(u16, text, w("File description (unverified)")) != null else false;
+    smokeExpect(composed, "Process Details worker report did not preserve scheduling and file labels");
+    const scheduling = smokeProcessScheduling(own.counters.id);
+    smokeExpect(scheduling, "Native process scheduling details could not read its groups and memory priority");
+    if (scheduling) smokeLog("Native process Details read its reported processor groups and memory priority\r\n");
+}
+
+fn smokeThreadInventory(id: model.Identity) bool {
+    const table = alloc.create(thread_inventory.Inventory) catch return false;
+    defer alloc.destroy(table);
+    table.* = .{};
+    const cancel: std.atomic.Value(bool) = .init(false);
+    table.collect(id, &cancel);
+    if (table.state != .ready and table.state != .partial) return false;
+    const tid = c.GetCurrentThreadId();
+    const actual = for (table.items()) |entry| {
+        if (entry.tid == tid and entry.cpu_ticks != null) break true;
+    } else false;
+    const report = table.text(alloc) catch return false;
+    defer alloc.free(report);
+    const correctly_labeled = std.mem.indexOf(u16, report, w("CPU time is cumulative")) != null;
+    table.collect(.{ .pid = id.pid, .born = id.born +% 1 }, &cancel);
+    return actual and correctly_labeled and table.state == .gone and table.count == 0;
+}
+
 fn smokeProcessScheduling(id: model.Identity) bool {
     var path: [32768]u16 = undefined;
     const live = sampler.detailsFor(id, &path, null) orelse return false;
@@ -3459,11 +3552,7 @@ fn smokeCheck() void {
     const column_menu = smokeColumnMenu();
     smokeExpect(column_menu, "Native column menu anchor or optional column states were incorrect");
     if (column_menu) smokeLog("Native column picker geometry and checked menu items verified\r\n");
-    if (row) |own| {
-        const scheduling = smokeProcessScheduling(own.counters.id);
-        smokeExpect(scheduling, "Native process scheduling details could not read its groups and memory priority");
-        if (scheduling) smokeLog("Native process Details read its reported processor groups and memory priority\r\n");
-    }
+    if (row) |own| smokeProcessDiagnostics(own);
     const platform_columns = smokeProcessPlatform();
     smokeExpect(platform_columns and !optionalProcessFields().architecture and !optionalProcessFields().elevated, "Optional process Architecture and Elevated columns did not match the own native process");
     if (platform_columns) smokeLog("Native optional process architecture and elevation verified with the actual process\r\n");
@@ -4209,6 +4298,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         gpu_info_ready => finishGpuInfo(),
         startup_scan_ready => finishStartupScan(),
         service_control_ready => finishServiceControl(),
+        process_inspection_ready => finishProcessInspection(),
         ready => {
             if (!app.completed.swap(false, .acquire)) return 0;
             const gpu_info_complete = app.gpu_info_work and app.gpu_info_busy;
@@ -4290,6 +4380,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         c.WM_DESTROY => {
             if (app.startup_scan) |scan| scan.cancel();
             if (app.service_control) |job| job.cancel();
+            if (app.process_inspection) |job| job.cancel();
             clearAccessibleControls();
             c.PostQuitMessage(0);
         },
@@ -4435,6 +4526,10 @@ fn run() !void {
     const thread = try std.Thread.spawn(.{}, worker, .{});
     defer {
         app.stopping.store(true, .release);
+        if (app.process_inspection) |job| {
+            job.deinit();
+            alloc.destroy(job);
+        }
         if (app.service_control) |job| {
             job.deinit();
             alloc.destroy(job);
