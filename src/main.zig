@@ -5,6 +5,7 @@ const w = win.wide;
 const sampler = @import("sample.zig");
 const model = @import("model.zig");
 const view = @import("view.zig");
+const menus = @import("window_menu.zig");
 const view_layout = @import("view_layout.zig");
 const series = @import("history.zig");
 const memory_stats = @import("memory_stats.zig");
@@ -70,47 +71,35 @@ const gpu_memory_list_id = 132;
 const app_group_id = 133;
 const startup_filter_id = 134;
 const startup_settings_id = 135;
-const sample_timer = 1;
-const topmost_id = 220;
-const column_command = 230;
-const Refresh = enum(u16) {
-    high = 200,
-    normal = 201,
-    low = 202,
-    paused = 203,
-
-    fn period(self: Refresh) ?u32 {
-        return switch (self) {
-            .high => 500,
-            .normal => 1000,
-            .low => 4000,
-            .paused => null,
-        };
-    }
-
-    fn caption(self: Refresh) [:0]const u16 {
-        return switch (self) {
-            .high => w("&High (0.5 s)"),
-            .normal => w("&Normal (1 s)"),
-            .low => w("&Low (4 s)"),
-            .paused => w("&Pause automatic refresh"),
-        };
-    }
-};
+const Refresh = menus.Refresh;
+const sample_timer = menus.sample_timer;
+const topmost_id = menus.topmost_id;
+const column_command = menus.column_command;
 const cores_id = 126;
 const cores_list_id = 127;
 const ServiceTarget = struct { id: model.Identity, before_revision: u64 };
 const Page = enum { processes, performance, devices, users, startup, services, applications, endpoints, file_usage, cores, gpu_engines };
 const graph_class = w("ZigtaskPerformance");
+const view_prefs = @import("view_prefs.zig");
+const PrefsStore = @import("view_prefs_store.zig").Store;
 const process_column_count = @typeInfo(view.Column).@"enum".field_names.len;
+comptime {
+    if (process_column_count != 6) @compileError("Update view preferences column mapping");
+}
 const process_widths = [process_column_count]i32{ 220, 78, 82, 145, 84, 155 };
 
 const App = struct {
     window: c.HWND = null,
-    refresh_menu: c.HMENU = null,
-    view_menu: c.HMENU = null,
+    window_menus: menus.Handles = .{},
     process_column_widths: [process_column_count]i32 = process_widths,
     refresh_mode: Refresh = .normal,
+    pause_minimized: bool = false,
+    last_running_speed: view_prefs.Speed = .normal,
+    remember_view: bool = false,
+    prefs_store: ?PrefsStore = null,
+    minimized: bool = false,
+    timer_ready: bool = false,
+    timer_period: ?u32 = null,
     list: c.HWND = null,
     edit: c.HWND = null,
     label: c.HWND = null,
@@ -473,37 +462,6 @@ fn fonts() void {
     app.font = replacement;
 }
 
-fn windowMenu() !void {
-    const bar = c.CreateMenu() orelse return error.RefreshMenu;
-    errdefer _ = c.DestroyMenu(bar);
-    const popup = c.CreatePopupMenu() orelse return error.RefreshMenu;
-    if (c.AppendMenuW(bar, c.MF_POPUP, @intFromPtr(popup), w("&Refresh")) == 0) {
-        _ = c.DestroyMenu(popup);
-        return error.RefreshMenu;
-    }
-    const first = @backingInt(Refresh.high);
-    const last = @backingInt(Refresh.paused);
-    for (first..last + 1) |id| {
-        const mode: Refresh = @fromBackingInt(@intCast(id));
-        if (c.AppendMenuW(popup, c.MF_STRING, id, mode.caption()) == 0) return error.RefreshMenu;
-    }
-    const display = c.CreatePopupMenu() orelse return error.ViewMenu;
-    if (c.AppendMenuW(bar, c.MF_POPUP, @intFromPtr(display), w("&View")) == 0) {
-        _ = c.DestroyMenu(display);
-        return error.ViewMenu;
-    }
-    if (c.AppendMenuW(display, c.MF_STRING, topmost_id, w("Always on &top")) == 0 or
-        c.AppendMenuW(display, c.MF_SEPARATOR, 0, null) == 0) return error.ViewMenu;
-    inline for (.{ "CPU column", "Working set column", "Threads column", "Private commit column" }, 2..) |title, index| {
-        if (c.AppendMenuW(display, c.MF_STRING | c.MF_CHECKED, column_command + index, w(title)) == 0)
-            return error.ViewMenu;
-    }
-    if (c.SetMenu(app.window, bar) == 0) return error.RefreshMenu;
-    // The attached bar owns both popups; Windows destroys them with the window.
-    app.refresh_menu = popup;
-    app.view_menu = display;
-}
-
 fn isTopmost() bool {
     return c.GetWindowLongPtrW(app.window, c.GWL_EXSTYLE) & c.WS_EX_TOPMOST != 0;
 }
@@ -513,9 +471,11 @@ fn columnWidth(index: usize) i32 {
 }
 
 fn updateDisplayMenu() void {
-    _ = c.CheckMenuItem(app.view_menu, topmost_id, if (isTopmost()) c.MF_CHECKED else c.MF_UNCHECKED);
+    _ = c.CheckMenuItem(app.window_menus.view, topmost_id, if (isTopmost()) c.MF_CHECKED else c.MF_UNCHECKED);
+    _ = c.CheckMenuItem(app.window_menus.view, menus.pause_minimized_id, if (app.pause_minimized) c.MF_CHECKED else c.MF_UNCHECKED);
+    _ = c.CheckMenuItem(app.window_menus.view, menus.remember_view_id, if (app.remember_view) c.MF_CHECKED else c.MF_UNCHECKED);
     for (2..process_column_count) |i|
-        _ = c.CheckMenuItem(app.view_menu, @intCast(column_command + i), if (columnWidth(i) > 0) c.MF_CHECKED else c.MF_UNCHECKED);
+        _ = c.CheckMenuItem(app.window_menus.view, @intCast(column_command + i), if (columnWidth(i) > 0) c.MF_CHECKED else c.MF_UNCHECKED);
 }
 
 fn toggleAlwaysOnTop() void {
@@ -538,16 +498,93 @@ fn toggleProcessColumn(index: usize) void {
     updateDisplayMenu();
 }
 
-fn setRefresh(mode: Refresh) bool {
-    if (mode.period()) |interval| {
-        if (c.SetTimer(app.window, sample_timer, interval, null) == 0) return false;
-    } else if (app.refresh_mode != .paused and c.KillTimer(app.window, sample_timer) == 0) {
-        return false;
+fn viewPreferences() view_prefs.Preferences {
+    var hidden: u4 = 0;
+    for (2..process_column_count) |i| {
+        if (columnWidth(i) == 0) hidden |= @as(u4, 1) << @as(u2, @intCast(i - 2));
     }
+    return .{
+        .topmost = isTopmost(),
+        .pause_minimized = app.pause_minimized,
+        .hidden_columns = hidden,
+        .speed = app.last_running_speed,
+    };
+}
+
+fn restoreView(prefs: view_prefs.Preferences) Refresh {
+    _ = c.zt_set_topmost(app.window, @intFromBool(prefs.topmost));
+    app.pause_minimized = prefs.pause_minimized;
+    for (2..process_column_count) |i| {
+        const bit = @as(u4, 1) << @as(u2, @intCast(i - 2));
+        const width = if (prefs.hidden_columns & bit != 0) 0 else px(app.process_column_widths[i]);
+        _ = c.SendMessageW(app.list, c.LVM_SETCOLUMNWIDTH, i, width);
+    }
+    return switch (prefs.speed) {
+        .high => .high,
+        .normal => .normal,
+        .low => .low,
+    };
+}
+
+fn toggleRememberView() void {
+    const store = app.prefs_store orelse return;
+    const enable = !app.remember_view;
+    const ok = if (enable) store.save(viewPreferences()) else store.remove();
+    if (!ok) {
+        _ = c.SetWindowTextW(app.summary, w("Could not change the saved view settings."));
+        return;
+    }
+    app.remember_view = enable;
+    updateDisplayMenu();
+}
+
+fn saveViewIfRequested() void {
+    const store = app.prefs_store orelse return;
+    if (app.remember_view and !store.save(viewPreferences()))
+        _ = c.SetWindowTextW(app.summary, w("Could not save view settings."));
+}
+
+fn applyTimer(mode: Refresh, pause_minimized: bool) bool {
+    const desired = menus.effectivePeriod(mode, pause_minimized, app.minimized);
+    if (app.timer_period == desired) return true;
+    if (desired) |interval| {
+        if (c.SetTimer(app.window, sample_timer, interval, null) == 0) return false;
+    } else if (c.KillTimer(app.window, sample_timer) == 0) return false;
+    app.timer_period = desired;
+    return true;
+}
+
+fn setRefresh(mode: Refresh) bool {
+    if (!applyTimer(mode, app.pause_minimized)) return false;
     app.refresh_mode = mode;
-    _ = c.CheckMenuRadioItem(app.refresh_menu, @backingInt(Refresh.high), @backingInt(Refresh.paused), @backingInt(mode), c.MF_BYCOMMAND);
+    app.last_running_speed = switch (mode) {
+        .high => .high,
+        .normal => .normal,
+        .low => .low,
+        .paused => app.last_running_speed,
+    };
+    _ = c.CheckMenuRadioItem(app.window_menus.refresh, @backingInt(Refresh.high), @backingInt(Refresh.paused), @backingInt(mode), c.MF_BYCOMMAND);
     updateSummary();
     return true;
+}
+
+fn togglePauseMinimized() void {
+    const enabled = !app.pause_minimized;
+    if (!applyTimer(app.refresh_mode, enabled)) return;
+    app.pause_minimized = enabled;
+    updateDisplayMenu();
+}
+
+fn sizeChanged(minimized: bool) void {
+    const was_minimized = app.minimized;
+    app.minimized = minimized;
+    if (!minimized) layout();
+    if (was_minimized == minimized or !app.timer_ready) return;
+    if (!applyTimer(app.refresh_mode, app.pause_minimized)) {
+        _ = c.SetWindowTextW(app.summary, w("Could not update the refresh timer."));
+        return;
+    }
+    if (was_minimized and app.pause_minimized and app.timer_period != null) request();
 }
 
 fn controls() !void {
@@ -1432,7 +1469,7 @@ fn showProcessDetails(row: *const sampler.Row) void {
     const elevated = if (live) |d| d.elevated else null;
     const architecture = if (live) |d| d.architecture else null;
     const stats = win.decimal(
-        "Architecture  {s}{s}\r\nElevated  {s}\r\nHandles  {s}\r\nPriority class  {s}\r\nProcess I/O read  {s} bytes\r\nProcess I/O write  {s} bytes\r\n\r\nImage path\r\n",
+        "Architecture  {s}{s}\r\nElevated  {s}\r\nHandles  {s}\r\nPriority class  {s}\r\nProcess I/O read  {s} bytes\r\nProcess I/O write  {s} bytes\r\n",
         .{
             architectureName(architecture),                                    if (architecture != null and architecture.?.translated) " (WOW64)" else "",
             if (elevated) |v| (if (v) "Yes" else "No") else "--",              unitCount(if (handles) |v| @as(u64, v) else null, &handles_buf),
@@ -1441,9 +1478,40 @@ fn showProcessDetails(row: *const sampler.Row) void {
         },
         &metric,
     );
-    const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, image }, 0) catch return;
+    var runtime_buf: [224]u16 = undefined;
+    const runtime = if (live) |d| processRuntimeText(d, &runtime_buf) else w("");
+    const text = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields, stats, runtime, w("\r\nImage path\r\n"), image }, 0) catch return;
     defer alloc.free(text);
     _ = c.MessageBoxW(app.window, text.ptr, w("Process details"), c.MB_OK | c.MB_ICONINFORMATION);
+}
+
+fn processRuntimeText(details: sampler.Details, out: []u16) []const u16 {
+    var date_buf: [32]u8 = undefined;
+    var affinity_buf: [16]u8 = undefined;
+    const started = if (details.started_utc) |date|
+        std.fmt.bufPrint(&date_buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
+            date.wYear, date.wMonth, date.wDay, date.wHour, date.wMinute, date.wSecond,
+        }) catch "--"
+    else
+        "--";
+    const affinity = if (details.affinity) |mask|
+        std.fmt.bufPrint(&affinity_buf, "{d} / {d}", .{ mask.allowed, mask.active }) catch "--"
+    else
+        "--";
+    const ticks_per_second = 10_000_000;
+    const ticks_per_ms = ticks_per_second / 1_000;
+    return win.decimal(
+        "Started (UTC)  {s}\r\nCPU time (user)  {d}.{d:0>3} s\r\nCPU time (kernel)  {d}.{d:0>3} s\r\nAllowed logical CPUs (single group)  {s}\r\n",
+        .{
+            started,
+            details.user_ticks / ticks_per_second,
+            details.user_ticks % ticks_per_second / ticks_per_ms,
+            details.kernel_ticks / ticks_per_second,
+            details.kernel_ticks % ticks_per_second / ticks_per_ms,
+            affinity,
+        },
+        out,
+    );
 }
 
 fn architectureName(architecture: ?sampler.Architecture) []const u8 {
@@ -1465,22 +1533,7 @@ fn revealProcessImage(id: model.Identity) void {
     _ = c.MessageBoxW(app.window, w("Could not reveal a verified local image for that process."), w("Open file location"), c.MB_OK);
 }
 
-const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal };
-
-fn createProcessMenu(has_identity: bool) ?c.HMENU {
-    const menu = c.CreatePopupMenu() orelse return null;
-    const detail_flags: c.UINT = if (has_identity) c.MF_STRING else c.MF_STRING | c.MF_GRAYED;
-    if (c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.details), w("&Details")) == 0 or
-        c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_pid), w("Copy &PID")) == 0 or
-        c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_name), w("Copy &name")) == 0 or
-        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.services), w("Go to &services")) == 0 or
-        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.reveal), w("Open file &location")) == 0)
-    {
-        _ = c.DestroyMenu(menu);
-        return null;
-    }
-    return menu;
-}
+const ProcessCommand = menus.ProcessCommand;
 
 fn copyProcessText(text: []const u16) bool {
     const data = c.GlobalAlloc(c.GMEM_MOVEABLE, (text.len + 1) * @sizeOf(u16)) orelse return false;
@@ -1537,7 +1590,7 @@ fn contextProcess(lp: c.LPARAM) void {
         _ = c.SendMessageW(app.list, c.LVM_SETITEMSTATE, @intCast(index), @intCast(@intFromPtr(&state)));
     }
 
-    const menu = createProcessMenu(id.born != 0) orelse return;
+    const menu = menus.createProcessMenu(id.born != 0) orelse return;
     defer _ = c.DestroyMenu(menu);
     const selected_command = c.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_NONOTIFY, anchor.x, anchor.y, 0, app.window, null);
     // Windows pumps messages while the popup is open: do not keep a row pointer.
@@ -1889,6 +1942,53 @@ fn smokePage(id: usize, control: c.HWND) void {
     _ = c.SendMessageW(app.window, c.WM_COMMAND, id | (c.BN_CLICKED << 16), @bitCast(@intFromPtr(control)));
 }
 
+fn smokeSavedViewIn(key: c.HKEY) bool {
+    const original = viewPreferences();
+    const store = PrefsStore{ .root = key, .subkey = null };
+    const cpu = @backingInt(view.Column.cpu);
+    app.prefs_store = store;
+    defer {
+        app.prefs_store = null;
+        app.remember_view = false;
+        _ = setRefresh(restoreView(original));
+        updateDisplayMenu();
+    }
+    if (store.load() != null or app.remember_view) return false;
+    smokePage(menus.remember_view_id, null);
+    if (!app.remember_view or store.load() == null) return false;
+    smokePage(topmost_id, null);
+    smokePage(menus.pause_minimized_id, null);
+    smokePage(column_command + cpu, null);
+    smokePage(@backingInt(Refresh.low), null);
+    smokePage(@backingInt(Refresh.paused), null);
+    const saved = store.load() orelse return false;
+    if (!saved.topmost or !saved.pause_minimized or saved.hidden_columns != 1 or saved.speed != .low) return false;
+    _ = setRefresh(restoreView(original));
+    if (!setRefresh(restoreView(saved)) or app.timer_period != 4000 or !isTopmost() or
+        columnWidth(cpu) != 0 or !app.pause_minimized) return false;
+    smokePage(menus.remember_view_id, null);
+    return !app.remember_view and store.load() == null and isTopmost() and columnWidth(cpu) == 0;
+}
+
+fn smokeSavedView() bool {
+    var guid: c.GUID = undefined;
+    var guid_text: [39]u16 = undefined;
+    if (c.CoCreateGuid(&guid) != c.S_OK or c.StringFromGUID2(&guid, &guid_text, guid_text.len) != guid_text.len)
+        return false;
+    const prefix = w("Software\\Zigtask-Smoke-");
+    var path: [prefix.len + guid_text.len]u16 = undefined;
+    @memcpy(path[0..prefix.len], prefix);
+    @memcpy(path[prefix.len..], &guid_text);
+    const root = c.zt_current_user_key();
+    var key: c.HKEY = null;
+    var disposition: c.DWORD = 0;
+    if (c.RegCreateKeyExW(root, &path, 0, null, c.REG_OPTION_VOLATILE, c.KEY_QUERY_VALUE | c.KEY_SET_VALUE, null, &key, &disposition) != c.ERROR_SUCCESS) return false;
+    const verified = disposition == c.REG_CREATED_NEW_KEY and smokeSavedViewIn(key);
+    _ = c.RegCloseKey(key);
+    if (disposition != c.REG_CREATED_NEW_KEY) return false;
+    return c.RegDeleteKeyW(root, &path) == c.ERROR_SUCCESS and verified;
+}
+
 fn smokeCheck() void {
     const row = snapshot().lookup(c.GetCurrentProcessId());
     const metrics = if (row) |self| self.counters.id.born != 0 and self.cpu != null and self.memory != null else false;
@@ -1924,16 +2024,30 @@ fn smokeCheck() void {
     smokeExpect(app.refresh_mode == .paused, "automatic refresh did not pause");
     _ = c.SendMessageW(app.window, c.WM_TIMER, sample_timer, 0);
     smokeExpect(!app.busy, "queued timer sampled while paused");
-    const paused_state = c.GetMenuState(app.refresh_menu, @backingInt(Refresh.paused), c.MF_BYCOMMAND);
+    const paused_state = c.GetMenuState(app.window_menus.refresh, @backingInt(Refresh.paused), c.MF_BYCOMMAND);
     smokeExpect(paused_state != std.math.maxInt(c.UINT) and paused_state & c.MF_CHECKED != 0, "paused refresh was not checked in the menu");
     smokePage(@backingInt(Refresh.high), null);
     smokeExpect(app.refresh_mode == .high, "high update rate did not resume");
     smokePage(@backingInt(Refresh.normal), null);
     smokeExpect(app.refresh_mode == .normal, "normal update rate not restored");
+    smokePage(menus.pause_minimized_id, null);
+    _ = c.ShowWindow(app.window, c.SW_MINIMIZE);
+    smokeExpect(app.minimized and app.pause_minimized and app.timer_period == null, "minimized refresh was not suspended");
+    const busy_before = app.busy;
+    _ = c.SendMessageW(app.window, c.WM_TIMER, sample_timer, 0);
+    smokeExpect(app.busy == busy_before, "queued timer escaped suspension while minimized");
+    _ = c.ShowWindow(app.window, c.SW_RESTORE);
+    smokeExpect(!app.minimized and app.refresh_mode == .normal and app.timer_period == 1000, "restore did not resume chosen refresh rate");
+    smokePage(menus.pause_minimized_id, null);
+    smokeExpect(!app.pause_minimized, "minimize suspension toggle did not reset");
+    if (app.passed) smokeLog("Native minimized-window sampling pause and resume verified\r\n");
+    const saved_view = smokeSavedView();
+    smokeExpect(saved_view, "opt-in saved view settings did not round trip in an isolated volatile registry key");
+    if (saved_view) smokeLog("Native opt-in view preferences saved, restored and removed in a volatile test key\r\n");
     if (app.passed) smokeLog("Native refresh controls and paused timer suppression checked\r\n");
     smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
     smokeExpect(metrics, "current process identity, CPU or working set missing");
-    if (createProcessMenu(false)) |menu| {
+    if (menus.createProcessMenu(false)) |menu| {
         defer _ = c.DestroyMenu(menu);
         const unavailable = c.GetMenuState(menu, @backingInt(ProcessCommand.details), c.MF_BYCOMMAND);
         const unavailable_services = c.GetMenuState(menu, @backingInt(ProcessCommand.services), c.MF_BYCOMMAND);
@@ -1965,6 +2079,24 @@ fn smokeCheck() void {
             const verified = details.elevated != null and details.architecture != null and details.architecture.?.machine == expected;
             smokeExpect(verified, "own process architecture or token elevation missing");
             if (verified) smokeLog("Verified read-only process architecture and token elevation on self\r\n");
+            const timing_ok = if (details.started_utc) |date| blk: {
+                var round_trip: c.FILETIME = undefined;
+                if (c.SystemTimeToFileTime(&date, &round_trip) == 0) break :blk false;
+                const milliseconds = win.ticks(round_trip) / 10_000;
+                break :blk milliseconds == self.counters.id.born / 10_000 and
+                    details.user_ticks + details.kernel_ticks >= self.counters.work;
+            } else false;
+            const affinity_ok = if (sampler.hasSingleProcessorGroup())
+                if (details.affinity) |mask| mask.allowed > 0 and mask.allowed <= mask.active else false
+            else
+                details.affinity == null;
+            var runtime_buf: [224]u16 = undefined;
+            const text = processRuntimeText(details, &runtime_buf);
+            const display_ok = std.mem.indexOf(u16, text, w("Started (UTC)")) != null and
+                std.mem.indexOf(u16, text, w("CPU time (kernel)")) != null and
+                std.mem.indexOf(u16, text, w("Allowed logical CPUs")) != null;
+            smokeExpect(timing_ok and affinity_ok and display_ok, "own process runtime detail or processor-group handling missing");
+            if (timing_ok and affinity_ok and display_ok) smokeLog("Native process start, split CPU time and single-group affinity handling verified\r\n");
         }
         smokeExpect(if (detail) |d| d.image != null and d.handles != null and d.io != null and d.priority_class != null else false, "current process restricted details missing");
         smokeExpect(privateCommit(self) != null, "current process private commit missing");
@@ -2305,7 +2437,7 @@ fn notify(lp: c.LPARAM) void {
 
 fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.LRESULT {
     switch (msg) {
-        c.WM_SIZE => layout(),
+        c.WM_SIZE => sizeChanged(wp == c.SIZE_MINIMIZED),
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
@@ -2321,26 +2453,31 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             layout();
         },
         c.WM_INITMENUPOPUP => {
-            if (wp != @intFromPtr(app.view_menu)) return c.DefWindowProcW(h, msg, wp, lp);
+            if (wp != @intFromPtr(app.window_menus.view)) return c.DefWindowProcW(h, msg, wp, lp);
             updateDisplayMenu();
         },
-        c.WM_TIMER => if (wp == sample_timer and app.refresh_mode != .paused) request(),
+        c.WM_TIMER => if (wp == sample_timer and app.timer_period != null and
+            menus.effectivePeriod(app.refresh_mode, app.pause_minimized, app.minimized) != null) request(),
         c.WM_COMMAND => {
             const id = wp & 0xffff;
             if (lp == 0 and wp >> 16 == 0) {
-                if (id == topmost_id) {
-                    toggleAlwaysOnTop();
+                if (menus.command(id)) |action| {
+                    switch (action) {
+                        .topmost => toggleAlwaysOnTop(),
+                        .pause_minimized => togglePauseMinimized(),
+                        .column => |index| toggleProcessColumn(index),
+                        .remember_view => {
+                            toggleRememberView();
+                            return 0;
+                        },
+                        .refresh => |mode| if (!setRefresh(mode)) {
+                            _ = c.SetWindowTextW(app.summary, w("Could not change the automatic refresh rate."));
+                            return 0;
+                        } else if (mode == .paused) return 0,
+                    }
+                    saveViewIfRequested();
                     return 0;
                 }
-                if (id >= column_command + 2 and id < column_command + process_column_count) {
-                    toggleProcessColumn(id - column_command);
-                    return 0;
-                }
-            }
-            if (lp == 0 and wp >> 16 == 0 and id >= @backingInt(Refresh.high) and id <= @backingInt(Refresh.paused)) {
-                const mode: Refresh = @fromBackingInt(@intCast(id));
-                if (!setRefresh(mode)) _ = c.SetWindowTextW(app.summary, w("Could not change the automatic refresh rate."));
-                return 0;
             }
             if (id == search_id and wp >> 16 == c.EN_CHANGE and app.list != null) refreshView();
             if (id == detail_id and wp >> 16 == c.BN_CLICKED) showDetails();
@@ -2550,7 +2687,7 @@ fn run() !void {
         _ = c.DestroyWindow(app.window);
     };
     app.dpi = c.GetDpiForWindow(app.window);
-    try windowMenu();
+    app.window_menus = try menus.attach(app.window);
     try controls();
     defer if (app.font != null) {
         _ = c.DeleteObject(app.font);
@@ -2566,7 +2703,16 @@ fn run() !void {
         _ = c.SetEvent(app.wake);
         thread.join();
     }
-    if (!setRefresh(.normal)) return error.TimerFailed;
+    app.timer_ready = true;
+    // Smoke never reads or changes the account's actual saved choices.
+    app.prefs_store = if (app.smoke) null else PrefsStore.user();
+    const start_mode = if (app.prefs_store) |store| blk: {
+        const saved = store.load() orelse break :blk .normal;
+        app.remember_view = true;
+        break :blk restoreView(saved);
+    } else .normal;
+    if (!setRefresh(start_mode)) return error.TimerFailed;
+    updateDisplayMenu();
     _ = c.ShowWindow(app.window, c.SW_SHOW);
     _ = c.UpdateWindow(app.window);
     if (app.smoke) smokeLog("Window opened; waiting for live samples\r\n");
