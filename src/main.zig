@@ -7,6 +7,7 @@ const model = @import("model.zig");
 const view = @import("view.zig");
 const menus = @import("window_menu.zig");
 const view_layout = @import("view_layout.zig");
+const inventory_text = @import("inventory_text.zig");
 const series = @import("history.zig");
 const memory_stats = @import("memory_stats.zig");
 const launch = @import("launch.zig");
@@ -1099,28 +1100,6 @@ fn containsOrdinal(text: []const u16, query: []const u16) bool {
     return text.len > 0 and c.FindStringOrdinal(c.FIND_FROMSTART, text.ptr, @intCast(text.len), query.ptr, @intCast(query.len), 1) >= 0;
 }
 
-const ServiceRelationBuffer = [service_model.Relations.display_capacity]u16;
-
-fn relatedServices(relations: ?*const service_model.Relations, out: *ServiceRelationBuffer) []const u16 {
-    const names = relations orelse return w("Unavailable");
-    if (names.items().len == 0) return w("None");
-    var end: usize = 0;
-    for (names.items(), 0..) |*item, i| {
-        if (i != 0) {
-            @memcpy(out[end..][0..2], w(", "));
-            end += 2;
-        }
-        const text = item.get();
-        @memcpy(out[end..][0..text.len], text);
-        end += text.len;
-    }
-    if (names.omitted) {
-        @memcpy(out[end..][0..2], w(" …"));
-        end += 2;
-    }
-    return out[0..end];
-}
-
 fn showServiceDetails() void {
     const entry = selectedService() orelse return;
     if (!entry.key_complete) return;
@@ -1128,55 +1107,9 @@ fn showServiceDetails() void {
         _ = c.MessageBoxW(app.window, w("Service configuration is unavailable to this account."), w("Service details"), c.MB_OK);
         return;
     };
-    const mode = switch (info.mode) {
-        .boot => w("Boot"),
-        .system => w("System"),
-        .automatic => w("Automatic"),
-        .delayed => w("Automatic (delayed)"),
-        .manual => w("Manual"),
-        .disabled => w("Disabled"),
-        .unknown => w("--"),
-    };
-    var requirements: ServiceRelationBuffer = undefined;
-    var dependents: ServiceRelationBuffer = undefined;
-    const dialog = std.mem.concatWithSentinel(alloc, u16, &.{
-        entry.display.get(),
-        w("\r\nService: "),
-        entry.key.get(),
-        w("\r\nStart type: "),
-        mode,
-        w("\r\nLog on as: "),
-        info.account.get(),
-        w("\r\n\r\nRequires (services or +groups)\r\n"),
-        relatedServices(if (info.requires) |*v| v else null, &requirements),
-        w("\r\n\r\nDepended on by\r\n"),
-        relatedServices(if (info.depended_on_by) |*v| v else null, &dependents),
-        w("\r\n\r\nConfigured command\r\n"),
-        info.image.get(),
-        w("\r\n\r\nDescription\r\n"),
-        info.description.get(),
-    }, 0) catch return;
+    const dialog = inventory_text.serviceDetails(alloc, entry, &info) catch return;
     defer alloc.free(dialog);
     _ = c.MessageBoxW(app.window, dialog.ptr, w("Service details (read-only)"), c.MB_OK | c.MB_ICONINFORMATION);
-}
-
-fn serviceCell(row: *const service_model.Row, column: i32, buf: []u16) []const u16 {
-    return switch (column) {
-        0 => row.key.get(),
-        1 => row.display.get(),
-        2 => switch (row.state) {
-            .stopped => w("Stopped"),
-            .start_pending => w("Starting"),
-            .stop_pending => w("Stopping"),
-            .running => w("Running"),
-            .continue_pending => w("Resuming"),
-            .pause_pending => w("Pausing"),
-            .paused => w("Paused"),
-            .unknown => w("--"),
-        },
-        3 => if (row.pid) |pid| win.decimal("{d}", .{pid}, buf) else w("--"),
-        else => w(""),
-    };
 }
 
 fn requestStartup() void {
@@ -1192,7 +1125,7 @@ fn updateStartup() void {
     for (table.items(), 0..) |*entry, i| {
         const filter = filter_buf[0..n];
         if (n != 0 and !containsOrdinal(entry.name.get(), filter) and
-            !containsOrdinal(entry.target.get(), filter) and !containsOrdinal(startupSourceName(entry.source), filter)) continue;
+            !containsOrdinal(entry.target.get(), filter) and !containsOrdinal(inventory_text.startupSourceName(entry.source), filter)) continue;
         app.startup_index[app.startup_visible] = @intCast(i);
         app.startup_visible += 1;
     }
@@ -1202,28 +1135,6 @@ fn updateStartup() void {
         app.startup_visible, table.count, if (table.truncated) "+" else "", table.unavailable, table.queried,
     }, &words);
     _ = c.SetWindowTextW(app.startup_summary, message);
-}
-
-fn startupSourceName(source: startup_model.Source) [:0]const u16 {
-    return switch (source) {
-        .current_user_run => w("Current user Run"),
-        .machine_run => w("All users Run (64-bit)"),
-        .machine_run_32 => w("All users Run (32-bit)"),
-        .current_user_folder => w("Current user folder"),
-        .shared_folder => w("All users folder"),
-        .current_user_once => w("Current user RunOnce"),
-        .machine_once => w("All users RunOnce (64-bit)"),
-        .machine_once_32 => w("All users RunOnce (32-bit)"),
-    };
-}
-
-fn startupCell(row: *const startup_model.Row, column: i32) []const u16 {
-    return switch (column) {
-        0 => row.name.get(),
-        1 => startupSourceName(row.source),
-        2 => if (row.target.get().len == 0) w("--") else row.target.get(),
-        else => w(""),
-    };
 }
 
 fn updateUsers() void {
@@ -1238,43 +1149,6 @@ fn updateUsers() void {
             w("Sampled processes only. * Partial metric. Working sets can include shared pages."),
     };
     _ = c.SetWindowTextW(app.users_summary, text);
-}
-
-fn sessionMemory(value: session_model.Resources.Subtotal, sampled: usize, out: []u16) []const u16 {
-    if (value.contributors == 0) return w("--");
-    return win.decimal("{d}.{d}{s}", .{
-        value.value / 1048576,
-        (value.value % 1048576) * 10 / 1048576,
-        if (value.partial(sampled)) "*" else "",
-    }, out);
-}
-
-fn userCell(row: *const session_model.Row, column: i32, text: []u16) []const u16 {
-    return switch (column) {
-        0 => if (row.user.get().len > 0) row.user.get() else w("--"),
-        1 => if (row.domain.get().len > 0) row.domain.get() else w("--"),
-        2 => if (row.station.get().len > 0) row.station.get() else w("--"),
-        3 => switch (row.state) {
-            .active => w("Active"),
-            .connected => w("Connected"),
-            .connecting => w("Connecting"),
-            .shadow => w("Shadow"),
-            .disconnected => w("Disconnected"),
-            .idle => w("Idle"),
-            .unknown => w("--"),
-        },
-        4 => win.decimal("{d}", .{row.id}, text),
-        5 => win.decimal("{d}", .{row.resources.count}, text),
-        6 => blk: {
-            const total = row.resources.cpu;
-            if (total.contributors == 0) break :blk w("--");
-            const cpu = model.percent(total.value, snapshot().capacity orelse break :blk w("--")) orelse break :blk w("--");
-            break :blk win.decimal("{d}.{d}{s}", .{ cpu / 10, cpu % 10, if (total.partial(row.resources.count)) "*" else "" }, text);
-        },
-        7 => sessionMemory(row.resources.working_set, row.resources.count, text),
-        8 => sessionMemory(row.resources.private_commit, row.resources.count, text),
-        else => w(""),
-    };
 }
 
 fn deviceCell(row: *const devices.Row, column: i32, text: []u16) []const u16 {
@@ -2224,9 +2098,9 @@ fn smokeCheck() void {
     smokeExpect(user_rows.state != .not_requested, "local session query was never attempted");
     smokeExpect(c.SendMessageW(app.users_list, c.LVM_GETITEMCOUNT, 0, 0) == user_rows.count, "users list count");
     var session_text: [40]u16 = undefined;
-    const missing = std.mem.eql(u16, sessionMemory(.{}, 2, &session_text), w("--"));
-    const partial_zero = std.mem.eql(u16, sessionMemory(.{ .contributors = 1 }, 2, &session_text), w("0.0*"));
-    const full_zero = std.mem.eql(u16, sessionMemory(.{ .contributors = 2 }, 2, &session_text), w("0.0"));
+    const missing = std.mem.eql(u16, inventory_text.sessionMemory(.{}, 2, &session_text), w("--"));
+    const partial_zero = std.mem.eql(u16, inventory_text.sessionMemory(.{ .contributors = 1 }, 2, &session_text), w("0.0*"));
+    const full_zero = std.mem.eql(u16, inventory_text.sessionMemory(.{ .contributors = 2 }, 2, &session_text), w("0.0"));
     smokeExpect(missing and partial_zero and full_zero, "session metrics did not distinguish missing, partial zero, and measured zero");
     const private_col = 8;
     const original_width = c.SendMessageW(app.users_list, c.LVM_GETCOLUMNWIDTH, private_col, 0);
@@ -2325,10 +2199,10 @@ fn smokeCheck() void {
                 if (checked_requirements and checked_dependents and live_relation_seen) break;
             }
         }
-        var unknown_out: ServiceRelationBuffer = undefined;
-        const unknown_label = std.mem.eql(u16, relatedServices(null, &unknown_out), w("Unavailable"));
+        var unknown_out: inventory_text.ServiceRelationBuffer = undefined;
+        const unknown_label = std.mem.eql(u16, inventory_text.relatedServices(null, &unknown_out), w("Unavailable"));
         const empty = service_model.Relations{};
-        const empty_label = std.mem.eql(u16, relatedServices(&empty, &unknown_out), w("None"));
+        const empty_label = std.mem.eql(u16, inventory_text.relatedServices(&empty, &unknown_out), w("None"));
         smokeExpect(unknown_label and empty_label, "service dependency labels did not distinguish unavailable from empty");
         smokeExpect(checked_requirements and checked_dependents, "native forward or reverse service dependency query was unavailable for all probed services");
         if (checked_requirements and checked_dependents and live_relation_seen) {
@@ -2493,15 +2367,15 @@ fn notify(lp: c.LPARAM) void {
             } else if (service) blk: {
                 const entries = app.service_rows[app.front].items();
                 if (i >= app.service_visible) return;
-                break :blk serviceCell(&entries[app.service_index[i]], item.iSubItem, &buf);
+                break :blk inventory_text.serviceCell(&entries[app.service_index[i]], item.iSubItem, &buf);
             } else if (startup_entry) blk: {
                 const entries = app.startup_rows[app.front].items();
                 if (i >= app.startup_visible or app.startup_index[i] >= entries.len) return;
-                break :blk startupCell(&entries[app.startup_index[i]], item.iSubItem);
+                break :blk inventory_text.startupCell(&entries[app.startup_index[i]], item.iSubItem);
             } else if (users) blk: {
                 const user_rows = app.user_rows[app.front].slice();
                 if (i >= user_rows.len) return;
-                break :blk userCell(&user_rows[i], item.iSubItem, &buf);
+                break :blk inventory_text.userCell(&user_rows[i], item.iSubItem, snapshot().capacity, &buf);
             } else blk: {
                 if (i >= app.order.items.len) return;
                 const index = app.order.items[i];
