@@ -18,6 +18,7 @@ pub fn Tree(comptime capacity: usize) type {
         first: [capacity]u16 = undefined,
         next: [capacity]u16 = undefined,
         order: [capacity]Placement = undefined,
+        used: usize = 0,
 
         const Self = @This();
 
@@ -61,7 +62,12 @@ pub fn Tree(comptime capacity: usize) type {
                     current = self.next[current];
                 }
             }
-            return self.order[0..used];
+            self.used = used;
+            return self.layout();
+        }
+
+        pub fn layout(self: *const Self) []const Placement {
+            return self.order[0..self.used];
         }
 
         pub fn keepAncestors(self: *const Self, include: []bool) void {
@@ -118,4 +124,18 @@ test "a parent jump needs the sampled PID and distinct earlier creation" {
     try std.testing.expect(!matchesParent(child, .{ .pid = 20, .parent = 1, .born = 10 }));
     try std.testing.expect(!matchesParent(child, .{ .pid = 20, .parent = 1, .born = 0 }));
     try std.testing.expect(!matchesParent(child, .{ .pid = 22, .parent = 1, .born = 8 }));
+}
+
+test "rebuilt topology replaces the placement of a reused parent" {
+    var t: Tree(2) = .{};
+    var nodes = [_]Node{
+        .{ .pid = 21, .parent = 0, .born = 4 },
+        .{ .pid = 22, .parent = 21, .born = 6 },
+    };
+    const first = t.build(&nodes);
+    try std.testing.expectEqual(@as(u16, 1), first[1].depth);
+    try std.testing.expectEqual(first.ptr, t.layout().ptr);
+    nodes[0].born = 8;
+    _ = t.build(&nodes);
+    try std.testing.expectEqual(@as(u16, 0), t.layout()[1].depth);
 }

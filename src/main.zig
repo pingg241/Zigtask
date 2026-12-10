@@ -244,6 +244,7 @@ const App = struct {
     tree_enabled_rows: [sampler.limit]bool = undefined,
     tree_depth: [sampler.limit]u16 = undefined,
     tree: process_tree.Tree(sampler.limit) = .{},
+    tree_layout_valid: bool = false,
     end_task: c.HWND = null,
     priority: c.HWND = null,
     eco: c.HWND = null,
@@ -1963,15 +1964,21 @@ fn rebuild(keep: ?model.Identity) void {
     app.order.clearRetainingCapacity();
     // The row index buffer is reserved before the worker starts.
     if (treeEnabled() and !query.exact_pid) {
-        for (rows, 0..) |*row, i| {
-            app.tree_nodes[i] = .{ .pid = row.counters.id.pid, .parent = row.parent, .born = row.counters.id.born };
-            app.tree_enabled_rows[i] = matchesProcess(row, query);
+        const layout_rows = if (app.tree_layout_valid) app.tree.layout() else blk: {
+            for (rows, 0..) |*row, i| {
+                app.tree_nodes[i] = .{ .pid = row.counters.id.pid, .parent = row.parent, .born = row.counters.id.born };
+            }
+            const fresh = app.tree.build(app.tree_nodes[0..rows.len]);
+            app.tree_layout_valid = true;
+            break :blk fresh;
+        };
+        if (n > 0) {
+            for (rows, 0..) |*row, i| app.tree_enabled_rows[i] = matchesProcess(row, query);
+            app.tree.keepAncestors(app.tree_enabled_rows[0..rows.len]);
         }
-        const layout_rows = app.tree.build(app.tree_nodes[0..rows.len]);
-        if (n > 0) app.tree.keepAncestors(app.tree_enabled_rows[0..rows.len]);
         for (layout_rows) |place| {
             app.tree_depth[place.index] = place.depth;
-            if (app.tree_enabled_rows[place.index]) app.order.appendAssumeCapacity(place.index);
+            if (n == 0 or app.tree_enabled_rows[place.index]) app.order.appendAssumeCapacity(place.index);
         }
     } else if (query.exact_pid) {
         // The snapshot is already ordered by PID: exact search needs no scan or sort.
@@ -4004,6 +4011,47 @@ fn smokeFilterPaintTiming() void {
     smokeLog(rendered);
 }
 
+fn smokeTreeCacheTiming() void {
+    var frequency: c.LARGE_INTEGER = undefined;
+    if (!treeEnabled() or c.QueryPerformanceFrequency(&frequency) == 0 or frequency.QuadPart <= 0) return;
+    const rows = snapshot().rows.items.len;
+    var query: [40]u16 = undefined;
+    const exact = win.decimal("pid:{d}", .{c.GetCurrentProcessId()}, &query);
+    const budget = c.GetTickCount64() +| 4000;
+    const stable_snapshot = app.observations;
+    var cached: [12]u64 = undefined;
+    var forced: [12]u64 = undefined;
+    for (0..cached.len) |i| {
+        for (0..2) |half| {
+            if (c.GetTickCount64() >= budget or app.observations != stable_snapshot or
+                timeFilterPaint(exact, 1, frequency.QuadPart) == null)
+            {
+                _ = c.SetWindowTextW(app.edit, w(""));
+                smokeLog("Native tree layout A/B diagnostic did not finish; no timings reported\r\n");
+                return;
+            }
+            const uncached = (i + half) % 2 == 0;
+            if (uncached) app.tree_layout_valid = false;
+            const measured = timeFilterPaint(w(""), rows, frequency.QuadPart) orelse {
+                smokeLog("Native tree layout A/B diagnostic did not get a stable snapshot\r\n");
+                return;
+            };
+            if (app.observations != stable_snapshot or !app.tree_layout_valid) {
+                smokeLog("Native tree layout A/B snapshot changed; no timings reported\r\n");
+                return;
+            }
+            if (uncached) forced[i] = measured else cached[i] = measured;
+        }
+    }
+    const warm = ui_timing.summarize(&cached).?;
+    const cold = ui_timing.summarize(&forced).?;
+    var line: [245]u8 = undefined;
+    const log = std.mem.print(&line, "Native tree layout A/B diagnostic: rows={d}, pairs={d}, forced rebuild median/p95={d}/{d} us, cached median/p95={d}/{d} us; same loaded snapshot, includes synchronous redraw\r\n", .{
+        rows, cached.len, cold.median, cold.p95, warm.median, warm.p95,
+    }) catch return;
+    smokeLog(log);
+}
+
 fn smokeProcessPidQuery() void {
     const own_pid = c.GetCurrentProcessId();
     var pid_query: [24]u16 = undefined;
@@ -4629,6 +4677,7 @@ fn smokeCheck() void {
     smokeExpect(app.show_tree and app.order.items.len == snapshot().rows.items.len, "tree view lost unfiltered process rows");
     smokeProcessPidQuery();
     smokeFilterPaintTiming();
+    smokeTreeCacheTiming();
     _ = c.SendMessageW(app.tree_toggle, c.BM_SETCHECK, c.BST_UNCHECKED, 0);
     smokePage(tree_id, app.tree_toggle);
     smokeExpect(!app.show_tree, "process list did not leave tree mode");
@@ -4937,6 +4986,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 const keep_service = if (changed_services or scope != null) serviceSelectionKey() else null;
                 const keep_user = if (app.page == .users) userSelectionIdentity() else null;
                 app.front ^= 1;
+                app.tree_layout_valid = false;
                 const session_changed = observeSessionScope();
                 if (!session_changed and sameOrder(old, snapshot())) {
                     _ = c.InvalidateRect(app.list, null, 0);
