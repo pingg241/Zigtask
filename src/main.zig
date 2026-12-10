@@ -14,6 +14,8 @@ const devices = @import("devices.zig");
 const rates = @import("rates.zig");
 const session_model = @import("session_model.zig");
 const sessions = @import("sessions.zig");
+const startup_model = @import("startup_model.zig");
+const startup = @import("startup.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const list_id = 101;
@@ -25,7 +27,9 @@ const devices_id = 106;
 const device_list_id = 107;
 const users_id = 108;
 const users_list_id = 109;
-const Page = enum { processes, performance, devices, users };
+const startup_id = 110;
+const startup_list_id = 111;
+const Page = enum { processes, performance, devices, users, startup };
 const graph_class = w("ZigtaskPerformance");
 
 const App = struct {
@@ -43,6 +47,11 @@ const App = struct {
     users_tab: c.HWND = null,
     users_list: c.HWND = null,
     users_summary: c.HWND = null,
+    startup_tab: c.HWND = null,
+    startup_list: c.HWND = null,
+    startup_summary: c.HWND = null,
+    startup_requested: std.atomic.Value(bool) = .init(false),
+    startup_rows: [2]startup_model.Table = .{ .{}, .{} },
     wants_users: std.atomic.Value(bool) = .init(false),
     user_rows: [2]session_model.Table = .{ .{}, .{} },
     graph: c.HWND = null,
@@ -92,6 +101,17 @@ fn worker() void {
                 if (row.session) |id| users.addProcess(id, row.work_delta, row.memory);
             }
         } else users.* = .{};
+        const startup_list = &app.startup_rows[app.front ^ 1];
+        const previous_startup = &app.startup_rows[app.front];
+        if (app.startup_requested.swap(false, .acq_rel) or (app.smoke and previous_startup.queried == 0)) {
+            startup.collect(startup_list);
+        } else {
+            startup_list.count = previous_startup.count;
+            startup_list.queried = previous_startup.queried;
+            startup_list.unavailable = previous_startup.unavailable;
+            startup_list.truncated = previous_startup.truncated;
+            @memcpy(startup_list.rows[0..startup_list.count], previous_startup.items());
+        }
         app.completed.store(true, .release);
         if (c.PostMessageW(app.window, ready, @intFromBool(ok), 0) == 0) return;
     }
@@ -123,6 +143,7 @@ fn layout() void {
     _ = c.MoveWindow(app.performance_tab, px(116), px(42), px(110), px(29), 1);
     _ = c.MoveWindow(app.devices_tab, px(234), px(42), px(96), px(29), 1);
     _ = c.MoveWindow(app.users_tab, px(338), px(42), px(96), px(29), 1);
+    _ = c.MoveWindow(app.startup_tab, px(442), px(42), px(104), px(29), 1);
     _ = c.MoveWindow(app.label, gap, px(86), px(54), px(24), 1);
     _ = c.MoveWindow(app.edit, px(68), px(81), @max(1, width - px(188)), px(28), 1);
     _ = c.MoveWindow(app.detail, width - px(108), px(80), px(96), px(30), 1);
@@ -133,11 +154,13 @@ fn layout() void {
     _ = c.MoveWindow(app.device_list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
     _ = c.MoveWindow(app.users_summary, gap, px(84), @max(1, width - 2 * gap), px(28), 1);
     _ = c.MoveWindow(app.users_list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
+    _ = c.MoveWindow(app.startup_summary, gap, px(84), @max(1, width - 2 * gap), px(28), 1);
+    _ = c.MoveWindow(app.startup_list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
 }
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -148,6 +171,9 @@ fn controls() !void {
     app.performance_tab = try child(w("BUTTON"), w("Performance"), c.WS_TABSTOP, performance_id);
     app.devices_tab = try child(w("BUTTON"), w("Devices"), c.WS_TABSTOP, devices_id);
     app.users_tab = try child(w("BUTTON"), w("Users"), c.WS_TABSTOP, users_id);
+    app.startup_tab = try child(w("BUTTON"), w("Startup"), c.WS_TABSTOP, startup_id);
+    app.startup_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.startup_list = try makeList(startup_list_id, .{ "Entry", "Source", "Command / file" }, .{ 190, 180, 415 }, 3);
     app.users_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.users_list = try makeList(users_list_id, .{ "User", "Domain", "Session", "State", "ID", "Sampled", "CPU %", "Working set MiB" }, .{ 140, 95, 100, 100, 50, 75, 75, 130 }, 4);
     app.device_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
@@ -185,6 +211,8 @@ fn switchPage(page: Page) void {
         _ = c.ShowWindow(h, if (page == .devices) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.users_list, app.users_summary }) |h|
         _ = c.ShowWindow(h, if (page == .users) c.SW_SHOWNA else c.SW_HIDE);
+    for ([_]c.HWND{ app.startup_list, app.startup_summary }) |h|
+        _ = c.ShowWindow(h, if (page == .startup) c.SW_SHOWNA else c.SW_HIDE);
     switch (page) {
         .processes => _ = c.SetFocus(app.list),
         .performance => {
@@ -200,6 +228,11 @@ fn switchPage(page: Page) void {
             updateUsers();
             request();
         },
+        .startup => {
+            _ = c.SetFocus(app.startup_list);
+            updateStartup();
+            requestStartup();
+        },
     }
 }
 
@@ -214,6 +247,38 @@ fn updateDevices() void {
     updateReadOnlyList(app.device_list, table.count);
     const message = if (table.truncated) w("Showing the first 128 devices. Totals on Performance are not limited.") else if (table.count == 0) w("No device counters received yet. Performance may still show totals.") else w("Current rate   |   -- means unavailable or still warming up");
     _ = c.SetWindowTextW(app.device_summary, message);
+}
+
+fn requestStartup() void {
+    app.startup_requested.store(true, .release);
+    request();
+}
+
+fn updateStartup() void {
+    const table = &app.startup_rows[app.front];
+    updateReadOnlyList(app.startup_list, table.count);
+    var text: [128]u16 = undefined;
+    const message = if (table.queried == 0) w("Reading local startup entries...") else if (table.truncated or table.unavailable > 0)
+        win.decimal("Showing {d} entries; sources unavailable {d}/{d}{s}. No settings changed.", .{
+            table.count, table.unavailable, table.queried, if (table.truncated) "; results truncated" else "",
+        }, &text)
+    else if (table.count == 0) w("No entries in the common startup sources checked.") else w("Read-only inventory of common startup sources. Enablement is not inferred.");
+    _ = c.SetWindowTextW(app.startup_summary, message);
+}
+
+fn startupCell(row: *const startup_model.Row, column: i32) []const u16 {
+    return switch (column) {
+        0 => row.name.get(),
+        1 => switch (row.source) {
+            .current_user_run => w("Current user Run"),
+            .machine_run => w("All users Run (64-bit)"),
+            .machine_run_32 => w("All users Run (32-bit)"),
+            .current_user_folder => w("Current user folder"),
+            .shared_folder => w("All users folder"),
+        },
+        2 => if (row.target.get().len == 0) w("--") else row.target.get(),
+        else => w(""),
+    };
 }
 
 fn updateUsers() void {
@@ -519,10 +584,16 @@ fn smokeCheck() void {
         }
         if (!checked) smokeLog("Current process is outside visible interactive sessions; attribution not exercised\r\n");
     }
+    smokePage(startup_id, app.startup_tab);
+    const startup_list = &app.startup_rows[app.front];
+    smokeExpect(app.page == .startup and c.IsWindowVisible(app.startup_list) != 0, "switch to startup");
+    smokeExpect(startup_list.queried == 5 and startup_list.unavailable < 5, "local startup inventory not read");
+    smokeExpect(c.SendMessageW(app.startup_list, c.LVM_GETITEMCOUNT, 0, 0) == startup_list.count, "startup list count");
+    smokeLog("Read-only local startup sources probed\r\n");
     smokePage(processes_id, app.processes_tab);
     smokeExpect(app.page == .processes and c.IsWindowVisible(app.list) != 0 and c.IsWindowVisible(app.graph) == 0, "switch back to processes");
 
-    if (app.passed) smokeLog("PASS: live processes, performance, devices and local sessions\r\n");
+    if (app.passed) smokeLog("PASS: live processes, performance, devices, local sessions and startup inventory\r\n");
     _ = c.PostMessageW(app.window, c.WM_CLOSE, 0, 0);
 }
 
@@ -530,7 +601,8 @@ fn notify(lp: c.LPARAM) void {
     const header: *const c.NMHDR = @ptrFromInt(@as(usize, @bitCast(lp)));
     const device = header.idFrom == device_list_id;
     const users = header.idFrom == users_list_id;
-    if (!device and !users and header.idFrom != list_id) return;
+    const startup_entry = header.idFrom == startup_list_id;
+    if (!device and !users and !startup_entry and header.idFrom != list_id) return;
     switch (header.code) {
         c.ZT_DISPLAY => {
             const info: *c.NMLVDISPINFOW = @ptrFromInt(@intFromPtr(header));
@@ -542,6 +614,10 @@ fn notify(lp: c.LPARAM) void {
                 const table = app.device_rows[app.front].items();
                 if (i >= table.len) return;
                 break :blk deviceCell(&table[i], item.iSubItem, &buf);
+            } else if (startup_entry) blk: {
+                const entries = app.startup_rows[app.front].items();
+                if (i >= entries.len) return;
+                break :blk startupCell(&entries[i], item.iSubItem);
             } else if (users) blk: {
                 const user_rows = app.user_rows[app.front].slice();
                 if (i >= user_rows.len) return;
@@ -555,14 +631,14 @@ fn notify(lp: c.LPARAM) void {
             item.pszText[n] = 0;
         },
         c.ZT_COLUMN => {
-            if (device or users) return;
+            if (device or users or startup_entry) return;
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
             if (info.iSubItem >= 0 and info.iSubItem <= 4) {
                 app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
                 refreshView();
             }
         },
-        c.ZT_DOUBLECLICK => if (!device and !users) showDetails(),
+        c.ZT_DOUBLECLICK => if (!device and !users and !startup_entry) showDetails(),
         else => {},
     }
 }
@@ -573,7 +649,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
         c.WM_DPICHANGED => {
             const old = app.dpi;
             app.dpi = @intCast(wp & 0xffff);
-            for ([_]c.HWND{ app.list, app.device_list, app.users_list }, [_]usize{ 5, 4, 8 }) |list, cols| {
+            for ([_]c.HWND{ app.list, app.device_list, app.users_list, app.startup_list }, [_]usize{ 5, 4, 8, 3 }) |list, cols| {
                 for (0..cols) |i| {
                     const width = c.SendMessageW(list, c.LVM_GETCOLUMNWIDTH, i, 0);
                     _ = c.SendMessageW(list, c.LVM_SETCOLUMNWIDTH, i, c.MulDiv(@intCast(width), @intCast(app.dpi), @intCast(old)));
@@ -593,6 +669,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == performance_id and wp >> 16 == c.BN_CLICKED) switchPage(.performance);
             if (id == devices_id and wp >> 16 == c.BN_CLICKED) switchPage(.devices);
             if (id == users_id and wp >> 16 == c.BN_CLICKED) switchPage(.users);
+            if (id == startup_id and wp >> 16 == c.BN_CLICKED) switchPage(.startup);
         },
         c.WM_NOTIFY => notify(lp),
         ready => {
@@ -617,6 +694,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 if (app.page == .performance) updatePerformance();
                 if (app.page == .devices) updateDevices();
                 if (app.page == .users) updateUsers();
+                if (app.page == .startup) updateStartup();
                 app.observations += 1;
                 if (app.smoke and app.observations >= 2) smokeCheck();
             } else {
@@ -633,13 +711,14 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
 fn shortcut(msg: *const c.MSG) bool {
     if (msg.message != c.WM_KEYDOWN) return false;
     switch (msg.wParam) {
-        '1', '2', '3', '4' => {
+        '1', '2', '3', '4', '5' => {
             if (c.GetKeyState(c.VK_CONTROL) >= 0) return false;
             switchPage(switch (msg.wParam) {
                 '1' => .processes,
                 '2' => .performance,
                 '3' => .devices,
-                else => .users,
+                '4' => .users,
+                else => .startup,
             });
         },
         'F' => {
@@ -653,7 +732,7 @@ fn shortcut(msg: *const c.MSG) bool {
             _ = c.SetWindowTextW(app.edit, w(""));
             _ = c.SetFocus(app.list);
         },
-        c.VK_F5 => request(),
+        c.VK_F5 => if (app.page == .startup) requestStartup() else request(),
         c.VK_RETURN => if (c.GetFocus() == app.list) showDetails() else return false,
         else => return false,
     }

@@ -11,6 +11,7 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <wtsapi32.h>
+#include <shlobj.h>
 
 /* Evaluate unsigned notification constants in the Windows headers. */
 enum { ZT_DISPLAY = LVN_GETDISPINFOW, ZT_COLUMN = LVN_COLUMNCLICK, ZT_DOUBLECLICK = NM_DBLCLK };
@@ -18,3 +19,6 @@ enum { ZT_DISPLAY = LVN_GETDISPINFOW, ZT_COLUMN = LVN_COLUMNCLICK, ZT_DOUBLECLIC
 /* Translate-C cannot lay out the SDK's network bitfields. */
 typedef int (*ZtVisitInterface)(void *context, UINT64 luid, const WCHAR *alias, UINT64 received, UINT64 sent);
 int zt_visit_interfaces(void *context, ZtVisitInterface visit);
+
+/* Registry predefined handles are tagged values rather than aligned pointers. */
+LSTATUS zt_open_startup_run(int current_user, REGSAM view, HKEY *out);
