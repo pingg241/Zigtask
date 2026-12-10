@@ -55,12 +55,16 @@ pub const Sampler = struct {
     }
 };
 
-fn boundedText(page: []const u8, raw: [*c]const u16) ?[]const u16 {
+fn boundedUtf16(page: []const u8, raw: [*c]const u16) ?[]const u16 {
     const begin = @intFromPtr(page.ptr);
     const addr = @intFromPtr(raw);
     if (raw == null or addr < begin or addr - begin >= page.len or addr % @alignOf(u16) != 0) return null;
     const ptr: [*]const u16 = @ptrCast(@alignCast(raw));
-    const text = ptr[0 .. (page.len - (addr - begin)) / @sizeOf(u16)];
+    return ptr[0 .. (page.len - (addr - begin)) / @sizeOf(u16)];
+}
+
+fn boundedText(page: []const u8, raw: [*c]const u16) ?[]const u16 {
+    const text = boundedUtf16(page, raw) orelse return null;
     return text[0 .. std.mem.indexOfScalar(u16, text, 0) orelse return null];
 }
 
@@ -77,19 +81,23 @@ fn state(raw: u32) model.State {
     };
 }
 
-pub fn queryDetails(key: [:0]const u16) ?model.Details {
+pub fn queryDetails(allocator: std.mem.Allocator, key: [:0]const u16) ?model.Details {
     if (key.len == 0 or key.len > 256) return null;
     const mgr = c.OpenSCManagerW(null, null, c.SC_MANAGER_CONNECT) orelse return null;
     defer _ = c.CloseServiceHandle(mgr);
-    const service = c.OpenServiceW(mgr, key.ptr, c.SERVICE_QUERY_CONFIG) orelse return null;
+    const all_read = c.OpenServiceW(mgr, key.ptr, c.SERVICE_QUERY_CONFIG | c.SERVICE_ENUMERATE_DEPENDENTS);
+    const service = all_read orelse c.OpenServiceW(mgr, key.ptr, c.SERVICE_QUERY_CONFIG) orelse return null;
     defer _ = c.CloseServiceHandle(service);
 
     const Config = c.QUERY_SERVICE_CONFIGW;
-    var buf: [8192]u8 align(@alignOf(Config)) = undefined;
+    var buf: [8192]u8 align(@alignOf(Config)) = @splat(0xff);
     var needed: u32 = 0;
     const config: *Config = @ptrCast(&buf);
     if (c.QueryServiceConfigW(service, config, buf.len, &needed) == 0) return null;
-    var details: model.Details = .{};
+    var details: model.Details = .{
+        .requires = if (config.lpDependencies == null) model.Relations{} else if (boundedUtf16(&buf, config.lpDependencies)) |raw| model.Relations.parseList(raw) else null,
+        .depended_on_by = if (all_read != null) queryDependents(allocator, service) else null,
+    };
     details.mode = switch (config.dwStartType) {
         c.SERVICE_BOOT_START => .boot,
         c.SERVICE_SYSTEM_START => .system,
@@ -114,4 +122,26 @@ pub fn queryDetails(key: [:0]const u16) ?model.Details {
         if (boundedText(&desc, info.lpDescription)) |s| details.description.set(s);
     }
     return details;
+}
+
+fn queryDependents(allocator: std.mem.Allocator, service: c.SC_HANDLE) ?model.Relations {
+    const Dependent = c.ENUM_SERVICE_STATUSW;
+    var needed: u32 = 0;
+    var count: u32 = 0;
+    if (c.EnumDependentServicesW(service, c.SERVICE_STATE_ALL, null, 0, &needed, &count) != 0)
+        return if (count == 0) model.Relations{} else null;
+    if (c.GetLastError() != c.ERROR_MORE_DATA or needed < @sizeOf(Dependent) or needed > 64_000) return null;
+    const data = allocator.alignedAlloc(u8, .fromByteUnits(@alignOf(Dependent)), needed) catch return null;
+    defer allocator.free(data);
+    @memset(data, 0xff);
+    const records: [*]const Dependent = @ptrCast(data.ptr);
+    if (c.EnumDependentServicesW(service, c.SERVICE_STATE_ALL, @ptrCast(data.ptr), @intCast(data.len), &needed, &count) == 0 or
+        count > data.len / @sizeOf(Dependent)) return null;
+    var result: model.Relations = .{};
+    for (records[0..count]) |*entry| {
+        const name = boundedText(data, entry.lpServiceName) orelse return null;
+        if (name.len == 0) return null;
+        result.append(name);
+    }
+    return result;
 }

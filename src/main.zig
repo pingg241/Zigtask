@@ -1096,10 +1096,32 @@ fn containsOrdinal(text: []const u16, query: []const u16) bool {
     return text.len > 0 and c.FindStringOrdinal(c.FIND_FROMSTART, text.ptr, @intCast(text.len), query.ptr, @intCast(query.len), 1) >= 0;
 }
 
+const ServiceRelationBuffer = [service_model.Relations.display_capacity]u16;
+
+fn relatedServices(relations: ?*const service_model.Relations, out: *ServiceRelationBuffer) []const u16 {
+    const names = relations orelse return w("Unavailable");
+    if (names.items().len == 0) return w("None");
+    var end: usize = 0;
+    for (names.items(), 0..) |*item, i| {
+        if (i != 0) {
+            @memcpy(out[end..][0..2], w(", "));
+            end += 2;
+        }
+        const text = item.get();
+        @memcpy(out[end..][0..text.len], text);
+        end += text.len;
+    }
+    if (names.omitted) {
+        @memcpy(out[end..][0..2], w(" …"));
+        end += 2;
+    }
+    return out[0..end];
+}
+
 fn showServiceDetails() void {
     const entry = selectedService() orelse return;
     if (!entry.key_complete) return;
-    const info = services.queryDetails(entry.key.get()) orelse {
+    const info = services.queryDetails(alloc, entry.key.get()) orelse {
         _ = c.MessageBoxW(app.window, w("Service configuration is unavailable to this account."), w("Service details"), c.MB_OK);
         return;
     };
@@ -1112,9 +1134,23 @@ fn showServiceDetails() void {
         .disabled => w("Disabled"),
         .unknown => w("--"),
     };
+    var requirements: ServiceRelationBuffer = undefined;
+    var dependents: ServiceRelationBuffer = undefined;
     const dialog = std.mem.concatWithSentinel(alloc, u16, &.{
-        entry.display.get(),    w("\r\nService: "), entry.key.get(),                     w("\r\nStart type: "), mode,
-        w("\r\nLog on as: "),   info.account.get(), w("\r\n\r\nConfigured command\r\n"), info.image.get(),      w("\r\n\r\nDescription\r\n"),
+        entry.display.get(),
+        w("\r\nService: "),
+        entry.key.get(),
+        w("\r\nStart type: "),
+        mode,
+        w("\r\nLog on as: "),
+        info.account.get(),
+        w("\r\n\r\nRequires (services or +groups)\r\n"),
+        relatedServices(if (info.requires) |*v| v else null, &requirements),
+        w("\r\n\r\nDepended on by\r\n"),
+        relatedServices(if (info.depended_on_by) |*v| v else null, &dependents),
+        w("\r\n\r\nConfigured command\r\n"),
+        info.image.get(),
+        w("\r\n\r\nDescription\r\n"),
         info.description.get(),
     }, 0) catch return;
     defer alloc.free(dialog);
@@ -2236,14 +2272,38 @@ fn smokeCheck() void {
         _ = c.SetWindowTextW(app.services_filter, w(""));
         smokeLog("Live read-only services and key-stable filtering checked\r\n");
         var checked_service = false;
-        for (service_rows.items()[0..@min(service_rows.count, 16)]) |*svc| {
+        var checked_requirements = false;
+        var checked_dependents = false;
+        var live_relation_seen = false;
+        for (service_rows.items()[0..@min(service_rows.count, 24)]) |*svc| {
             if (!svc.key_complete) continue;
-            if (services.queryDetails(svc.key.get())) |config| {
-                smokeExpect(config.mode != .unknown and config.image.get().len > 0, "service configuration missing start type or command");
-                checked_service = true;
-                smokeLog("Read-only service configuration checked\r\n");
-                break;
+            if (services.queryDetails(alloc, svc.key.get())) |config| {
+                if (!checked_service) {
+                    smokeExpect(config.mode != .unknown and config.image.get().len > 0, "service configuration missing start type or command");
+                    checked_service = true;
+                    smokeLog("Read-only service configuration checked\r\n");
+                }
+                if (config.requires) |*rel| {
+                    checked_requirements = true;
+                    live_relation_seen = live_relation_seen or rel.count > 0;
+                }
+                if (config.depended_on_by) |*rel| {
+                    checked_dependents = true;
+                    live_relation_seen = live_relation_seen or rel.count > 0;
+                }
+                if (checked_requirements and checked_dependents and live_relation_seen) break;
             }
+        }
+        var unknown_out: ServiceRelationBuffer = undefined;
+        const unknown_label = std.mem.eql(u16, relatedServices(null, &unknown_out), w("Unavailable"));
+        const empty = service_model.Relations{};
+        const empty_label = std.mem.eql(u16, relatedServices(&empty, &unknown_out), w("None"));
+        smokeExpect(unknown_label and empty_label, "service dependency labels did not distinguish unavailable from empty");
+        smokeExpect(checked_requirements and checked_dependents, "native forward or reverse service dependency query was unavailable for all probed services");
+        if (checked_requirements and checked_dependents and live_relation_seen) {
+            smokeLog("Native Windows service dependencies read in both directions; a live relationship was present\r\n");
+        } else if (checked_requirements and checked_dependents) {
+            smokeLog("Native Windows service dependencies read in both directions; no live relationship in the probed sample\r\n");
         }
         smokeExpect(checked_service, "no accessible configurations in the service probe");
     }
