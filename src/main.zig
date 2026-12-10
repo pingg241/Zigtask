@@ -2796,6 +2796,23 @@ fn goToVerifiedProcess(id: model.Identity) bool {
     return id.same(picked.counters.id);
 }
 
+fn activateApplication(index: usize) void {
+    if (app.page != .applications) return;
+    const table = &app.app_rows[app.front];
+    const grouped = app.group_apps.load(.acquire);
+    if (table.processAt(index, grouped)) |identity| {
+        if (!goToVerifiedProcess(identity) and app.page == .applications)
+            _ = c.SetWindowTextW(app.apps_summary, w("That process ended or its identity could not be verified."));
+    } else if (grouped and table.grouped and index < table.group_count) {
+        _ = c.SetWindowTextW(app.apps_summary, w("This group has multiple processes. Turn off grouping to select one."));
+    }
+}
+
+fn activateSelectedApplication() void {
+    const row = c.SendMessageW(app.apps_list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED);
+    if (row >= 0) activateApplication(@intCast(row));
+}
+
 fn contextService(lp: c.LPARAM) void {
     const target = contextAnchor(app.services_list, app.service_visible, lp) orelse return;
     const entries = app.service_rows[app.front].items();
@@ -3143,6 +3160,27 @@ fn clientBounds(h: c.HWND) ?c.RECT {
     if (c.GetWindowRect(h, &r) == 0) return null;
     _ = c.MapWindowPoints(null, app.window, @ptrCast(&r), 2);
     return r;
+}
+
+fn smokeApplicationNavigation(index: usize, own: model.Identity) void {
+    setInventorySelection(app.apps_list, app.app_rows[app.front].count, index);
+    var click: c.NMITEMACTIVATE = .{
+        .hdr = .{ .hwndFrom = app.apps_list, .idFrom = apps_list_id, .code = c.ZT_DOUBLECLICK },
+        .iItem = -1,
+    };
+    _ = c.SendMessageW(app.window, c.WM_NOTIFY, apps_list_id, @bitCast(@intFromPtr(&click)));
+    const ignored_blank = app.page == .applications;
+    click.iItem = @intCast(index);
+    _ = c.SendMessageW(app.window, c.WM_NOTIFY, apps_list_id, @bitCast(@intFromPtr(&click)));
+    const clicked = app.page == .processes and if (selected()) |row| own.same(row.counters.id) else false;
+    switchPage(.applications);
+    setInventorySelection(app.apps_list, app.app_rows[app.front].count, index);
+    const key: c.MSG = .{ .message = c.WM_KEYDOWN, .wParam = c.VK_RETURN };
+    const pressed = shortcut(&key) and app.page == .processes and if (selected()) |row| own.same(row.counters.id) else false;
+    switchPage(.applications);
+    const passed = ignored_blank and clicked and pressed;
+    smokeExpect(passed, "application activation did not select the verified process or ignored an empty row incorrectly");
+    if (passed) smokeLog("Native application Enter and double-click selected the verified owner process; blank click ignored\r\n");
 }
 
 fn smokeAppHistoryClear(index: usize) void {
@@ -4844,6 +4882,7 @@ fn smokeCheck() void {
     smokeExpect(c.SendMessageW(app.apps_list, c.LVM_GETITEMCOUNT, 0, 0) == application_rows.count, "ordinary process window groups not restored");
     for (application_rows.items(), 0..) |*entry, i| {
         if (entry.identity.pid != c.GetCurrentProcessId()) continue;
+        smokeApplicationNavigation(i, entry.identity);
         smokeAppHistoryClear(i);
         break;
     }
@@ -5093,7 +5132,12 @@ fn notify(lp: c.LPARAM) void {
             }
         },
         c.ZT_DOUBLECLICK => {
-            if (device and selectedDeviceKey() != null) requestDeviceDetails() else if (service) showServiceDetails() else if (users) showSelectedSessionProcesses() else if (!device and !startup_entry and !application and !net and !file and !core and !gpu and !gpu_memory)
+            if (application) {
+                const click: *const c.NMITEMACTIVATE = @ptrFromInt(@intFromPtr(header));
+                if (click.iItem >= 0) activateApplication(@intCast(click.iItem));
+                return;
+            }
+            if (device and selectedDeviceKey() != null) requestDeviceDetails() else if (service) showServiceDetails() else if (users) showSelectedSessionProcesses() else if (!device and !startup_entry and !net and !file and !core and !gpu and !gpu_memory)
                 showDetails();
         },
         else => {},
@@ -5439,6 +5483,7 @@ fn shortcut(msg: *const c.MSG) bool {
                 .users => if (focus == app.users_list) showSelectedSessionProcesses() else return false,
                 .services => if (focus == app.services_list) showServiceDetails() else return false,
                 .devices => if (focus == app.device_list and selectedDeviceKey() != null) requestDeviceDetails() else return false,
+                .applications => if (focus == app.apps_list) activateSelectedApplication() else return false,
                 .file_usage => if (focus == app.file_edit) inspectSelectedFile() else return false,
                 else => return false,
             }
