@@ -19,6 +19,8 @@ pub const Row = struct {
     session: ?u32 = null,
     handles: ?u32 = null,
     io_index: ?u16 = null,
+    architecture: ?Architecture = null,
+    elevated: ?bool = null,
 
     fn pid(row: *const Row) u32 {
         return row.counters.id.pid;
@@ -29,7 +31,13 @@ pub const Row = struct {
     }
 };
 
-pub const Fields = packed struct { sessions: bool = false, handles: bool = false, io: bool = false };
+pub const Fields = struct {
+    sessions: bool = false,
+    handles: bool = false,
+    io: bool = false,
+    architecture: ?ArchitectureQuery = null,
+    elevated: bool = false,
+};
 
 pub const Memory = struct { working_set: u64, private_commit: u64 };
 
@@ -122,7 +130,7 @@ pub const Snapshot = struct {
             row.name[row.name.len - 1] = 0;
             const old = previous.lookup(row.counters.id.pid);
             var counts: ?io_model.Counts = null;
-            readCounters(&row, win.ticks(started), if (fields.sessions) .{ .previous = old } else null, fields.handles, if (fields.io) &counts else null);
+            readCounters(&row, win.ticks(started), if (fields.sessions) .{ .previous = old } else null, fields, if (fields.io) &counts else null);
             if (counts) |readings| {
                 const point: io_model.Point = .{ .counts = readings, .tick_ms = self.io_tick, .id = row.counters.id };
                 const speed = if (old) |before| if (before.io_index) |previous_index|
@@ -196,7 +204,7 @@ fn processTimes(handle: c.HANDLE, pid: u32) ?model.Counters {
 
 const SessionLookup = struct { previous: ?*const Row };
 
-fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup, include_handles: bool, io: ?*?io_model.Counts) void {
+fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup, fields: Fields, io: ?*?io_model.Counts) void {
     const pid = row.counters.id.pid;
     const handle = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return;
     defer _ = c.CloseHandle(handle);
@@ -204,7 +212,9 @@ fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup, include
     // A new holder of a recycled PID cannot supply counters for this snapshot.
     if (times.id.born > snapshot_start) return;
     row.counters = times;
-    if (include_handles) row.handles = queryHandleCount(handle);
+    if (fields.handles) row.handles = queryHandleCount(handle);
+    if (fields.architecture) |query| row.architecture = query.read(handle);
+    if (fields.elevated) row.elevated = queryElevation(handle);
     if (io) |out| {
         var value: c.IO_COUNTERS = undefined;
         if (c.GetProcessIoCounters(handle, &value) != 0)
@@ -299,18 +309,26 @@ fn queryAffinity(h: c.HANDLE) ?Affinity {
     return .{ .allowed = @popCount(allowed), .active = @popCount(active) };
 }
 
-fn queryArchitecture(h: c.HANDLE) ?Architecture {
-    // Older Windows builds need not provide IsWow64Process2.
-    const kernel = c.GetModuleHandleW(win.wide("kernel32.dll")) orelse return null;
-    const export_ptr = c.GetProcAddress(kernel, "IsWow64Process2") orelse return null;
-    const api: *const fn (c.HANDLE, *u16, *u16) callconv(.winapi) c.BOOL = @ptrCast(export_ptr);
-    var process_machine: u16 = 0;
-    var native_machine: u16 = 0;
-    if (api(h, &process_machine, &native_machine) == 0) return null;
-    const translated = process_machine != c.IMAGE_FILE_MACHINE_UNKNOWN;
-    const machine = if (translated) process_machine else native_machine;
-    return if (machine != c.IMAGE_FILE_MACHINE_UNKNOWN) .{ .machine = machine, .translated = translated } else null;
-}
+pub const ArchitectureQuery = struct {
+    const Api = *const fn (c.HANDLE, *u16, *u16) callconv(.winapi) c.BOOL;
+    api: ?Api,
+
+    pub fn load() ArchitectureQuery {
+        const kernel = c.GetModuleHandleW(win.wide("kernel32.dll")) orelse return .{ .api = null };
+        const export_ptr = c.GetProcAddress(kernel, "IsWow64Process2") orelse return .{ .api = null };
+        return .{ .api = @ptrCast(export_ptr) };
+    }
+
+    pub fn read(self: ArchitectureQuery, handle: c.HANDLE) ?Architecture {
+        const api = self.api orelse return null;
+        var process_machine: u16 = 0;
+        var native_machine: u16 = 0;
+        if (api(handle, &process_machine, &native_machine) == 0) return null;
+        const translated = process_machine != c.IMAGE_FILE_MACHINE_UNKNOWN;
+        const machine = if (translated) process_machine else native_machine;
+        return if (machine != c.IMAGE_FILE_MACHINE_UNKNOWN) .{ .machine = machine, .translated = translated } else null;
+    }
+};
 
 fn queryElevation(h: c.HANDLE) ?bool {
     var token: c.HANDLE = null;
@@ -345,7 +363,7 @@ pub fn detailsFor(id: model.Identity, buf: []u16, package: ?*PackageBuffer) ?Det
         .handles = count,
         .priority_class = if (priority == 0) null else priority,
         .io = if (c.GetProcessIoCounters(h, &io) != 0) io else null,
-        .architecture = queryArchitecture(h),
+        .architecture = ArchitectureQuery.load().read(h),
         .elevated = queryElevation(h),
         .started_utc = if (c.FileTimeToSystemTime(&times.created, &started) != 0) started else null,
         .user_ticks = times.user,

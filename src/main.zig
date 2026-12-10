@@ -153,6 +153,14 @@ const ServiceControl = native_job.Job(struct {
     }
 }, NotifyUi(service_control_ready));
 
+const OptionalProcessFields = packed struct(u8) {
+    handles: bool = false,
+    io: bool = false,
+    architecture: bool = false,
+    elevated: bool = false,
+    reserved: u4 = 0,
+};
+
 const App = struct {
     window: c.HWND = null,
     window_menus: menus.Handles = .{},
@@ -278,8 +286,7 @@ const App = struct {
     startup_rows: [2]startup_model.Table = .{ .{}, .{} },
     startup_revisions: [2]u64 = .{ 0, 0 },
     wants_users: std.atomic.Value(bool) = .init(false),
-    wants_handles: std.atomic.Value(bool) = .init(false),
-    wants_process_io: std.atomic.Value(bool) = .init(false),
+    process_fields: std.atomic.Value(u8) = .init(0),
     wants_scoped_sessions: std.atomic.Value(bool) = .init(false),
     session_scope: ?session_model.Scope = null,
     user_rows: [2]session_model.Table = .{ .{}, .{} },
@@ -362,6 +369,7 @@ fn worker() void {
     var pid_order: std.ArrayList(u64) = .empty;
     defer pid_order.deinit(alloc);
     var cpu_query: cpu_fallback.Sampler = .{};
+    var architecture_query: ?sampler.ArchitectureQuery = null;
     defer cpu_query.close();
     var service_reader: services.Sampler = .{};
     defer service_reader.deinit(alloc);
@@ -379,10 +387,15 @@ fn worker() void {
         if (app.stopping.load(.acquire)) return;
         const back = &app.snapshots[app.front ^ 1];
         const include_users = app.smoke or app.wants_users.load(.acquire);
+        const requested = optionalProcessFields();
+        const load_architecture = app.smoke or requested.architecture;
+        if (load_architecture and architecture_query == null) architecture_query = sampler.ArchitectureQuery.load();
         const fields: sampler.Fields = .{
             .sessions = include_users or app.wants_scoped_sessions.load(.acquire),
-            .handles = app.smoke or app.wants_handles.load(.acquire),
-            .io = app.smoke or app.wants_process_io.load(.acquire),
+            .handles = app.smoke or requested.handles,
+            .io = app.smoke or requested.io,
+            .architecture = if (load_architecture) architecture_query else null,
+            .elevated = app.smoke or requested.elevated,
         };
         const ok = if (back.collect(snapshot(), alloc, &cpu_query, &pid_order, fields)) |_| true else |_| false;
         const gp = &app.gpu_rows[app.front ^ 1];
@@ -659,7 +672,7 @@ fn toggleProcessColumn(index: usize) void {
     const width = if (hide) @as(i32, 0) else px(app.process_column_widths[index]);
     if (c.SendMessageW(app.list, c.LVM_SETCOLUMNWIDTH, index, width) == 0) return;
     const column: Column = @fromBackingInt(@as(u8, @intCast(index)));
-    if (column.bit() & (Column.handles.bit() | Column.io_columns) != 0) setOptionalProcessSampling(app.page);
+    if (column.bit() & (Column.handles.bit() | Column.io_columns | Column.platform_columns) != 0) setOptionalProcessSampling(app.page);
     if (hide) {
         app.process_column_widths[index] = @max(1, c.MulDiv(before, 96, @intCast(app.dpi)));
         if (@backingInt(app.sort.column) == index) {
@@ -671,10 +684,18 @@ fn toggleProcessColumn(index: usize) void {
     updateDisplayMenu();
 }
 
+fn optionalProcessFields() OptionalProcessFields {
+    return @bitCast(app.process_fields.load(.acquire));
+}
+
 fn setOptionalProcessSampling(page: Page) void {
-    app.wants_handles.store(page == .processes and columnWidth(@backingInt(Column.handles)) > 0, .release);
-    app.wants_process_io.store(page == .processes and (columnWidth(@backingInt(Column.io_read)) > 0 or
-        columnWidth(@backingInt(Column.io_write)) > 0), .release);
+    const wanted: OptionalProcessFields = if (page == .processes) .{
+        .handles = columnWidth(@backingInt(Column.handles)) > 0,
+        .io = columnWidth(@backingInt(Column.io_read)) > 0 or columnWidth(@backingInt(Column.io_write)) > 0,
+        .architecture = columnWidth(@backingInt(Column.machine)) > 0,
+        .elevated = columnWidth(@backingInt(Column.elevated)) > 0,
+    } else .{};
+    app.process_fields.store(@bitCast(wanted), .release);
 }
 
 fn hiddenProcessColumns() Column.Hidden {
@@ -1711,6 +1732,8 @@ fn less(_: void, lhs: u16, rhs: u16) bool {
         .handles => return view.metricLess(app.sort, a.handles, b.handles, p, q),
         .io_read => return view.metricLess(app.sort, snapshot().ioRate(a).first, snapshot().ioRate(b).first, p, q),
         .io_write => return view.metricLess(app.sort, snapshot().ioRate(a).second, snapshot().ioRate(b).second, p, q),
+        .machine => return view.metricLess(app.sort, machineOrder(a.architecture), machineOrder(b.architecture), p, q),
+        .elevated => return view.metricLess(app.sort, optionalBool(a.elevated), optionalBool(b.elevated), p, q),
         .memory => return view.metricLess(app.sort, workingSet(a), workingSet(b), p, q),
         .private_commit => return view.metricLess(app.sort, privateCommit(a), privateCommit(b), p, q),
         .cpu => return view.metricLess(app.sort, a.cpu, b.cpu, p, q),
@@ -1855,6 +1878,8 @@ fn sameOrder(old: *const sampler.Snapshot, new: *const sampler.Snapshot) bool {
             .handles => a.handles != b.handles,
             .io_read => old.ioRate(a).first != new.ioRate(b).first,
             .io_write => old.ioRate(a).second != new.ioRate(b).second,
+            .machine => machineOrder(a.architecture) != machineOrder(b.architecture),
+            .elevated => a.elevated != b.elevated,
         };
         if (changed) return false;
     }
@@ -1905,6 +1930,11 @@ fn cell(row: *const sampler.Row, column: i32, buf: []u16) []const u16 {
         .private_commit => cellMib(privateCommit(row), buf),
         .parent_pid => win.decimal("{d}", .{row.parent}, buf),
         .handles => if (row.handles) |count| win.decimal("{d}", .{count}, buf) else w("—"),
+        .machine => win.decimal("{s}{s}", .{ architectureName(row.architecture), if (row.architecture) |info|
+            (if (info.translated) " (emulated)" else "")
+        else
+            "" }, buf),
+        .elevated => if (row.elevated) |elevated| (if (elevated) w("Yes") else w("No")) else w("--"),
         .io_read, .io_write => |kind| blk: {
             const pair = snapshot().ioRate(row);
             var value: [32]u8 = undefined;
@@ -2006,6 +2036,15 @@ fn processRuntimeText(details: sampler.Details, out: []u16) []const u16 {
         },
         out,
     );
+}
+
+fn machineOrder(architecture: ?sampler.Architecture) ?u32 {
+    const a = architecture orelse return null;
+    return (@as(u32, a.machine) << 1) | @intFromBool(a.translated);
+}
+
+fn optionalBool(value: ?bool) ?u8 {
+    return if (value) |known| @intFromBool(known) else null;
 }
 
 fn architectureName(architecture: ?sampler.Architecture) []const u8 {
@@ -2837,15 +2876,40 @@ fn smokeColumnMenu() bool {
     return true;
 }
 
+fn smokeProcessPlatform() bool {
+    const machine = @backingInt(Column.machine);
+    const raised = @backingInt(Column.elevated);
+    if (columnWidth(machine) != 0 or columnWidth(raised) != 0 or optionalProcessFields().architecture or optionalProcessFields().elevated) return false;
+    smokePage(column_command + machine, null);
+    defer smokePage(column_command + machine, null);
+    smokePage(column_command + raised, null);
+    defer smokePage(column_command + raised, null);
+    if (!optionalProcessFields().architecture or !optionalProcessFields().elevated) return false;
+    const own = snapshot().lookup(c.GetCurrentProcessId()) orelse return false;
+    const actual = own.architecture orelse return false;
+    const expected = switch (@import("builtin").cpu.arch) {
+        .x86_64 => c.IMAGE_FILE_MACHINE_AMD64,
+        .aarch64 => c.IMAGE_FILE_MACHINE_ARM64,
+        else => return false,
+    };
+    if (actual.machine != expected or actual.translated) return false;
+    var path: [32768]u16 = undefined;
+    const detail = sampler.detailsFor(own.counters.id, &path, null) orelse return false;
+    const elevated = own.elevated orelse return false;
+    if (detail.elevated != elevated) return false;
+    var text: [48]u16 = undefined;
+    return std.mem.eql(u16, cell(own, raised, &text), if (elevated) w("Yes") else w("No"));
+}
+
 fn smokeIoColumns() bool {
     const read = @backingInt(Column.io_read);
     const written = @backingInt(Column.io_write);
-    if (columnWidth(read) != 0 or columnWidth(written) != 0 or app.wants_process_io.load(.acquire)) return false;
+    if (columnWidth(read) != 0 or columnWidth(written) != 0 or optionalProcessFields().io) return false;
     smokePage(column_command + read, null);
-    const one = columnWidth(read) > 0 and app.wants_process_io.load(.acquire);
+    const one = columnWidth(read) > 0 and optionalProcessFields().io;
     smokePage(column_command + written, null);
     smokePage(column_command + read, null);
-    const other = columnWidth(read) == 0 and columnWidth(written) > 0 and app.wants_process_io.load(.acquire);
+    const other = columnWidth(read) == 0 and columnWidth(written) > 0 and optionalProcessFields().io;
     const own = snapshot().lookup(c.GetCurrentProcessId()) orelse return false;
     var value: [40]u16 = undefined;
     const has_units = std.mem.indexOf(u16, cell(own, written, &value), w("B/s")) != null;
@@ -2873,15 +2937,15 @@ fn smokeIoColumns() bool {
         }
     }
     smokePage(column_command + written, null);
-    return one and other and has_units and sorted and columnWidth(written) == 0 and !app.wants_process_io.load(.acquire);
+    return one and other and has_units and sorted and columnWidth(written) == 0 and !optionalProcessFields().io;
 }
 
 fn smokeHandlesColumn() bool {
     const index = @backingInt(Column.handles);
-    if (columnWidth(index) != 0 or app.order.items.len < 2 or app.wants_handles.load(.acquire)) return false;
+    if (columnWidth(index) != 0 or app.order.items.len < 2 or optionalProcessFields().handles) return false;
     smokePage(column_command + index, null);
     defer smokePage(column_command + index, null);
-    if (columnWidth(index) <= 0 or !app.wants_handles.load(.acquire)) return false;
+    if (columnWidth(index) <= 0 or !optionalProcessFields().handles) return false;
     const own = snapshot().lookup(c.GetCurrentProcessId()) orelse return false;
     const count = own.handles orelse return false;
     if (count == 0) return false;
@@ -3323,12 +3387,15 @@ fn smokeCheck() void {
     const column_menu = smokeColumnMenu();
     smokeExpect(column_menu, "Native column menu anchor or optional column states were incorrect");
     if (column_menu) smokeLog("Native column picker geometry and checked menu items verified\r\n");
+    const platform_columns = smokeProcessPlatform();
+    smokeExpect(platform_columns and !optionalProcessFields().architecture and !optionalProcessFields().elevated, "Optional process Architecture and Elevated columns did not match the own native process");
+    if (platform_columns) smokeLog("Native optional process architecture and elevation verified with the actual process\r\n");
     const io_columns = smokeIoColumns();
     const own_write = app.smoke_io_measured == true;
     smokeExpect(io_columns and own_write, "Optional process I/O columns did not opt in or measure an owned write");
     if (io_columns and own_write) smokeLog("Native process I/O columns measured an owned write with opt-in visibility\r\n");
     const handles_column = smokeHandlesColumn();
-    smokeExpect(handles_column and !app.wants_handles.load(.acquire), "Native Handles column did not format or sort live counts, hide, or turn sampling off");
+    smokeExpect(handles_column and !optionalProcessFields().handles, "Native Handles column did not format or sort live counts, hide, or turn sampling off");
     if (handles_column) smokeLog("Native optional Handles column verified with a positive local handle count\r\n");
     const parent_column = smokeParentColumn();
     smokeExpect(parent_column, "Native process parent column visibility, order or sort marker failed");
