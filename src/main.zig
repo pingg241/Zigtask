@@ -1302,6 +1302,7 @@ fn less(_: void, lhs: u16, rhs: u16) bool {
         .pid => std.math.order(p, q),
         .threads => std.math.order(a.threads, b.threads),
         .parent_pid => std.math.order(a.parent, b.parent),
+        .cpu_time => return view.metricLess(app.sort, cpuTime(a), cpuTime(b), p, q),
         .memory => return view.metricLess(app.sort, workingSet(a), workingSet(b), p, q),
         .private_commit => return view.metricLess(app.sort, privateCommit(a), privateCommit(b), p, q),
         .cpu => return view.metricLess(app.sort, a.cpu, b.cpu, p, q),
@@ -1433,6 +1434,7 @@ fn sameOrder(old: *const sampler.Snapshot, new: *const sampler.Snapshot) bool {
             .cpu => a.cpu != b.cpu,
             .threads => a.threads != b.threads,
             .parent_pid => a.parent != b.parent,
+            .cpu_time => cpuTime(a) != cpuTime(b),
         };
         if (changed) return false;
     }
@@ -1468,6 +1470,10 @@ fn cellMib(value: ?u64, buf: []u16) []const u16 {
     return win.decimal("{d}.{d}", .{ bytes / 1048576, (bytes % 1048576) * 10 / 1048576 }, buf);
 }
 
+fn cpuTime(row: *const sampler.Row) ?u64 {
+    return if (row.counters.id.born != 0) row.counters.work else null;
+}
+
 fn cell(row: *const sampler.Row, column: i32, buf: []u16) []const u16 {
     if (column < 0 or column >= Column.count) return w("");
     return switch (@as(Column, @fromBackingInt(@intCast(column)))) {
@@ -1478,6 +1484,10 @@ fn cell(row: *const sampler.Row, column: i32, buf: []u16) []const u16 {
         .threads => win.decimal("{d}", .{row.threads}, buf),
         .private_commit => cellMib(privateCommit(row), buf),
         .parent_pid => win.decimal("{d}", .{row.parent}, buf),
+        .cpu_time => if (cpuTime(row)) |ticks| blk: {
+            const time = view.cpuDuration(ticks);
+            break :blk win.decimal("{d}:{d:0>2}:{d:0>2}", .{ time.hours, time.minutes, time.seconds }, buf);
+        } else w("—"),
     };
 }
 
@@ -2123,6 +2133,34 @@ fn smokeParentColumn() bool {
     return columnWidth(index) == 0 and app.sort.column == .name and smokeArrow(app.list, @backingInt(Column.name), false);
 }
 
+fn smokeCpuTimeColumn() bool {
+    const index = @backingInt(Column.cpu_time);
+    if (columnWidth(index) != 0 or app.order.items.len == 0) return false;
+    smokePage(column_command + index, null);
+    if (columnWidth(index) <= 0) return false;
+    const rows = snapshot().rows.items;
+    const own = snapshot().lookup(c.GetCurrentProcessId()) orelse return false;
+    const own_ticks = cpuTime(own) orelse return false;
+    var text: [24]u16 = undefined;
+    const parts = view.cpuDuration(own_ticks);
+    var expected: [24]u16 = undefined;
+    if (!std.mem.eql(u16, cell(own, index, &text), win.decimal("{d}:{d:0>2}:{d:0>2}", .{ parts.hours, parts.minutes, parts.seconds }, &expected))) return false;
+    for ([_]bool{ true, false }) |descending| {
+        smokeHeaderClick(app.list, list_id, index);
+        if (!smokeArrow(app.list, index, descending)) return false;
+        for (app.order.items[0 .. app.order.items.len - 1], app.order.items[1..]) |a, b| {
+            const left = cpuTime(&rows[a]);
+            const right = cpuTime(&rows[b]);
+            if (right) |next| {
+                const previous = left orelse return false;
+                if (if (descending) previous < next else previous > next) return false;
+            }
+        }
+    }
+    smokePage(column_command + index, null);
+    return columnWidth(index) == 0 and app.sort.column == .name;
+}
+
 fn smokeStartupSorting() bool {
     const entries = app.startup_rows[app.front].items();
     const column = @backingInt(inventory_order.StartupColumn.name);
@@ -2309,6 +2347,9 @@ fn smokeCheck() void {
     const parent_column = smokeParentColumn();
     smokeExpect(parent_column, "Native process parent column visibility, order or sort marker failed");
     if (parent_column) smokeLog("Native optional parent PID column sorted sampled rows in both directions\r\n");
+    const cpu_time_column = smokeCpuTimeColumn();
+    smokeExpect(cpu_time_column, "Native CPU time column did not format/sort sampled values or keep unavailable values last");
+    if (cpu_time_column) smokeLog("Native optional cumulative CPU time column verified with sampled values\r\n");
     if (app.passed) smokeLog("Native always-on-top and process column controls checked\r\n");
     smokePage(@backingInt(Refresh.low), null);
     smokeExpect(app.refresh_mode == .low, "low update rate not selected");

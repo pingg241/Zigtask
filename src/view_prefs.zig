@@ -11,9 +11,9 @@ pub const Preferences = struct {
 
     pub const encoded_size = 6;
     const signature = "ZTV";
-    const version = 2;
+    const version = 3;
     comptime {
-        if (@bitSizeOf(Column.Hidden) != 5) @compileError("Update the versioned preference format for new process columns");
+        if (@bitSizeOf(Column.Hidden) != 6) @compileError("Update the versioned preference format for new process columns");
     }
 
     pub fn encode(self: Preferences) [encoded_size]u8 {
@@ -28,7 +28,8 @@ pub const Preferences = struct {
         const flags = data[4];
         const hidden: Column.Hidden = switch (data[3]) {
             1 => if (flags & 0xc0 == 0) @as(u4, @truncate(flags >> 2)) | Column.default_hidden else return null,
-            version => if (flags & 0x80 == 0) @truncate(flags >> 2) else return null,
+            2 => if (flags & 0x80 == 0) @as(u5, @truncate(flags >> 2)) | Column.cpu_time.bit() else return null,
+            version => @truncate(flags >> 2),
             else => return null,
         };
         const speed: Speed = switch (data[5]) {
@@ -49,14 +50,14 @@ pub const Preferences = struct {
 test "view preferences round trip defaults and all supported flags" {
     const defaults = Preferences{};
     try std.testing.expectEqual(defaults, Preferences.decode(&defaults.encode()).?);
-    const chosen = Preferences{ .topmost = true, .pause_minimized = true, .hidden_columns = 0b11101, .speed = .low };
+    const chosen = Preferences{ .topmost = true, .pause_minimized = true, .hidden_columns = 0b111101, .speed = .low };
     try std.testing.expectEqual(chosen, Preferences.decode(&chosen.encode()).?);
 }
 
 test "view preferences reject truncated, future and invalid data" {
     try std.testing.expect(Preferences.decode("ZTV\x01\x00") == null);
     try std.testing.expect(Preferences.decode("ZTV\x01\x00\x00\x00") == null);
-    try std.testing.expect(Preferences.decode("ZTV\x03\x00\x00") == null);
+    try std.testing.expect(Preferences.decode("ZTV\x04\x00\x00") == null);
     try std.testing.expect(Preferences.decode("ZTV\x01\x80\x00") == null);
     try std.testing.expect(Preferences.decode("ZTV\x01\x00\x03") == null);
 }
@@ -68,4 +69,12 @@ test "version 1 preferences preserve installed columns and hide the new column" 
     try std.testing.expectEqual(Column.default_hidden | Column.cpu.bit(), migrated.hidden_columns);
     try std.testing.expectEqual(migrated, Preferences.decode(&migrated.encode()).?);
     try std.testing.expect(Preferences.decode("ZTV\x02\x80\x00") == null);
+}
+
+test "version 2 compatibility preserves visible parent PID and hides CPU time" {
+    const migrated = Preferences.decode("ZTV\x02\x04\x01").?;
+    try std.testing.expectEqual(Column.cpu_time.bit() | Column.cpu.bit(), migrated.hidden_columns);
+    try std.testing.expectEqual(migrated, Preferences.decode(&migrated.encode()).?);
+    const parent_hidden = Preferences.decode("ZTV\x02\x44\x01").?;
+    try std.testing.expectEqual(migrated.hidden_columns | Column.parent_pid.bit(), parent_hidden.hidden_columns);
 }

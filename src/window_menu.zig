@@ -133,6 +133,7 @@ test "main menu IDs select only view controls and don't overlap native toolbar I
         try std.testing.expectEqual(expected, command(column_command + index));
     }
     try std.testing.expectEqual(Command{ .column = @backingInt(Column.parent_pid) }, command(column_command + 6).?);
+    try std.testing.expectEqual(Command{ .column = @backingInt(Column.cpu_time) }, command(column_command + 7).?);
     for ([_]usize{ 0, 104, 135, 199, 204, 219, column_command - 1, column_command + Column.count }) |id| {
         try std.testing.expect(command(id) == null);
     }
