@@ -32,6 +32,12 @@ jobs:
       - name: Run the executable extracted from the release ZIP
         if: ${{ !cancelled() }}
         run: ./ci/smoke.ps1 dist/smoke/Zigtask.exe
+      - name: Check the raw x64 executable size budget
+        if: ${{ !cancelled() }}
+        run: |
+          $size = (Get-Item -LiteralPath dist/smoke/Zigtask.exe).Length
+          Write-Host "Portable raw executable bytes: $size"
+          if ($size -le 0 -or $size -gt 512KB) { throw "Raw portable executable exceeds the 512 KiB size budget" }
       - uses: actions/upload-artifact@v4
         with:
           name: Zigtask-windows-x64-${{ github.sha }}
