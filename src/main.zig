@@ -8,6 +8,7 @@ const view = @import("view.zig");
 const menus = @import("window_menu.zig");
 const view_layout = @import("view_layout.zig");
 const inventory_text = @import("inventory_text.zig");
+const inventory_order = @import("inventory_order.zig");
 const series = @import("history.zig");
 const memory_stats = @import("memory_stats.zig");
 const launch = @import("launch.zig");
@@ -137,6 +138,7 @@ const App = struct {
     startup_filter: c.HWND = null,
     startup_settings: c.HWND = null,
     startup_visible: usize = 0,
+    startup_sort: ?inventory_order.StartupSort = null,
     startup_index: [startup_model.Table.limit]u16 = undefined,
     services_tab: c.HWND = null,
     services_list: c.HWND = null,
@@ -172,6 +174,7 @@ const App = struct {
     services_filter: c.HWND = null,
     service_index: [service_model.Table.limit]u16 = undefined,
     service_visible: usize = 0,
+    service_sort: ?inventory_order.ServiceSort = null,
     service_target: ?ServiceTarget = null,
     services_active: std.atomic.Value(bool) = .init(false),
     services_requested: std.atomic.Value(bool) = .init(false),
@@ -1030,13 +1033,13 @@ fn requestServices() void {
 
 const ServiceKey = session_model.Text(256);
 
-fn serviceSelectionIndex() ?usize {
-    const index = c.SendMessageW(app.services_list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED);
-    return if (index >= 0 and index < app.service_visible) @intCast(index) else null;
+fn inventorySelection(list: c.HWND, visible: usize) ?usize {
+    const index = c.SendMessageW(list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED);
+    return if (index >= 0 and index < visible) @intCast(index) else null;
 }
 
 fn selectedService() ?*const service_model.Row {
-    const i = serviceSelectionIndex() orelse return null;
+    const i = inventorySelection(app.services_list, app.service_visible) orelse return null;
     const rows = app.service_rows[app.front].items();
     const row = app.service_index[i];
     return if (row < rows.len) &rows[row] else null;
@@ -1047,14 +1050,27 @@ fn serviceSelectionKey() ?ServiceKey {
     return if (row.key_complete) row.key else null;
 }
 
-fn setServiceSelection(index: ?usize) void {
-    if (index == serviceSelectionIndex()) return;
+fn setInventorySelection(list: c.HWND, visible: usize, index: ?usize) void {
+    if (index == inventorySelection(list, visible)) return;
     var state: c.LVITEMW = .{ .stateMask = c.LVIS_SELECTED | c.LVIS_FOCUSED };
-    _ = c.SendMessageW(app.services_list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
+    _ = c.SendMessageW(list, c.LVM_SETITEMSTATE, std.math.maxInt(usize), @intCast(@intFromPtr(&state)));
     if (index) |i| {
         state.state = state.stateMask;
-        _ = c.SendMessageW(app.services_list, c.LVM_SETITEMSTATE, i, @intCast(@intFromPtr(&state)));
+        _ = c.SendMessageW(list, c.LVM_SETITEMSTATE, i, @intCast(@intFromPtr(&state)));
     }
+}
+
+fn setServiceSelection(index: ?usize) void {
+    setInventorySelection(app.services_list, app.service_visible, index);
+}
+
+fn ordinalOrder(a: []const u16, b: []const u16) std.math.Order {
+    if (a.len == 0 or b.len == 0) return std.math.order(a.len, b.len);
+    return switch (c.CompareStringOrdinal(a.ptr, @intCast(a.len), b.ptr, @intCast(b.len), 1)) {
+        c.CSTR_LESS_THAN => .lt,
+        c.CSTR_GREATER_THAN => .gt,
+        else => .eq,
+    };
 }
 
 fn updateServices(keep: ?ServiceKey) void {
@@ -1062,7 +1078,7 @@ fn updateServices(keep: ?ServiceKey) void {
     var query: [128]u16 = undefined;
     const n: usize = @intCast(c.GetWindowTextW(app.services_filter, &query, query.len));
     app.service_visible = 0;
-    var restore: ?usize = null;
+    var selected_source: ?u16 = null;
     const target = app.service_target;
     const identity_alive = if (target) |scope| serviceTargetLive(scope.id) else true;
     const refreshed = if (target) |scope| scope.before_revision != app.services_revision[app.front] else true;
@@ -1073,19 +1089,16 @@ fn updateServices(keep: ?ServiceKey) void {
         }
         if (n > 0 and !containsOrdinal(row.key.get(), query[0..n]) and !containsOrdinal(row.display.get(), query[0..n])) continue;
         if (keep) |*key| {
-            if (row.key_complete and restore == null and c.CompareStringOrdinal(
-                key.get().ptr,
-                -1,
-                row.key.get().ptr,
-                -1,
-                1,
-            ) == c.CSTR_EQUAL) restore = app.service_visible;
+            if (row.key_complete and selected_source == null and ordinalOrder(key.get(), row.key.get()) == .eq)
+                selected_source = @intCast(i);
         }
         app.service_index[app.service_visible] = @intCast(i);
         app.service_visible += 1;
     }
+    const order = app.service_index[0..app.service_visible];
+    if (app.service_sort) |sort| inventory_order.serviceIndexes(entries, order, sort, ordinalOrder);
     updateReadOnlyList(app.services_list, app.service_visible);
-    setServiceSelection(restore);
+    setServiceSelection(if (selected_source) |row| std.mem.indexOfScalar(u16, order, row) else null);
     var buf: [128]u16 = undefined;
     const status = if (!identity_alive) w("Process changed or exited. Esc clears the PID filter.") else if (!refreshed or !table.queried)
         w("Reading a fresh local service list...")
@@ -1129,6 +1142,7 @@ fn updateStartup() void {
         app.startup_index[app.startup_visible] = @intCast(i);
         app.startup_visible += 1;
     }
+    if (app.startup_sort) |sort| inventory_order.startupIndexes(table.items(), app.startup_index[0..app.startup_visible], sort, ordinalOrder);
     updateReadOnlyList(app.startup_list, app.startup_visible);
     var words: [128]u16 = undefined;
     const message = if (table.queried == 0) w("Reading local startup sources...") else win.decimal("{d} of {d}{s} entries   |   {d} of {d} sources unavailable   |   Read-only", .{
@@ -1871,6 +1885,71 @@ fn smokePage(id: usize, control: c.HWND) void {
     _ = c.SendMessageW(app.window, c.WM_COMMAND, id | (c.BN_CLICKED << 16), @bitCast(@intFromPtr(control)));
 }
 
+fn smokeHeaderClick(list: c.HWND, id: usize, column: i32) void {
+    var notice: c.NMLISTVIEW = .{ .hdr = .{ .hwndFrom = list, .idFrom = id, .code = c.ZT_COLUMN }, .iSubItem = column };
+    _ = c.SendMessageW(app.window, c.WM_NOTIFY, id, @bitCast(@intFromPtr(&notice)));
+}
+
+fn smokeArrow(list: c.HWND, column: usize, descending: bool) bool {
+    const header = headerOf(list) orelse return false;
+    var item: c.HDITEMW = .{ .mask = c.HDI_FORMAT };
+    if (c.SendMessageW(header, c.HDM_GETITEMW, column, @bitCast(@intFromPtr(&item))) == 0) return false;
+    const expected: c_int = if (descending) c.HDF_SORTDOWN else c.HDF_SORTUP;
+    return (item.fmt & (c.HDF_SORTUP | c.HDF_SORTDOWN)) == expected;
+}
+
+fn smokeStartupSorting() bool {
+    const entries = app.startup_rows[app.front].items();
+    const column = @backingInt(inventory_order.StartupColumn.name);
+    var ok = true;
+    var keep: ?u16 = null;
+    if (app.startup_visible > 0) {
+        keep = app.startup_index[0];
+        setInventorySelection(app.startup_list, app.startup_visible, 0);
+    }
+    for ([_]bool{ false, true }) |descending| {
+        smokeHeaderClick(app.startup_list, startup_list_id, column);
+        const same_selection = if (keep) |row|
+            if (inventorySelection(app.startup_list, app.startup_visible)) |i| app.startup_index[i] == row else false
+        else
+            true;
+        ok = ok and same_selection and smokeArrow(app.startup_list, column, descending);
+        const ids = app.startup_index[0..app.startup_visible];
+        if (ids.len < 2) continue;
+        for (ids[0 .. ids.len - 1], ids[1..]) |a, b| {
+            const rel = ordinalOrder(entries[a].name.get(), entries[b].name.get());
+            if (if (descending) rel == .lt else rel == .gt) ok = false;
+        }
+    }
+    app.startup_sort = null;
+    sortMarker(app.startup_list, null, false);
+    updateStartup();
+    return ok;
+}
+
+fn smokeServiceSorting() bool {
+    const entries = app.service_rows[app.front].items();
+    const column = @backingInt(inventory_order.ServiceColumn.display);
+    setServiceSelection(0);
+    const keep = selectedService();
+    var ok = keep != null and keep.?.key_complete;
+    for ([_]bool{ false, true }) |descending| {
+        smokeHeaderClick(app.services_list, services_list_id, column);
+        ok = ok and selectedService() == keep and smokeArrow(app.services_list, column, descending);
+        const ids = app.service_index[0..app.service_visible];
+        if (ids.len < 2) continue;
+        for (ids[0 .. ids.len - 1], ids[1..]) |a, b| {
+            const rel = ordinalOrder(entries[a].display.get(), entries[b].display.get());
+            if (if (descending) rel == .lt else rel == .gt) ok = false;
+        }
+    }
+    const key = serviceSelectionKey();
+    app.service_sort = null;
+    sortMarker(app.services_list, null, false);
+    updateServices(key);
+    return ok;
+}
+
 fn smokeSavedViewIn(key: c.HKEY) bool {
     const original = viewPreferences();
     const store = PrefsStore{ .root = key, .subkey = null };
@@ -2166,6 +2245,9 @@ fn smokeCheck() void {
     _ = c.SetWindowTextW(app.startup_filter, w(""));
     smokeExpect(app.startup_visible == startup_list.count, "clearing startup filter didn't restore rows");
     smokeLog("Read-only Run, RunOnce and startup folder sources probed; filtered view verified\r\n");
+    const startup_sort_ok = smokeStartupSorting();
+    smokeExpect(startup_sort_ok, "startup sorting did not preserve order, direction arrow or selection");
+    if (startup_sort_ok and startup_list.count > 1) smokeLog("Native startup sorting reordered live rows in both directions\r\n");
     smokePage(services_id, app.services_tab);
     const service_rows = &app.service_rows[app.front];
     smokeExpect(app.page == .services and c.IsWindowVisible(app.services_list) != 0, "switch to services");
@@ -2192,6 +2274,9 @@ fn smokeCheck() void {
         }
         _ = c.SetWindowTextW(app.services_filter, w(""));
         smokeLog("Live read-only services and key-stable filtering checked\r\n");
+        const service_sort_ok = smokeServiceSorting();
+        smokeExpect(service_sort_ok, "service sorting did not preserve order, direction arrow or selected service key");
+        if (service_sort_ok and startup_sort_ok) smokeLog("Native startup and service sort controls and stable service selection verified\r\n");
         var checked_service = false;
         var checked_requirements = false;
         var checked_dependents = false;
@@ -2326,6 +2411,48 @@ fn smokeCheck() void {
     _ = c.PostMessageW(app.window, c.WM_CLOSE, 0, 0);
 }
 
+fn headerOf(list: c.HWND) c.HWND {
+    return @ptrFromInt(@as(usize, @bitCast(c.SendMessageW(list, c.LVM_GETHEADER, 0, 0))));
+}
+
+fn sortMarker(list: c.HWND, selected_column: ?usize, descending: bool) void {
+    const header = headerOf(list) orelse return;
+    const count = c.SendMessageW(header, c.HDM_GETITEMCOUNT, 0, 0);
+    if (count <= 0) return;
+    const mask = c.HDF_SORTUP | c.HDF_SORTDOWN;
+    for (0..@intCast(count)) |column| {
+        var item: c.HDITEMW = .{ .mask = c.HDI_FORMAT };
+        const arg: c.LPARAM = @bitCast(@intFromPtr(&item));
+        if (c.SendMessageW(header, c.HDM_GETITEMW, column, arg) == 0) continue;
+        const flags: c_int = if (selected_column == column) (if (descending) c.HDF_SORTDOWN else c.HDF_SORTUP) else 0;
+        const next = (item.fmt & ~@as(c_int, mask)) | flags;
+        if (item.fmt == next) continue;
+        item.fmt = next;
+        _ = c.SendMessageW(header, c.HDM_SETITEMW, column, arg);
+    }
+}
+
+fn sortServicesColumn(column: i32) void {
+    if (column < 0 or column >= @typeInfo(inventory_order.ServiceColumn).@"enum".field_names.len) return;
+    const keep = serviceSelectionKey();
+    const sort = inventory_order.ServiceSort.click(app.service_sort, @fromBackingInt(@intCast(column)));
+    app.service_sort = sort;
+    updateServices(keep);
+    sortMarker(app.services_list, @intCast(column), sort.descending);
+    if (inventorySelection(app.services_list, app.service_visible)) |i| _ = c.SendMessageW(app.services_list, c.LVM_ENSUREVISIBLE, i, 0);
+}
+
+fn sortStartupColumn(column: i32) void {
+    if (column < 0 or column >= @typeInfo(inventory_order.StartupColumn).@"enum".field_names.len) return;
+    const keep = if (inventorySelection(app.startup_list, app.startup_visible)) |i| app.startup_index[i] else null;
+    const sort = inventory_order.StartupSort.click(app.startup_sort, @fromBackingInt(@intCast(column)));
+    app.startup_sort = sort;
+    updateStartup();
+    if (keep) |source| setInventorySelection(app.startup_list, app.startup_visible, std.mem.indexOfScalar(u16, app.startup_index[0..app.startup_visible], source));
+    sortMarker(app.startup_list, @intCast(column), sort.descending);
+    if (inventorySelection(app.startup_list, app.startup_visible)) |i| _ = c.SendMessageW(app.startup_list, c.LVM_ENSUREVISIBLE, i, 0);
+}
+
 fn notify(lp: c.LPARAM) void {
     const header: *const c.NMHDR = @ptrFromInt(@as(usize, @bitCast(lp)));
     const device = header.idFrom == device_list_id;
@@ -2404,8 +2531,10 @@ fn notify(lp: c.LPARAM) void {
             item.pszText[n] = 0;
         },
         c.ZT_COLUMN => {
-            if (device or users or startup_entry or service or application or net or file or core or gpu or gpu_memory or app.show_tree) return;
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
+            if (startup_entry) return sortStartupColumn(info.iSubItem);
+            if (service) return sortServicesColumn(info.iSubItem);
+            if (device or users or application or net or file or core or gpu or gpu_memory or app.show_tree) return;
             if (info.iSubItem >= 0 and info.iSubItem < process_column_count) {
                 app.sort.click(@fromBackingInt(@intCast(info.iSubItem)));
                 refreshView();
@@ -2417,9 +2546,7 @@ fn notify(lp: c.LPARAM) void {
 }
 
 fn rescaleListColumns(list: c.HWND, old_dpi: u32, new_dpi: u32) void {
-    const header_value = c.SendMessageW(list, c.LVM_GETHEADER, 0, 0);
-    if (header_value == 0) return;
-    const header: c.HWND = @ptrFromInt(@as(usize, @bitCast(header_value)));
+    const header = headerOf(list) orelse return;
     const columns = c.SendMessageW(header, c.HDM_GETITEMCOUNT, 0, 0);
     if (columns <= 0) return;
     for (0..@intCast(columns)) |i| {
