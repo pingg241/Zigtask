@@ -615,6 +615,33 @@ fn px(dip: i32) i32 {
     return c.MulDiv(dip, @intCast(app.dpi), 96);
 }
 
+const minimum_client_width = 450;
+const minimum_client_height = 390;
+const main_window_style = c.WS_OVERLAPPEDWINDOW;
+
+fn minimumDeskWindow(dpi: u32) ?c.POINT {
+    if (dpi == 0) return null;
+    // Reserve the page area in DIPs plus the native title, menu and frame.
+    var rect: c.RECT = .{
+        .left = 0,
+        .top = 0,
+        .right = c.MulDiv(minimum_client_width, @intCast(dpi), 96),
+        .bottom = c.MulDiv(minimum_client_height, @intCast(dpi), 96),
+    };
+    if (c.AdjustWindowRectExForDpi(&rect, main_window_style, 1, 0, dpi) == 0) return null;
+    return .{ .x = rect.right - rect.left, .y = rect.bottom - rect.top };
+}
+
+fn keepInitialWindowUsable() void {
+    const minimum = minimumDeskWindow(app.dpi) orelse return;
+    var actual: c.RECT = undefined;
+    if (c.GetWindowRect(app.window, &actual) == 0) return;
+    const width = actual.right - actual.left;
+    const height = actual.bottom - actual.top;
+    if (width >= minimum.x and height >= minimum.y) return;
+    _ = c.SetWindowPos(app.window, null, 0, 0, @max(width, minimum.x), @max(height, minimum.y), c.SWP_NOMOVE | c.SWP_NOZORDER | c.SWP_NOACTIVATE);
+}
+
 fn move(h: c.HWND, x: i32, y: i32, width: i32, height: i32) void {
     if (h != null) _ = c.MoveWindow(h, x, y, @max(1, width), @max(1, height), 1);
 }
@@ -3065,28 +3092,60 @@ fn smokeEndpointNavigation(own: model.Identity) bool {
     return shortcut(&esc) and app.net_target == .manual and app.net_filter == .all;
 }
 
+fn clientBounds(h: c.HWND) ?c.RECT {
+    var r: c.RECT = undefined;
+    if (c.GetWindowRect(h, &r) == 0) return null;
+    _ = c.MapWindowPoints(null, app.window, @ptrCast(&r), 2);
+    return r;
+}
+
 fn smokeNavigation() void {
     var original: c.RECT = undefined;
+    var sizing: c.MINMAXINFO = std.mem.zeroes(c.MINMAXINFO);
+    _ = c.SendMessageW(app.window, c.WM_GETMINMAXINFO, 0, @bitCast(@intFromPtr(&sizing)));
+    const minimum = minimumDeskWindow(app.dpi) orelse {
+        smokeExpect(false, "minimum desktop window could not be resolved");
+        return;
+    };
     const flags = c.SWP_NOMOVE | c.SWP_NOZORDER | c.SWP_NOACTIVATE;
-    if (c.GetWindowRect(app.window, &original) == 0 or
-        c.SetWindowPos(app.window, null, 0, 0, px(480), px(580), flags) == 0)
+    if (sizing.ptMinTrackSize.x < minimum.x or sizing.ptMinTrackSize.y < minimum.y or
+        c.GetWindowRect(app.window, &original) == 0 or
+        c.SetWindowPos(app.window, null, 0, 0, sizing.ptMinTrackSize.x, sizing.ptMinTrackSize.y, flags) == 0)
     {
-        smokeExpect(false, "could not resize smoke window");
+        smokeExpect(false, "could not test minimum desktop window size");
         return;
     }
     defer _ = c.SetWindowPos(app.window, null, 0, 0, original.right - original.left, original.bottom - original.top, flags);
-    var first: c.RECT = undefined;
-    var last: c.RECT = undefined;
     var bounds: c.RECT = undefined;
-    if (c.GetWindowRect(app.processes_tab, &first) == 0 or c.GetWindowRect(app.services_tab, &last) == 0 or
-        c.GetClientRect(app.window, &bounds) == 0)
-    {
-        smokeExpect(false, "button bounds could not be measured");
+    if (c.GetClientRect(app.window, &bounds) == 0 or bounds.right < px(minimum_client_width) or bounds.bottom < px(minimum_client_height)) {
+        smokeExpect(false, "minimum desktop window did not reserve the expected client area");
         return;
     }
-    _ = c.MapWindowPoints(null, app.window, @ptrCast(&first), 2);
-    _ = c.MapWindowPoints(null, app.window, @ptrCast(&last), 2);
-    smokeExpect(last.top > first.top and last.right <= bounds.right, "narrow window did not keep navigation visible");
+    const first = clientBounds(app.processes_tab) orelse {
+        smokeExpect(false, "first navigation bounds could not be measured");
+        return;
+    };
+    const last = clientBounds(app.gpu_tab) orelse {
+        smokeExpect(false, "last navigation bounds could not be measured");
+        return;
+    };
+    if (last.top <= first.top) {
+        smokeExpect(false, "minimum width did not wrap navigation");
+        return;
+    }
+    for ([_]c.HWND{ app.run_task, app.gpu_tab, app.edit, app.detail, app.list, app.startup_settings, app.startup_list, app.gpu_list, app.gpu_info_button, app.gpu_memory_list, app.graph }) |control| {
+        const r = clientBounds(control) orelse {
+            smokeExpect(false, "minimum desktop client control could not be measured");
+            return;
+        };
+        if (r.left < 0 or r.top < 0 or r.right > bounds.right or r.bottom > bounds.bottom or
+            r.right - r.left < px(20) or r.bottom - r.top < px(20))
+        {
+            smokeExpect(false, "minimum desktop window clipped or collapsed a core control");
+            return;
+        }
+    }
+    smokeLog("Native minimum desktop window preserves wrapped navigation and core control bounds\r\n");
 }
 
 fn runNewTask() void {
@@ -4920,6 +4979,14 @@ fn rescaleListColumns(list: c.HWND, old_dpi: u32, new_dpi: u32) void {
 
 fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.LRESULT {
     switch (msg) {
+        c.WM_GETMINMAXINFO => if (lp != 0) {
+            const info: *c.MINMAXINFO = @ptrFromInt(@as(usize, @bitCast(lp)));
+            if (minimumDeskWindow(c.GetDpiForWindow(h))) |minimum| {
+                info.ptMinTrackSize.x = @max(info.ptMinTrackSize.x, minimum.x);
+                info.ptMinTrackSize.y = @max(info.ptMinTrackSize.y, minimum.y);
+            }
+            return 0;
+        },
         c.WM_SIZE => sizeChanged(wp == c.SIZE_MINIMIZED),
         c.WM_SYSCOLORCHANGE => {
             app.graph_high_contrast = performance.systemHighContrast();
@@ -5292,12 +5359,13 @@ fn run() !void {
     if (c.RegisterClassW(&graph_wc) == 0) return error.RegisterGraph;
     app.cpu_count = c.GetActiveProcessorCount(c.ALL_PROCESSOR_GROUPS);
     app.graph_high_contrast = performance.systemHighContrast();
-    app.window = c.CreateWindowExW(0, wc.lpszClassName, w("Zigtask"), c.WS_OVERLAPPEDWINDOW, c.CW_USEDEFAULT, c.CW_USEDEFAULT, 900, 600, null, null, instance, null) orelse return error.CreateWindow;
+    app.window = c.CreateWindowExW(0, wc.lpszClassName, w("Zigtask"), main_window_style, c.CW_USEDEFAULT, c.CW_USEDEFAULT, 900, 600, null, null, instance, null) orelse return error.CreateWindow;
     defer if (c.IsWindow(app.window) != 0) {
         _ = c.DestroyWindow(app.window);
     };
     app.dpi = c.GetDpiForWindow(app.window);
     app.window_menus = try menus.attach(app.window);
+    keepInitialWindowUsable();
     try controls();
     nameAccessibleControls();
     defer if (app.font != null) {
