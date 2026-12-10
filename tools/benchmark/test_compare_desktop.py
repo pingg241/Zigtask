@@ -142,6 +142,29 @@ class CompareTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "helper executable set changed"):
             compare(self.manifest, self.root, diagnostic=True)
 
+    def test_foreground_evidence_is_all_or_none_and_geometry_matches(self):
+        for path in self.root.glob("*.meta.json"):
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            meta["window_evidence"] = dict(mode="foreground-at-samples",
+                                           client_width=900, client_height=600, dpi=96)
+            path.write_text(json.dumps(meta), encoding="utf-8")
+        report = compare(self.manifest, self.root, diagnostic=True)
+        self.assertEqual(report["window_evidence"]["client_width"], 900)
+        path = self.root / "argus-4.meta.json"
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        meta["window_evidence"]["dpi"] = 144
+        path.write_text(json.dumps(meta), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "reported DPI differs"):
+            compare(self.manifest, self.root, diagnostic=True)
+        del meta["window_evidence"]
+        path.write_text(json.dumps(meta), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "cannot mix foreground-verified"):
+            compare(self.manifest, self.root, diagnostic=True)
+        meta["window_evidence"] = dict(mode="foreground-at-samples", client_width=900, client_height=600, dpi=True)
+        path.write_text(json.dumps(meta), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "invalid client size"):
+            compare(self.manifest, self.root, diagnostic=True)
+
     def test_refuses_reused_run(self):
         self.manifest["trials"][4]["runs"] = self.manifest["trials"][0]["runs"]
         with self.assertRaisesRegex(ValueError, "unique CSV"):

@@ -25,6 +25,12 @@ try {
         }
         return
     }
+    . ./tools/benchmark/WindowEvidence.ps1
+    if ($null -ne [ZigtaskBenchmark.WindowProbe]::ReadForeground(0) -or
+        $null -ne [ZigtaskBenchmark.WindowProbe]::ReadForeground([uint32]::MaxValue)) {
+        throw 'Foreground helper accepted an unidentified root.'
+    }
+    Write-Host 'PASS: native foreground observer loaded and refused an unidentified root; no focus changed'
     $prefix = Join-Path $root 'self'
     ./tools/benchmark/Measure-ProcessCost.ps1 -TargetPid $PID -OutputPrefix $prefix -Label 'Hosted collector self-test' -WarmupSeconds 0 -DurationSeconds 2 -IntervalMs 500 -RecordImageSha
     $samples = @(Import-Csv -LiteralPath "$prefix.csv")
