@@ -24,9 +24,12 @@ int zt_visit_interfaces(void *context, ZtVisitInterface visit) {
     return complete;
 }
 
-LSTATUS zt_open_startup_run(int current_user, REGSAM view, HKEY *out) {
+LSTATUS zt_open_startup_key(int current_user, int one_time, REGSAM view, HKEY *out) {
+    const WCHAR *subkey = one_time
+        ? L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+        : L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     return RegOpenKeyExW(current_user ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE | view, out);
+        subkey, 0, KEY_QUERY_VALUE | view, out);
 }
 
 int zt_choose_executable(HWND owner, WCHAR *out, DWORD capacity) {

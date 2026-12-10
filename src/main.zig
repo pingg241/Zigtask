@@ -182,6 +182,7 @@ const App = struct {
     service_rows: [2]service_model.Table = .{ .{}, .{} },
     startup_requested: std.atomic.Value(bool) = .init(false),
     startup_rows: [2]startup_model.Table = .{ .{}, .{} },
+    startup_revisions: [2]u64 = .{ 0, 0 },
     wants_users: std.atomic.Value(bool) = .init(false),
     user_rows: [2]session_model.Table = .{ .{}, .{} },
     graph: c.HWND = null,
@@ -281,12 +282,14 @@ fn worker() void {
         const previous_startup = &app.startup_rows[app.front];
         if (app.startup_requested.swap(false, .acq_rel) or (app.smoke and previous_startup.queried == 0)) {
             startup.collect(startup_list);
-        } else {
+            app.startup_revisions[app.front ^ 1] = app.startup_revisions[app.front] +% 1;
+        } else if (app.startup_revisions[app.front ^ 1] != app.startup_revisions[app.front]) {
             startup_list.count = previous_startup.count;
             startup_list.queried = previous_startup.queried;
             startup_list.unavailable = previous_startup.unavailable;
             startup_list.truncated = previous_startup.truncated;
             @memcpy(startup_list.rows[0..startup_list.count], previous_startup.items());
+            app.startup_revisions[app.front ^ 1] = app.startup_revisions[app.front];
         }
         const back_index = app.front ^ 1;
         const service_now = c.GetTickCount64();
@@ -1111,6 +1114,9 @@ fn startupCell(row: *const startup_model.Row, column: i32) []const u16 {
             .machine_run_32 => w("All users Run (32-bit)"),
             .current_user_folder => w("Current user folder"),
             .shared_folder => w("All users folder"),
+            .current_user_once => w("Current user RunOnce"),
+            .machine_once => w("All users RunOnce (64-bit)"),
+            .machine_once_32 => w("All users RunOnce (32-bit)"),
         },
         2 => if (row.target.get().len == 0) w("--") else row.target.get(),
         else => w(""),
@@ -1991,9 +1997,9 @@ fn smokeCheck() void {
     smokePage(startup_id, app.startup_tab);
     const startup_list = &app.startup_rows[app.front];
     smokeExpect(app.page == .startup and c.IsWindowVisible(app.startup_list) != 0, "switch to startup");
-    smokeExpect(startup_list.queried == 5 and startup_list.unavailable < 5, "local startup inventory not read");
+    smokeExpect(startup_list.queried == startup_model.source_count and startup_list.unavailable < startup_model.source_count, "local startup inventory did not attempt all documented registry and folder sources");
     smokeExpect(c.SendMessageW(app.startup_list, c.LVM_GETITEMCOUNT, 0, 0) == startup_list.count, "startup list count");
-    smokeLog("Read-only local startup sources probed\r\n");
+    smokeLog("Read-only Run, RunOnce and startup folder sources probed\r\n");
     smokePage(services_id, app.services_tab);
     const service_rows = &app.service_rows[app.front];
     smokeExpect(app.page == .services and c.IsWindowVisible(app.services_list) != 0, "switch to services");
@@ -2331,7 +2337,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                     updateDevices();
                 }
                 if (app.page == .users) updateUsers();
-                if (app.page == .startup) updateStartup();
+                if (app.page == .startup and app.startup_revisions[app.front] != app.startup_revisions[app.front ^ 1]) updateStartup();
                 const scope_changed = if (scope) |target| was_live != serviceTargetLive(target.id) else false;
                 if (changed_services or scope_changed) updateServices(keep_service);
                 if (app.page == .applications) updateApps();
