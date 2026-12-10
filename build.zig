@@ -15,9 +15,9 @@ pub fn build(b: *std.Build) void {
     module.addImport("win_api", bindings);
     // This SDK shim needs C headers, not a C runtime in the executable.
     const shim = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
-    shim.addCSourceFile(.{ .file = b.path("src/network.c"), .flags = &.{"-ffreestanding"} });
-    module.addObjectFile(b.addObject(.{ .name = "network", .root_module = shim }).getEmittedBin());
-    for ([_][]const u8{ "user32", "kernel32", "gdi32", "comctl32", "psapi", "iphlpapi", "pdh", "wtsapi32", "api-ms-win-core-realtime-l1-1-1" }) |lib| module.linkSystemLibrary(lib, .{});
+    shim.addCSourceFile(.{ .file = b.path("src/win_native.c"), .flags = &.{"-ffreestanding"} });
+    module.addObjectFile(b.addObject(.{ .name = "win_native", .root_module = shim }).getEmittedBin());
+    for ([_][]const u8{ "user32", "kernel32", "gdi32", "comctl32", "psapi", "iphlpapi", "pdh", "wtsapi32", "advapi32", "shell32", "ole32", "api-ms-win-core-realtime-l1-1-1" }) |lib| module.linkSystemLibrary(lib, .{});
     const exe = b.addExecutable(.{ .name = "Zigtask", .root_module = module, .win32_manifest = b.path("src/Zigtask.manifest") });
     exe.subsystem = .windows;
     b.installArtifact(exe);

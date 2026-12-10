@@ -22,3 +22,8 @@ int zt_visit_interfaces(void *context, ZtVisitInterface visit) {
     FreeMibTable(table);
     return complete;
 }
+
+LSTATUS zt_open_startup_run(int current_user, REGSAM view, HKEY *out) {
+    return RegOpenKeyExW(current_user ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_QUERY_VALUE | view, out);
+}
