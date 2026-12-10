@@ -63,6 +63,28 @@ jobs:
         if: ${{ !cancelled() && matrix.suite == 'history' }}
         run: ./ci/benchmark.ps1
 
+  hosted_comparison:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'dot/hosted-benchmark'
+    needs: [executable]
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-x64-${{ github.sha }}
+          path: hosted-preview
+      - name: Attempt an isolated preliminary Windows Server comparison
+        run: ./ci/hosted-comparison.ps1 -PreviewDir ./hosted-preview -Output ./hosted-results
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: Zigtask-hosted-observations-${{ github.sha }}
+          path: hosted-results/
+          if-no-files-found: ignore
+
   release_contract:
     runs-on: ubuntu-latest
     timeout-minutes: 5
