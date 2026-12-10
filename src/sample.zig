@@ -112,22 +112,25 @@ pub const Snapshot = struct {
                 break;
             }
         }
-        const collected = self.rows.items;
-        const keys = order orelse {
-            std.sort.pdq(Row, collected, {}, Row.byPid);
-            return;
-        };
-        if (collected.len < 2) return;
-        for (collected[0 .. collected.len - 1], collected[1..]) |*a, *b| {
-            if (a.pid() > b.pid()) break;
-        } else return;
-        keys.ensureTotalCapacity(allocator, collected.len) catch {
-            std.sort.pdq(Row, collected, {}, Row.byPid);
-            return;
-        };
-        pid_order.sort(Row, collected, keys.allocatedSlice(), Row.pid);
+        sortSnapshotRows(self.rows.items, allocator, order);
     }
 };
+
+pub fn sortSnapshotRows(collected: []Row, allocator: std.mem.Allocator, order: ?*std.ArrayList(u64)) void {
+    const keys = order orelse {
+        std.sort.pdq(Row, collected, {}, Row.byPid);
+        return;
+    };
+    if (collected.len < 2) return;
+    for (collected[0 .. collected.len - 1], collected[1..]) |*a, *b| {
+        if (a.pid() > b.pid()) break;
+    } else return;
+    keys.ensureTotalCapacity(allocator, collected.len) catch {
+        std.sort.pdq(Row, collected, {}, Row.byPid);
+        return;
+    };
+    pid_order.sort(Row, collected, keys.allocatedSlice(), Row.pid);
+}
 
 fn systemTimes() ?model.SystemTime {
     var idle: c.FILETIME = undefined;
