@@ -27,7 +27,11 @@ pub const Sampler = struct {
         self.engines.samples.deinit(allocator);
     }
 
-    pub fn read(self: *Sampler, allocator: std.mem.Allocator) Reading {
+    pub fn read(self: *Sampler, allocator: std.mem.Allocator, detail: ?*model.Table) Reading {
+        if (detail) |out| {
+            out.count = 0;
+            out.truncated = false;
+        }
         const now = c.GetTickCount64();
         if (self.query == null and (now < self.retry_ms or !self.open())) {
             if (now >= self.retry_ms) self.retry(now);
@@ -38,6 +42,7 @@ pub const Sampler = struct {
             return .{};
         }
         const usage = if (self.primed) self.busiest(allocator) else null;
+        if (usage != null) if (detail) |out| self.engines.writeTable(out);
         self.primed = true;
         const dedicated = self.memory(allocator, self.dedicated);
         const shared = self.memory(allocator, self.shared);
@@ -58,7 +63,7 @@ pub const Sampler = struct {
             const name = self.scratch.name(item) orelse continue;
             const instance = model.engineInstance(name) orelse continue;
             const utilization = pdh.floating(item.FmtValue) orelse continue;
-            self.engines.add(allocator, instance.engine, utilization) catch return null;
+            self.engines.add(allocator, instance.engine, instance.class, utilization) catch return null;
         }
         return self.engines.busiest(null);
     }
