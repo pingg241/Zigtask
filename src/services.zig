@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @import("win.zig").c;
 const model = @import("service_model.zig");
+const start_policy = @import("service_start_policy.zig");
 const Record = c.ENUM_SERVICE_STATUS_PROCESSW;
 
 pub const Sampler = struct {
@@ -158,3 +159,85 @@ fn queryDependents(allocator: std.mem.Allocator, service: c.SC_HANDLE) ?model.Re
     }
     return result;
 }
+
+pub const StartError = error{ InvalidService, AccessDenied, NotEligible, Changed, StartFailed };
+pub const StartPlan = struct {
+    handle: c.SC_HANDLE,
+    accepted: Approved,
+
+    pub fn prepare(key: [:0]const u16) StartError!StartPlan {
+        if (key.len == 0 or key.len > 256) return error.InvalidService;
+        const manager = c.OpenSCManagerW(null, null, c.SC_MANAGER_CONNECT) orelse return error.AccessDenied;
+        defer _ = c.CloseServiceHandle(manager);
+        const handle = c.OpenServiceW(manager, key.ptr, c.SERVICE_QUERY_STATUS | c.SERVICE_QUERY_CONFIG | c.SERVICE_START) orelse
+            return switch (c.GetLastError()) {
+                c.ERROR_ACCESS_DENIED => error.AccessDenied,
+                else => error.InvalidService,
+            };
+        errdefer _ = c.CloseServiceHandle(handle);
+        return .{ .handle = handle, .accepted = current(handle) orelse return error.NotEligible };
+    }
+
+    pub fn deinit(self: *StartPlan) void {
+        if (self.handle) |handle| _ = c.CloseServiceHandle(handle);
+        self.handle = null;
+    }
+
+    pub fn run(self: *StartPlan) StartError!void {
+        if (self.handle == null) return error.InvalidService;
+        const now = current(self.handle) orelse return error.Changed;
+        if (!self.accepted.fields().sameApproved(now.fields())) return error.Changed;
+        // SCM owns permission enforcement and process creation. No custom args.
+        if (c.StartServiceW(self.handle, 0, null) == 0) return switch (c.GetLastError()) {
+            c.ERROR_ACCESS_DENIED => error.AccessDenied,
+            c.ERROR_SERVICE_ALREADY_RUNNING, c.ERROR_SERVICE_DISABLED, c.ERROR_SERVICE_MARKED_FOR_DELETE => error.Changed,
+            else => error.StartFailed,
+        };
+    }
+
+    pub fn command(self: *const StartPlan) []const u16 {
+        return self.accepted.command[0..self.accepted.command_len];
+    }
+
+    pub fn account(self: *const StartPlan) []const u16 {
+        return self.accepted.account[0..self.accepted.account_len];
+    }
+
+    const Approved = struct {
+        command: [1024]u16 = undefined,
+        command_len: usize,
+        account: [256]u16 = undefined,
+        account_len: usize,
+
+        fn fields(self: *const Approved) start_policy.Config {
+            return .{ .manual = true, .own_process = true, .stopped = true, .no_dependencies = true, .command = self.command[0..self.command_len], .account = self.account[0..self.account_len] };
+        }
+    };
+
+    fn current(handle: c.SC_HANDLE) ?Approved {
+        var status: c.SERVICE_STATUS_PROCESS = undefined;
+        var needed: u32 = 0;
+        if (c.QueryServiceStatusEx(handle, c.SC_STATUS_PROCESS_INFO, @ptrCast(&status), @sizeOf(@TypeOf(status)), &needed) == 0) return null;
+        const Config = c.QUERY_SERVICE_CONFIGW;
+        var buf: [8192]u8 align(@alignOf(Config)) = @splat(0xff);
+        const config: *Config = @ptrCast(&buf);
+        if (c.QueryServiceConfigW(handle, config, buf.len, &needed) == 0) return null;
+        const dependencies = if (config.lpDependencies == null) true else blk: {
+            const list = boundedText(&buf, config.lpDependencies) orelse return null;
+            break :blk list.len == 0;
+        };
+        const review: start_policy.Config = .{
+            .manual = config.dwStartType == c.SERVICE_DEMAND_START,
+            .own_process = status.dwServiceType == c.SERVICE_WIN32_OWN_PROCESS and config.dwServiceType == c.SERVICE_WIN32_OWN_PROCESS,
+            .stopped = status.dwCurrentState == c.SERVICE_STOPPED,
+            .no_dependencies = dependencies,
+            .command = boundedText(&buf, config.lpBinaryPathName) orelse return null,
+            .account = boundedText(&buf, config.lpServiceStartName) orelse return null,
+        };
+        if (!review.isEligible()) return null;
+        var result: Approved = .{ .command_len = review.command.len, .account_len = review.account.len };
+        @memcpy(result.command[0..result.command_len], review.command);
+        @memcpy(result.account[0..result.account_len], review.account);
+        return result;
+    }
+};

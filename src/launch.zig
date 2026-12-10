@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Mode = enum { normal, smoke, disposable_child, allow_end_task, allow_priority, allow_eco, allow_affinity, argument_probe };
+pub const Mode = enum { normal, smoke, disposable_child, allow_end_task, allow_priority, allow_eco, allow_affinity, allow_service_start, argument_probe };
 
 pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     // Zig's native wWinMain entry receives the full Windows command line.
@@ -9,7 +9,18 @@ pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     if (!args.skip()) return .normal;
     const flag = args.next() orelse return .normal;
     // Iterator memory is only useful until the iterator advances.
-    const selected: Mode = if (std.mem.eql(u8, flag, "--smoke")) .smoke else if (std.mem.eql(u8, flag, "--disposable-child")) .disposable_child else if (std.mem.eql(u8, flag, "--allow-end-task")) .allow_end_task else if (std.mem.eql(u8, flag, "--allow-priority")) .allow_priority else if (std.mem.eql(u8, flag, "--allow-eco-qos")) .allow_eco else if (std.mem.eql(u8, flag, "--allow-affinity")) .allow_affinity else if (std.mem.eql(u8, flag, "--argument-probe")) .argument_probe else .normal;
+    const selected: Mode = inline for (.{
+        .{ "--smoke", Mode.smoke },
+        .{ "--disposable-child", Mode.disposable_child },
+        .{ "--allow-end-task", Mode.allow_end_task },
+        .{ "--allow-priority", Mode.allow_priority },
+        .{ "--allow-eco-qos", Mode.allow_eco },
+        .{ "--allow-affinity", Mode.allow_affinity },
+        .{ "--allow-service-start", Mode.allow_service_start },
+        .{ "--argument-probe", Mode.argument_probe },
+    }) |pair| {
+        if (std.mem.eql(u8, flag, pair[0])) break pair[1];
+    } else .normal;
     return if (args.skip()) .normal else selected;
 }
 
@@ -61,4 +72,10 @@ test "process affinity is a distinct single-argument opt-in" {
     try std.testing.expectEqual(Mode.allow_affinity, try mode(std.testing.allocator, w("Zigtask.exe --allow-affinity")));
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-affinity --smoke")));
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe")));
+}
+
+test "service start requires its distinct exact flag alone" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expectEqual(Mode.allow_service_start, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-start")));
+    try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-start --allow-end-task")));
 }

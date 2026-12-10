@@ -45,4 +45,18 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "Zigtask", .root_module = module, .win32_manifest = b.path("src/Zigtask.manifest") });
     exe.subsystem = .windows;
     b.installArtifact(exe);
+
+    // A dedicated CI step keeps the SCM probe out of portable builds.
+    const fixture_step = b.step("service-start-probe", "Build the disposable service CI probe");
+    const probe = b.createModule(.{
+        .root_source_file = b.path("src/service_start_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    probe.addImport("win_api", bindings);
+    probe.linkSystemLibrary("advapi32", .{});
+    probe.linkSystemLibrary("kernel32", .{});
+    const test_exe = b.addExecutable(.{ .name = "ZigtaskServiceProbe", .root_module = probe });
+    test_exe.subsystem = .windows;
+    fixture_step.dependOn(&b.addInstallArtifact(test_exe, .{}).step);
 }
