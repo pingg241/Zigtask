@@ -5,6 +5,7 @@ const w = win.wide;
 const sampler = @import("sample.zig");
 const model = @import("model.zig");
 const view = @import("view.zig");
+const view_layout = @import("view_layout.zig");
 const series = @import("history.zig");
 const launch = @import("launch.zig");
 const performance = @import("performance.zig");
@@ -18,11 +19,13 @@ const startup_model = @import("startup_model.zig");
 const startup = @import("startup.zig");
 const service_model = @import("service_model.zig");
 const services = @import("services.zig");
+const process_actions = @import("process_actions.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const list_id = 101;
 const search_id = 102;
 const detail_id = 103;
+const end_id = 1141;
 const processes_id = 104;
 const performance_id = 105;
 const devices_id = 106;
@@ -45,6 +48,8 @@ const App = struct {
     label: c.HWND = null,
     summary: c.HWND = null,
     detail: c.HWND = null,
+    end_task: c.HWND = null,
+    allow_end_task: bool = false,
     processes_tab: c.HWND = null,
     performance_tab: c.HWND = null,
     devices_tab: c.HWND = null,
@@ -164,39 +169,53 @@ fn px(dip: i32) i32 {
     return c.MulDiv(dip, @intCast(app.dpi), 96);
 }
 
+fn move(h: c.HWND, x: i32, y: i32, width: i32, height: i32) void {
+    if (h != null) _ = c.MoveWindow(h, x, y, @max(1, width), @max(1, height), 1);
+}
+
 fn layout() void {
     if (app.list == null) return;
     var r: c.RECT = undefined;
-    _ = c.GetClientRect(app.window, &r);
+    if (c.GetClientRect(app.window, &r) == 0) return;
     const width = r.right;
     const gap = px(12);
-    _ = c.MoveWindow(app.summary, gap, gap, @max(1, width - 2 * gap), px(25), 1);
-    _ = c.MoveWindow(app.processes_tab, gap, px(42), px(96), px(29), 1);
-    _ = c.MoveWindow(app.performance_tab, px(116), px(42), px(110), px(29), 1);
-    _ = c.MoveWindow(app.devices_tab, px(234), px(42), px(96), px(29), 1);
-    _ = c.MoveWindow(app.users_tab, px(338), px(42), px(96), px(29), 1);
-    _ = c.MoveWindow(app.startup_tab, px(442), px(42), px(104), px(29), 1);
-    _ = c.MoveWindow(app.services_tab, px(554), px(42), px(100), px(29), 1);
-    _ = c.MoveWindow(app.label, gap, px(86), px(54), px(24), 1);
-    _ = c.MoveWindow(app.edit, px(68), px(81), @max(1, width - px(188)), px(28), 1);
-    _ = c.MoveWindow(app.detail, width - px(108), px(80), px(96), px(30), 1);
-    _ = c.MoveWindow(app.list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
-    _ = c.MoveWindow(app.system, gap, px(84), @max(1, width - 2 * gap), px(28), 1);
-    _ = c.MoveWindow(app.graph, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
-    _ = c.MoveWindow(app.device_summary, gap, px(84), @max(1, width - 2 * gap), px(28), 1);
-    _ = c.MoveWindow(app.device_list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
-    _ = c.MoveWindow(app.users_summary, gap, px(84), @max(1, width - 2 * gap), px(28), 1);
-    _ = c.MoveWindow(app.users_list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
-    _ = c.MoveWindow(app.startup_summary, gap, px(84), @max(1, width - 2 * gap), px(28), 1);
-    _ = c.MoveWindow(app.startup_list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
-    _ = c.MoveWindow(app.services_summary, gap, px(84), @max(1, width - px(238)), px(28), 1);
-    _ = c.MoveWindow(app.services_filter, @max(gap, width - px(219)), px(81), px(207), px(28), 1);
-    _ = c.MoveWindow(app.services_list, gap, px(121), @max(1, width - 2 * gap), @max(1, r.bottom - px(133)), 1);
+    const body_width = width - 2 * gap;
+    move(app.summary, gap, gap, body_width, px(25));
+
+    var navigation = view_layout.Navigation.init(width, gap, px(42), px(37), px(8));
+    const buttons = [_]c.HWND{ app.processes_tab, app.performance_tab, app.devices_tab, app.users_tab, app.startup_tab, app.services_tab };
+    for (buttons, [_]i32{ 96, 110, 96, 96, 104, 100 }) |button, dips| {
+        const p = navigation.button(px(dips));
+        move(button, p.x, p.y, p.width, px(29));
+    }
+    const shift = navigation.bodyShift();
+    const extra: i32 = if (app.allow_end_task) 104 else 0;
+    move(app.label, gap, px(86) + shift, px(54), px(24));
+    move(app.edit, px(68), px(81) + shift, width - px(188 + extra), px(28));
+    move(app.detail, width - px(108 + extra), px(80) + shift, px(96), px(30));
+    move(app.end_task, width - px(108), px(80) + shift, px(96), px(30));
+
+    for ([_]c.HWND{ app.system, app.device_summary, app.users_summary, app.startup_summary }) |label|
+        move(label, gap, px(84) + shift, body_width, px(28));
+    const search_inline = width >= px(550);
+    if (search_inline) {
+        move(app.services_summary, gap, px(84) + shift, width - px(238), px(28));
+        move(app.services_filter, width - px(219), px(81) + shift, px(207), px(28));
+    } else {
+        move(app.services_summary, gap, px(80) + shift, body_width, px(21));
+        move(app.services_filter, gap, px(106) + shift, body_width, px(28));
+    }
+
+    const y = px(121) + shift;
+    for ([_]c.HWND{ app.list, app.graph, app.device_list, app.users_list, app.startup_list }) |panel|
+        move(panel, gap, y, body_width, r.bottom - y - gap);
+    const services_y = y + if (search_inline) @as(i32, 0) else px(23);
+    move(app.services_list, gap, services_y, body_width, r.bottom - services_y - gap);
 }
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.label, app.edit, app.list, app.detail, app.end_task, app.processes_tab, app.performance_tab, app.system, app.devices_tab, app.device_list, app.device_summary, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.services_tab, app.services_list, app.services_summary, app.services_filter }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -207,13 +226,13 @@ fn controls() !void {
     app.performance_tab = try child(w("BUTTON"), w("Performance"), c.WS_TABSTOP, performance_id);
     app.devices_tab = try child(w("BUTTON"), w("Devices"), c.WS_TABSTOP, devices_id);
     app.users_tab = try child(w("BUTTON"), w("Users"), c.WS_TABSTOP, users_id);
+    app.startup_tab = try child(w("BUTTON"), w("Startup"), c.WS_TABSTOP, startup_id);
     app.services_tab = try child(w("BUTTON"), w("Services"), c.WS_TABSTOP, services_id);
     app.services_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.services_filter = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, services_filter_id);
     _ = c.SendMessageW(app.services_filter, c.EM_LIMITTEXT, 127, 0);
     _ = c.SendMessageW(app.services_filter, c.EM_SETCUEBANNER, 1, @bitCast(@intFromPtr(w("Filter services"))));
     app.services_list = try makeList(services_list_id, .{ "Service name", "Display name", "State", "PID" }, .{ 210, 310, 150, 80 }, 3);
-    app.startup_tab = try child(w("BUTTON"), w("Startup"), c.WS_TABSTOP, startup_id);
     app.startup_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.startup_list = try makeList(startup_list_id, .{ "Entry", "Source", "Command / file" }, .{ 190, 180, 415 }, 3);
     app.users_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
@@ -226,6 +245,7 @@ fn controls() !void {
     app.edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, search_id);
     _ = c.SendMessageW(app.edit, c.EM_LIMITTEXT, 255, 0);
     app.detail = try child(w("BUTTON"), w("Details"), c.WS_TABSTOP, detail_id);
+    if (app.allow_end_task) app.end_task = try child(w("BUTTON"), w("End task"), c.WS_TABSTOP, end_id);
     app.list = try makeList(list_id, .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)" }, .{ 220, 78, 82, 145, 84, 155 }, 1);
     fonts();
     layout();
@@ -258,6 +278,7 @@ fn switchPage(page: Page) void {
         _ = c.ShowWindow(h, if (page == .startup) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.services_list, app.services_summary, app.services_filter }) |h|
         _ = c.ShowWindow(h, if (page == .services) c.SW_SHOWNA else c.SW_HIDE);
+    if (app.end_task != null) _ = c.ShowWindow(app.end_task, if (page == .processes) c.SW_SHOWNA else c.SW_HIDE);
     switch (page) {
         .processes => _ = c.SetFocus(app.list),
         .performance => {
@@ -605,6 +626,94 @@ fn priorityName(priority: ?u32) []const u8 {
     };
 }
 
+fn confirmEndTask() void {
+    @setEvalBranchQuota(3000);
+    if (!app.allow_end_task or app.page != .processes) return;
+    const row = selected() orelse {
+        _ = c.MessageBoxW(app.window, w("Select a process first."), w("End task"), c.MB_OK);
+        return;
+    };
+    // Copy identity and display text before entering the modal dialog; the worker
+    // can publish newer snapshots while the user decides.
+    const id = row.counters.id;
+    var fields_buf: [128]u16 = undefined;
+    const fields = win.decimal("\r\nPID {d}\r\n\r\nThis may lose unsaved work. End this one process?", .{id.pid}, &fields_buf);
+    const query = std.mem.concatWithSentinel(alloc, u16, &.{ name(row), fields }, 0) catch return;
+    defer alloc.free(query);
+    if (c.MessageBoxW(app.window, query.ptr, w("Confirm End task"), c.MB_YESNO | c.MB_ICONWARNING | c.MB_DEFBUTTON2) != c.IDYES) return;
+    const result = process_actions.endSelected(id, app.allow_end_task);
+    const message = switch (result) {
+        .denied => w("This process is not an eligible same-user task, or its safety status could not be verified."),
+        .stale => w("The selected process no longer has that identity."),
+        .unavailable => w("The process could not be accessed or the request was refused."),
+        .already_exited => w("The process has already exited."),
+        .request_sent => w("Windows accepted the termination request. Refreshing the process list."),
+    };
+    if (result == .request_sent) request();
+    _ = c.MessageBoxW(app.window, message, w("End task"), c.MB_OK | c.MB_ICONINFORMATION);
+}
+
+fn smokeNavigation() void {
+    var original: c.RECT = undefined;
+    const flags = c.SWP_NOMOVE | c.SWP_NOZORDER | c.SWP_NOACTIVATE;
+    if (c.GetWindowRect(app.window, &original) == 0 or
+        c.SetWindowPos(app.window, null, 0, 0, px(480), px(580), flags) == 0)
+    {
+        smokeExpect(false, "could not resize smoke window");
+        return;
+    }
+    defer _ = c.SetWindowPos(app.window, null, 0, 0, original.right - original.left, original.bottom - original.top, flags);
+    var first: c.RECT = undefined;
+    var last: c.RECT = undefined;
+    var bounds: c.RECT = undefined;
+    if (c.GetWindowRect(app.processes_tab, &first) == 0 or c.GetWindowRect(app.services_tab, &last) == 0 or
+        c.GetClientRect(app.window, &bounds) == 0)
+    {
+        smokeExpect(false, "button bounds could not be measured");
+        return;
+    }
+    _ = c.MapWindowPoints(null, app.window, @ptrCast(&first), 2);
+    _ = c.MapWindowPoints(null, app.window, @ptrCast(&last), 2);
+    smokeExpect(last.top > first.top and last.right <= bounds.right, "narrow window did not keep navigation visible");
+}
+
+fn smokeEndTask() void {
+    var path: [32768]u16 = undefined;
+    const len = c.GetModuleFileNameW(null, &path, path.len);
+    if (len == 0 or len >= path.len) {
+        smokeExpect(false, "smoke could not identify its own executable");
+        return;
+    }
+    const command = std.mem.concatWithSentinel(alloc, u16, &.{ w("\""), path[0..len], w("\" --disposable-child") }, 0) catch {
+        smokeExpect(false, "smoke could not allocate child command line");
+        return;
+    };
+    defer alloc.free(command);
+    var start: c.STARTUPINFOW = .{ .cb = @sizeOf(c.STARTUPINFOW) };
+    var child_info: c.PROCESS_INFORMATION = undefined;
+    if (c.CreateProcessW(&path, command.ptr, null, null, 0, 0, null, null, &start, &child_info) == 0) {
+        smokeExpect(false, "smoke could not create disposable child");
+        return;
+    }
+    defer _ = c.CloseHandle(child_info.hProcess);
+    _ = c.CloseHandle(child_info.hThread);
+    var created: c.FILETIME = undefined;
+    var ended: c.FILETIME = undefined;
+    var kernel: c.FILETIME = undefined;
+    var user: c.FILETIME = undefined;
+    if (c.GetProcessTimes(child_info.hProcess, &created, &ended, &kernel, &user) == 0) {
+        smokeExpect(false, "smoke disposable child identity missing");
+        return;
+    }
+    const key: model.Identity = .{ .pid = child_info.dwProcessId, .born = win.ticks(created) };
+    smokeExpect(process_actions.endSelected(key, false) == .denied, "end task was not opt-in");
+    smokeExpect(process_actions.endSelected(.{ .pid = key.pid, .born = key.born +% 1 }, true) == .stale, "end task accepted stale process identity");
+    smokeExpect(process_actions.endSelected(key, true) == .request_sent, "disposable same-user child not accepted");
+    const exited = c.WaitForSingleObject(child_info.hProcess, 3000) == c.WAIT_OBJECT_0;
+    smokeExpect(exited, "disposable child did not terminate");
+    if (exited) smokeLog("Guarded End task checked on the disposable child only\r\n");
+}
+
 fn updateSummary() void {
     const s = snapshot();
     var cpu: [48]u8 = undefined;
@@ -750,6 +859,8 @@ fn smokeCheck() void {
     smokePage(processes_id, app.processes_tab);
     smokeExpect(app.page == .processes and c.IsWindowVisible(app.list) != 0 and c.IsWindowVisible(app.graph) == 0, "switch back to processes");
 
+    smokeNavigation();
+    smokeEndTask();
     if (app.passed) smokeLog("PASS: live processes, performance, devices, local sessions, startup inventory and services\r\n");
     _ = c.PostMessageW(app.window, c.WM_CLOSE, 0, 0);
 }
@@ -827,6 +938,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             const id = wp & 0xffff;
             if (id == search_id and wp >> 16 == c.EN_CHANGE and app.list != null) refreshView();
             if (id == detail_id and wp >> 16 == c.BN_CLICKED) showDetails();
+            if (id == end_id and wp >> 16 == c.BN_CLICKED) confirmEndTask();
             if (id == processes_id and wp >> 16 == c.BN_CLICKED) switchPage(.processes);
             if (id == performance_id and wp >> 16 == c.BN_CLICKED) switchPage(.performance);
             if (id == devices_id and wp >> 16 == c.BN_CLICKED) switchPage(.devices);
@@ -910,7 +1022,13 @@ fn shortcut(msg: *const c.MSG) bool {
 }
 
 pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, command: [*:0]u16, _: c_int) c_int {
-    app.smoke = launch.smokeMode(alloc, std.mem.span(command)) catch return 1;
+    const mode = launch.mode(alloc, std.mem.span(command)) catch return 1;
+    if (mode == .disposable_child) {
+        c.Sleep(15_000);
+        return 0;
+    }
+    app.smoke = mode == .smoke;
+    app.allow_end_task = mode == .allow_end_task;
     if (app.smoke) smokeLog("Smoke started\r\n");
     run() catch |err| {
         if (app.smoke) {

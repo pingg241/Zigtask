@@ -1,12 +1,20 @@
 const std = @import("std");
 
-pub fn smokeMode(allocator: std.mem.Allocator, command: []const u16) !bool {
+pub const Mode = enum { normal, smoke, disposable_child, allow_end_task };
+
+pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     // Zig's native wWinMain entry receives the full Windows command line.
     var args = try std.process.Args.Iterator.Windows.init(allocator, command);
     defer args.deinit();
-    if (!args.skip()) return false;
-    const flag = args.next() orelse return false;
-    return std.mem.eql(u8, flag, "--smoke") and !args.skip();
+    if (!args.skip()) return .normal;
+    const flag = args.next() orelse return .normal;
+    // Iterator memory is only useful until the iterator advances.
+    const selected: Mode = if (std.mem.eql(u8, flag, "--smoke")) .smoke else if (std.mem.eql(u8, flag, "--disposable-child")) .disposable_child else if (std.mem.eql(u8, flag, "--allow-end-task")) .allow_end_task else .normal;
+    return if (args.skip()) .normal else selected;
+}
+
+pub fn smokeMode(allocator: std.mem.Allocator, command: []const u16) !bool {
+    return try mode(allocator, command) == .smoke;
 }
 
 test "smoke uses the argument after the quoted executable path" {
@@ -20,4 +28,11 @@ test "normal or unrelated invocations do not enter smoke mode" {
     try std.testing.expect(!try smokeMode(std.testing.allocator, w("--smoke")));
     try std.testing.expect(!try smokeMode(std.testing.allocator, w("Zigtask.exe")));
     try std.testing.expect(!try smokeMode(std.testing.allocator, w("Zigtask.exe --smoke extra")));
+}
+
+test "end task mode is explicit and cannot be combined with smoke" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expectEqual(Mode.allow_end_task, try mode(std.testing.allocator, w("Zigtask.exe --allow-end-task")));
+    try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-end-task --smoke")));
+    try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe")));
 }
