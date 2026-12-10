@@ -14,6 +14,15 @@ function Run-Probe([string] $verb) {
         if ($p.ExitCode -ne 0) { throw "Service probe $verb failed: $($p.ExitCode)" }
     } finally { $p.Dispose() }
 }
+function Get-FixtureHost {
+    $record = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$name'"
+    if ($null -eq $record -or $record.State -ne 'Running' -or $record.ProcessId -eq 0) {
+        throw 'Could not verify the disposable service host'
+    }
+    $p = Get-Process -Id $record.ProcessId
+    try { return "$($p.Id):$($p.StartTime.ToUniversalTime().Ticks)" }
+    finally { $p.Dispose() }
+}
 try {
     zig build service-start-probe -Doptimize=ReleaseSmall --prefix $root
     if ($LASTEXITCODE -ne 0) { throw 'Could not build CI-only probe' }
@@ -24,6 +33,7 @@ try {
     & "$env:SystemRoot\System32\icacls.exe" $root /grant '*S-1-5-19:(OI)(CI)(RX)' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not grant fixture-only read access' }
     Run-Probe 'refuse'
+    Run-Probe 'refuse-restart'
     $binPath = '"' + $image + '" ' + $name
     Run-Sc @('create', $name, 'binPath=', $binPath, 'start=', 'disabled', 'obj=', 'NT AUTHORITY\LocalService')
     $registered = $true
@@ -39,6 +49,17 @@ try {
         $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(15))
         Run-Probe 'refuse-stop'
         Write-Host 'PASS: stopped only the disposable local service, then refused a second stop'
+        Run-Probe 'refuse-restart'
+        Run-Probe 'start'
+        $service.Refresh()
+        $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(15))
+        $before = Get-FixtureHost
+        Run-Probe 'restart'
+        $service.Refresh()
+        $service.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(15))
+        $after = Get-FixtureHost
+        if ($before -ceq $after) { throw 'The disposable service did not get a new process identity' }
+        Write-Host 'PASS: restarted only the disposable local service and verified a new host identity'
 
     } finally { $service.Dispose() }
 } finally {

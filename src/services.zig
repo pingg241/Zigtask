@@ -162,7 +162,7 @@ fn queryDependents(allocator: std.mem.Allocator, service: c.SC_HANDLE) ?model.Re
     return result;
 }
 
-pub const ControlError = error{ InvalidService, AccessDenied, NotEligible, Changed, RequestFailed };
+pub const ControlError = error{ InvalidService, AccessDenied, NotEligible, Changed, RequestFailed, RestartIncomplete };
 pub const ControlAction = policy.Action;
 
 pub const ControlPlan = struct {
@@ -177,6 +177,7 @@ pub const ControlPlan = struct {
         const control: c.DWORD = switch (action) {
             .start => c.SERVICE_START,
             .stop => c.SERVICE_STOP | c.SERVICE_ENUMERATE_DEPENDENTS,
+            .restart => c.SERVICE_START | c.SERVICE_STOP | c.SERVICE_ENUMERATE_DEPENDENTS,
         };
         const handle = c.OpenServiceW(manager, key.ptr, @as(c.DWORD, c.SERVICE_QUERY_STATUS | c.SERVICE_QUERY_CONFIG) | control) orelse
             return switch (c.GetLastError()) {
@@ -196,17 +197,50 @@ pub const ControlPlan = struct {
         if (self.handle == null) return error.InvalidService;
         const now = current(self.handle, self.action) orelse return error.Changed;
         if (!self.accepted.fields(self.action).sameApproved(now.fields(self.action), self.action)) return error.Changed;
+        try send(self.handle, if (self.action == .start) .start else .stop);
+        if (self.action == .restart) try self.finishRestart();
+    }
+
+    fn send(handle: c.SC_HANDLE, action: enum { start, stop }) ControlError!void {
+        // SCM enforces access; no cascading stops, extra start arguments or process termination.
         var status: c.SERVICE_STATUS = undefined;
-        // SCM enforces access. No extra start args, cascading stops or process termination.
-        const ok = switch (self.action) {
-            .start => c.StartServiceW(self.handle, 0, null),
-            .stop => c.ControlService(self.handle, c.SERVICE_CONTROL_STOP, &status),
+        const ok = switch (action) {
+            .start => c.StartServiceW(handle, 0, null),
+            .stop => c.ControlService(handle, c.SERVICE_CONTROL_STOP, &status),
         };
         if (ok == 0) return switch (c.GetLastError()) {
             c.ERROR_ACCESS_DENIED => error.AccessDenied,
             c.ERROR_SERVICE_ALREADY_RUNNING, c.ERROR_SERVICE_DISABLED, c.ERROR_SERVICE_MARKED_FOR_DELETE, c.ERROR_DEPENDENT_SERVICES_RUNNING, c.ERROR_SERVICE_CANNOT_ACCEPT_CTRL, c.ERROR_SERVICE_NOT_ACTIVE => error.Changed,
             else => error.RequestFailed,
         };
+    }
+
+    fn finishRestart(self: *ControlPlan) ControlError!void {
+        const original = self.accepted.host orelse return error.RestartIncomplete;
+        const deadline = c.GetTickCount64() +| 10_000;
+        // Wait only on the background job. If the state or configuration
+        // changes unexpectedly, never issue a compensating/recursive action.
+        while (c.GetTickCount64() < deadline) {
+            const status = checkStatus(self.handle) orelse return error.RestartIncomplete;
+            switch (status.dwCurrentState) {
+                c.SERVICE_STOPPED => {
+                    const stopped = current(self.handle, .start) orelse return error.RestartIncomplete;
+                    if (!self.accepted.fields(.restart).sameConfiguration(stopped.fields(.start))) return error.RestartIncomplete;
+                    send(self.handle, .start) catch return error.RestartIncomplete;
+                    return;
+                },
+                c.SERVICE_STOP_PENDING => {},
+                c.SERVICE_RUNNING => {
+                    if (status.dwProcessId != original.pid) return error.RestartIncomplete;
+                    if (sampler.currentIdentity(status.dwProcessId)) |id| {
+                        if (!original.same(id)) return error.RestartIncomplete;
+                    }
+                },
+                else => return error.RestartIncomplete,
+            }
+            c.Sleep(100);
+        }
+        return error.RestartIncomplete;
     }
 
     pub fn command(self: *const ControlPlan) []const u16 {
@@ -235,8 +269,8 @@ pub const ControlPlan = struct {
                 .stopped = action == .start,
                 .no_dependencies = true,
                 .host = self.host,
-                .stop_accepted = action == .stop,
-                .no_active_dependents = action == .stop,
+                .stop_accepted = action != .start,
+                .no_active_dependents = action != .start,
                 .command = self.command[0..self.command_len],
                 .account = self.account[0..self.account_len],
             };
@@ -273,7 +307,7 @@ pub const ControlPlan = struct {
             const list = boundedText(&buf, config.lpDependencies) orelse return null;
             break :blk list.len == 0;
         };
-        const id = if (action == .stop) runningHost(handle, status) orelse return null else null;
+        const id = if (action != .start) runningHost(handle, status) orelse return null else null;
         const review: policy.Config = .{
             .manual = config.dwStartType == c.SERVICE_DEMAND_START,
             .own_process = status.dwServiceType == c.SERVICE_WIN32_OWN_PROCESS and config.dwServiceType == c.SERVICE_WIN32_OWN_PROCESS,

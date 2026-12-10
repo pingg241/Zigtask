@@ -1,7 +1,7 @@
 const std = @import("std");
 const Identity = @import("model.zig").Identity;
 
-pub const Action = enum { start, stop };
+pub const Action = enum { start, stop, restart };
 
 pub const Config = struct {
     manual: bool,
@@ -19,15 +19,18 @@ pub const Config = struct {
             self.command.len == 0 or self.command.len >= 1024 or self.account.len == 0 or self.account.len >= 256) return false;
         return switch (action) {
             .start => self.stopped,
-            .stop => !self.stopped and self.stop_accepted and self.no_active_dependents and
+            .stop, .restart => !self.stopped and self.stop_accepted and self.no_active_dependents and
                 if (self.host) |id| id.pid != 0 and id.born != 0 else false,
         };
     }
 
     pub fn sameApproved(before: Config, now: Config, action: Action) bool {
         return before.isEligible(action) and now.isEligible(action) and
-            (action == .start or before.host.?.same(now.host.?)) and
-            std.mem.eql(u16, before.command, now.command) and std.mem.eql(u16, before.account, now.account);
+            (action == .start or before.host.?.same(now.host.?)) and before.sameConfiguration(now);
+    }
+
+    pub fn sameConfiguration(before: Config, now: Config) bool {
+        return std.mem.eql(u16, before.command, now.command) and std.mem.eql(u16, before.account, now.account);
     }
 };
 
@@ -73,9 +76,11 @@ test "stop refuses active dependents, changed host identity and services not acc
         .no_active_dependents = true,
     };
     try std.testing.expect(!before.isEligible(.start) and before.isEligible(.stop) and before.sameApproved(before, .stop));
+    try std.testing.expect(before.isEligible(.restart) and before.sameApproved(before, .restart));
     var now = before;
     now.host = .{ .pid = 31, .born = 401 };
     try std.testing.expect(!before.sameApproved(now, .stop));
+    try std.testing.expect(!before.sameApproved(now, .restart));
     now = before;
     now.no_active_dependents = false;
     try std.testing.expect(!now.isEligible(.stop));
@@ -85,4 +90,15 @@ test "stop refuses active dependents, changed host identity and services not acc
     now = before;
     now.host = null;
     try std.testing.expect(!now.isEligible(.stop));
+}
+
+test "restart checks the same configuration again after the process is stopped" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    const running: Config = .{ .manual = true, .own_process = true, .stopped = false, .no_dependencies = true, .host = .{ .pid = 4, .born = 8 }, .stop_accepted = true, .no_active_dependents = true, .command = w("C:/fixture.exe"), .account = w("LocalService") };
+    var stopped = running;
+    stopped.stopped = true;
+    stopped.host = null;
+    try std.testing.expect(running.isEligible(.restart) and stopped.isEligible(.start) and running.sameConfiguration(stopped));
+    stopped.command = w("C:/different.exe");
+    try std.testing.expect(!running.sameConfiguration(stopped));
 }

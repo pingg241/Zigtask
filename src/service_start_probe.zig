@@ -18,6 +18,8 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
         .start
     else if (std.mem.eql(u8, action, "stop") or std.mem.eql(u8, action, "refuse-stop"))
         .stop
+    else if (std.mem.eql(u8, action, "restart") or std.mem.eql(u8, action, "refuse-restart"))
+        .restart
     else
         return 2;
     const should_apply = !std.mem.startsWith(u8, action, "refuse");

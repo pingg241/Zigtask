@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const Mode = enum { normal, smoke, disposable_child, allow_end_task, allow_priority, allow_eco, allow_affinity, allow_service_start, allow_service_stop, argument_probe };
+pub const Mode = enum { normal, smoke, disposable_child, allow_end_task, allow_priority, allow_eco, allow_affinity, allow_service_start, allow_service_stop, allow_service_restart, argument_probe };
 
 pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
     // Zig's native wWinMain entry receives the full Windows command line.
@@ -18,6 +18,7 @@ pub fn mode(allocator: std.mem.Allocator, command: []const u16) !Mode {
         .{ "--allow-affinity", Mode.allow_affinity },
         .{ "--allow-service-start", Mode.allow_service_start },
         .{ "--allow-service-stop", Mode.allow_service_stop },
+        .{ "--allow-service-restart", Mode.allow_service_restart },
         .{ "--argument-probe", Mode.argument_probe },
     }) |pair| {
         if (std.mem.eql(u8, flag, pair[0])) break pair[1];
@@ -75,10 +76,12 @@ test "process affinity is a distinct single-argument opt-in" {
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe")));
 }
 
-test "service start requires its distinct exact flag alone" {
+test "service controls require distinct exact flags alone" {
     const w = std.unicode.utf8ToUtf16LeStringLiteral;
     try std.testing.expectEqual(Mode.allow_service_start, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-start")));
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-start --allow-end-task")));
     try std.testing.expectEqual(Mode.allow_service_stop, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-stop")));
+    try std.testing.expectEqual(Mode.allow_service_restart, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-restart")));
     try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-start --allow-service-stop")));
+    try std.testing.expectEqual(Mode.normal, try mode(std.testing.allocator, w("Zigtask.exe --allow-service-restart --allow-service-stop")));
 }

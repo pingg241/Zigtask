@@ -217,6 +217,7 @@ const App = struct {
     allow_affinity: bool = false,
     allow_service_start: bool = false,
     allow_service_stop: bool = false,
+    allow_service_restart: bool = false,
     service_control: ?*ServiceControl = null,
     process_inspection: ?*ProcessInspection = null,
     allow_priority: bool = false,
@@ -1507,7 +1508,7 @@ fn updateServices(keep: ?ServiceKey) void {
     else if (table.unavailable) w("Local service list unavailable to this account.") else if (target) |scope|
         win.decimal("PID {d}: {d} services   |   Esc clears", .{ scope.id.pid, app.service_visible }, &buf)
     else
-        win.decimal("{d}{s} visible Windows services. {s} Drivers excluded.", .{ app.service_visible, if (table.truncated) "+" else "", if (app.allow_service_start or app.allow_service_stop) "Opt-in service controls." else "Read-only." }, &buf);
+        win.decimal("{d}{s} visible Windows services. {s} Drivers excluded.", .{ app.service_visible, if (table.truncated) "+" else "", if (app.allow_service_start or app.allow_service_stop or app.allow_service_restart) "Opt-in service controls." else "Read-only." }, &buf);
     _ = c.SetWindowTextW(app.services_summary, status);
 }
 
@@ -2348,6 +2349,7 @@ fn contextService(lp: c.LPARAM) void {
     const service_items: menus.ServiceControlItems = .{
         .start = if (!app.allow_service_start) .hidden else if (can_control and row.state == .stopped) .enabled else .disabled,
         .stop = if (!app.allow_service_stop) .hidden else if (can_control and row.state == .running) .enabled else .disabled,
+        .restart = if (!app.allow_service_restart) .hidden else if (can_control and row.state == .running) .enabled else .disabled,
     };
     const menu = menus.createServiceMenu(row.key_complete, expected_pid != null, service_items) orelse return;
     defer _ = c.DestroyMenu(menu);
@@ -2364,6 +2366,7 @@ fn contextService(lp: c.LPARAM) void {
         },
         @backingInt(menus.ServiceCommand.start) => if (service_items.start == .enabled) requestServiceControl(key, .start),
         @backingInt(menus.ServiceCommand.stop) => if (service_items.stop == .enabled) requestServiceControl(key, .stop),
+        @backingInt(menus.ServiceCommand.restart) => if (service_items.restart == .enabled) requestServiceControl(key, .restart),
         @backingInt(menus.ServiceCommand.process) => {
             if (expected_pid) |pid| {
                 if (verifiedServiceProcess(key.get(), pid)) |id| if (goToVerifiedProcess(id)) return;
@@ -2375,7 +2378,12 @@ fn contextService(lp: c.LPARAM) void {
 }
 
 fn requestServiceControl(key: ServiceKey, action: services.ControlAction) void {
-    if ((if (action == .start) !app.allow_service_start else !app.allow_service_stop) or app.page != .services or app.service_control != null) return;
+    const allowed = switch (action) {
+        .start => app.allow_service_start,
+        .stop => app.allow_service_stop,
+        .restart => app.allow_service_restart,
+    };
+    if (!allowed or app.page != .services or app.service_control != null) return;
     const job = alloc.create(ServiceControl) catch return;
     job.* = .{ .owner = app.window, .payload = .{ .key = key, .action = action } };
     job.start() catch {
@@ -2394,7 +2402,7 @@ fn releaseServiceControl(job: *ServiceControl) void {
 }
 
 fn finishServiceControl() void {
-    @setEvalBranchQuota(3000);
+    @setEvalBranchQuota(4600);
     const job = app.service_control orelse return;
     if (!job.takeCompletion()) return;
     const payload = &job.payload;
@@ -2403,19 +2411,25 @@ fn finishServiceControl() void {
         releaseServiceControl(job);
         return;
     }
-    const title = if (payload.action == .start) w("Start service") else w("Stop service");
+    const title = switch (payload.action) {
+        .start => w("Start service"),
+        .stop => w("Stop service"),
+        .restart => w("Restart service"),
+    };
     if (payload.failure) |err| {
         const eligible = if (payload.action == .start)
             w("Only stopped, manual, own-process services with no dependencies can be started here.")
         else
-            w("Only running, manual, own-process services that accept stop and have no dependencies or active dependents can be stopped here.");
+            w("Only running, manual, own-process services that accept stop and have no dependencies or active dependents can be stopped or restarted here.");
         releaseServiceControl(job);
+        if (err == error.RestartIncomplete) requestServices();
         const message = switch (err) {
             error.AccessDenied => w("Windows denied the requested service access. No elevation was requested."),
             error.InvalidService => w("The local service is no longer available."),
             error.NotEligible => eligible,
             error.Changed => w("The service changed after it was checked. Zigtask did not change it."),
             error.RequestFailed => w("Windows could not apply the service request."),
+            error.RestartIncomplete => w("Zigtask requested a stop but could not complete the restart. The service may still be stopped. Check its current state before acting again."),
         };
         _ = c.MessageBoxW(app.window, message, title, c.MB_OK | c.MB_ICONWARNING);
         return;
@@ -2430,7 +2444,11 @@ fn finishServiceControl() void {
         releaseServiceControl(job);
         return;
     };
-    const question = if (payload.action == .start) w("Start this local manual service?") else w("Stop this local manual service? Its features will be interrupted.");
+    const question = switch (payload.action) {
+        .start => w("Start this local manual service?"),
+        .stop => w("Stop this local manual service? Its features will be interrupted."),
+        .restart => w("Restart this local manual service? Its features will be interrupted and it may remain stopped if the restart cannot finish."),
+    };
     var process: [48]u16 = undefined;
     const host_text = if (plan.host()) |host| win.decimal("\r\nVerified service host PID: {d}", .{host.pid}, &process) else w("");
     const description = std.mem.concatWithSentinel(alloc, u16, &.{
@@ -3249,9 +3267,9 @@ fn smokeServiceToProcess(self: model.Identity, rows: []const service_model.Row) 
 fn smokeServiceControlVisibility() bool {
     const hidden = menus.createServiceMenu(true, false, .{}) orelse return false;
     defer _ = c.DestroyMenu(hidden);
-    const allowed = menus.createServiceMenu(true, false, .{ .start = .enabled, .stop = .disabled }) orelse return false;
+    const allowed = menus.createServiceMenu(true, false, .{ .start = .enabled, .stop = .disabled, .restart = .disabled }) orelse return false;
     defer _ = c.DestroyMenu(allowed);
-    const denied = menus.createServiceMenu(true, true, .{ .start = .disabled, .stop = .enabled }) orelse return false;
+    const denied = menus.createServiceMenu(true, true, .{ .start = .disabled, .stop = .enabled, .restart = .enabled }) orelse return false;
     defer _ = c.DestroyMenu(denied);
     const action = @backingInt(menus.ServiceCommand.start);
     const missing = std.math.maxInt(c.UINT);
@@ -3262,9 +3280,15 @@ fn smokeServiceControlVisibility() bool {
     const stop_hidden = c.GetMenuState(hidden, stop, c.MF_BYCOMMAND);
     const stop_allowed = c.GetMenuState(denied, stop, c.MF_BYCOMMAND);
     const stop_denied = c.GetMenuState(allowed, stop, c.MF_BYCOMMAND);
-    return !app.allow_service_start and !app.allow_service_stop and hidden_state == missing and allowed_state != missing and denied_state != missing and
+    const restart = @backingInt(menus.ServiceCommand.restart);
+    const restart_hidden = c.GetMenuState(hidden, restart, c.MF_BYCOMMAND);
+    const restart_allowed = c.GetMenuState(denied, restart, c.MF_BYCOMMAND);
+    const restart_denied = c.GetMenuState(allowed, restart, c.MF_BYCOMMAND);
+    return !app.allow_service_start and !app.allow_service_stop and !app.allow_service_restart and hidden_state == missing and allowed_state != missing and denied_state != missing and
         allowed_state & c.MF_GRAYED == 0 and denied_state & c.MF_GRAYED != 0 and stop_hidden == missing and stop_allowed != missing and
-        stop_denied != missing and stop_allowed & c.MF_GRAYED == 0 and stop_denied & c.MF_GRAYED != 0;
+        stop_denied != missing and stop_allowed & c.MF_GRAYED == 0 and stop_denied & c.MF_GRAYED != 0 and
+        restart_hidden == missing and restart_allowed != missing and restart_denied != missing and
+        restart_allowed & c.MF_GRAYED == 0 and restart_denied & c.MF_GRAYED != 0;
 }
 
 fn smokeSavedViewIn(key: c.HKEY) bool {
@@ -4475,6 +4499,7 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
     app.allow_affinity = mode == .allow_affinity;
     app.allow_service_start = mode == .allow_service_start;
     app.allow_service_stop = mode == .allow_service_stop;
+    app.allow_service_restart = mode == .allow_service_restart;
     if (app.smoke) smokeLog("Smoke started\r\n");
     run() catch |err| {
         if (app.smoke) {

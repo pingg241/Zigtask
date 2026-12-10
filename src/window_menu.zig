@@ -130,9 +130,9 @@ pub fn createProcessMenu(has_identity: bool) ?c.HMENU {
     return menu;
 }
 
-pub const ServiceCommand = enum(u32) { details = 1, process, start, stop };
+pub const ServiceCommand = enum(u32) { details = 1, process, start, stop, restart };
 pub const ServiceControlVisibility = enum { hidden, disabled, enabled };
-pub const ServiceControlItems = struct { start: ServiceControlVisibility = .hidden, stop: ServiceControlVisibility = .hidden };
+pub const ServiceControlItems = struct { start: ServiceControlVisibility = .hidden, stop: ServiceControlVisibility = .hidden, restart: ServiceControlVisibility = .hidden };
 
 pub fn createServiceMenu(complete: bool, has_pid: bool, controls: ServiceControlItems) ?c.HMENU {
     const menu = c.CreatePopupMenu() orelse return null;
@@ -141,7 +141,8 @@ pub fn createServiceMenu(complete: bool, has_pid: bool, controls: ServiceControl
     if (c.AppendMenuW(menu, can_read, @backingInt(ServiceCommand.details), w("&Details")) == 0 or
         c.AppendMenuW(menu, can_jump, @backingInt(ServiceCommand.process), w("&Go to process")) == 0 or
         !appendServiceControl(menu, .start, controls.start, w("Start manual service...")) or
-        !appendServiceControl(menu, .stop, controls.stop, w("Stop manual service...")))
+        !appendServiceControl(menu, .stop, controls.stop, w("Stop manual service...")) or
+        !appendServiceControl(menu, .restart, controls.restart, w("Restart manual service...")))
     {
         _ = c.DestroyMenu(menu);
         return null;

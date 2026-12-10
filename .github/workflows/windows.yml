@@ -109,7 +109,7 @@ jobs:
         run: ./ci/benchmark.ps1
       # Read-only UI milestones still run packaged menu checks. Run the
       # isolated SCM mutation fixture for its own milestones and main CI.
-      - name: Start and stop only the disposable local service fixture
+      - name: Start, stop and restart only the disposable local service fixture
         if: >-
           ${{ !cancelled() && matrix.suite == 'history' &&
               (github.event_name != 'pull_request' ||
