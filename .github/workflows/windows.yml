@@ -125,6 +125,9 @@ jobs:
       - name: Exercise process-cost collector without running a comparison
         if: ${{ !cancelled() && matrix.suite == 'history' }}
         run: ./ci/benchmark.ps1
+      - name: Exercise the independent explicit process-set check
+        if: ${{ !cancelled() && matrix.suite == 'history' }}
+        run: ./ci/benchmark.ps1 -ExplicitSet
       # Read-only UI milestones still run packaged menu checks. Run the
       # isolated SCM mutation fixture for its own milestones and main CI.
       - name: Start, stop and restart only the disposable local service fixture
