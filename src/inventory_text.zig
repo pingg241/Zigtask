@@ -59,20 +59,24 @@ pub fn serviceDetails(allocator: std.mem.Allocator, entry: *const service_model.
     }, 0);
 }
 
+pub fn serviceState(state: service_model.State) [:0]const u16 {
+    return switch (state) {
+        .stopped => w("Stopped"),
+        .start_pending => w("Starting"),
+        .stop_pending => w("Stopping"),
+        .running => w("Running"),
+        .continue_pending => w("Resuming"),
+        .pause_pending => w("Pausing"),
+        .paused => w("Paused"),
+        .unknown => w("--"),
+    };
+}
+
 pub fn serviceCell(row: *const service_model.Row, column: i32, buf: []u16) []const u16 {
     return switch (column) {
         0 => row.key.get(),
         1 => row.display.get(),
-        2 => switch (row.state) {
-            .stopped => w("Stopped"),
-            .start_pending => w("Starting"),
-            .stop_pending => w("Stopping"),
-            .running => w("Running"),
-            .continue_pending => w("Resuming"),
-            .pause_pending => w("Pausing"),
-            .paused => w("Paused"),
-            .unknown => w("--"),
-        },
+        2 => serviceState(row.state),
         3 => if (row.pid) |pid| win.decimal("{d}", .{pid}, buf) else w("--"),
         else => w(""),
     };
