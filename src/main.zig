@@ -2672,6 +2672,39 @@ fn smokeDetailsDialog() bool {
     return c.zt_test_readonly_details(app.window, text.ptr, @intCast(text.len)) != 0;
 }
 
+fn smokeAdapterDetails(table: *const devices.Table) void {
+    var live_address = false;
+    for (table.items(), 0..) |entry, index| {
+        if (entry.kind != .network) continue;
+        setInventorySelection(app.device_list, table.count, index);
+        smokePage(device_details_id, app.device_details_button);
+        smokeExpect(if (app.device_pending) |pending| pending == .adapter and pending.adapter == entry.id else false, "adapter details did not queue its selected stable LUID");
+        if (queryAdapter(entry.id)) |addresses| {
+            live_address = addresses.v4[0] != 0 or addresses.v6[0] != 0;
+            if (live_address) {
+                var address_text: [96]u16 = undefined;
+                const summary = adapterDetailsText(addresses, &address_text);
+                smokeExpect(std.mem.indexOf(u16, summary, w("IPv4")) != null and std.mem.indexOf(u16, summary, w("IPv6")) != null, "native adapter address formatting lost a family");
+            }
+        }
+        break;
+    }
+    if (live_address) smokeLog("Native adapter details read the selected local LUID without exposing addresses\r\n") else smokeLog("No hosted physical adapter address available to exercise\r\n");
+    var loopback: u64 = 0;
+    if (c.zt_test_loopback_luid(&loopback) != 0) {
+        const lookup = if (queryAdapter(loopback)) |read|
+            std.mem.eql(u16, std.mem.sliceTo(&read.v4, 0), w("127.0.0.1")) or
+                std.mem.eql(u16, std.mem.sliceTo(&read.v6, 0), w("::1"))
+        else
+            false;
+        var absent: [96]u16 = undefined;
+        const empty = AdapterReading{ .v4 = @splat(0), .v6 = @splat(0) };
+        const fallback = std.mem.eql(u16, adapterDetailsText(empty, &absent), w("IPv4 --   IPv6 --"));
+        smokeExpect(lookup and fallback, "native LUID lookup did not return the loopback or distinguish absent IP families");
+        if (lookup and fallback) smokeLog("Native adapter address lookup verified on Windows loopback without sending packets\r\n");
+    } else smokeLog("Windows loopback interface was not available to the address fixture\r\n");
+}
+
 fn smokeCheck() void {
     const row = snapshot().lookup(c.GetCurrentProcessId());
     const metrics = if (row) |self| self.counters.id.born != 0 and self.cpu != null and self.memory != null else false;
@@ -2957,23 +2990,7 @@ fn smokeCheck() void {
         } else smokeLog("Physical disk metadata unavailable to hosted account; fixture formatting checked\r\n");
         break;
     }
-    var live_address = false;
-    for (table.items(), 0..) |entry, index| {
-        if (entry.kind != .network) continue;
-        setInventorySelection(app.device_list, table.count, index);
-        smokePage(device_details_id, app.device_details_button);
-        smokeExpect(if (app.device_pending) |pending| pending == .adapter and pending.adapter == entry.id else false, "adapter details did not queue its selected stable LUID");
-        if (queryAdapter(entry.id)) |addresses| {
-            live_address = addresses.v4[0] != 0 or addresses.v6[0] != 0;
-            if (live_address) {
-                var address_text: [96]u16 = undefined;
-                const summary = adapterDetailsText(addresses, &address_text);
-                smokeExpect(std.mem.indexOf(u16, summary, w("IPv4")) != null and std.mem.indexOf(u16, summary, w("IPv6")) != null, "native adapter address formatting lost a family");
-            }
-        }
-        break;
-    }
-    if (live_address) smokeLog("Native adapter details read the selected local LUID without exposing addresses\r\n") else smokeLog("No hosted physical adapter address available to exercise\r\n");
+    smokeAdapterDetails(table);
     smokePage(users_id, app.users_tab);
     smokeExpect(app.device_track.kind() == null and c.IsWindowVisible(app.device_graph) == 0, "device history did not stop on page leave");
     const user_rows = &app.user_rows[app.front];

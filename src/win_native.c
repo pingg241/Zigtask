@@ -71,6 +71,21 @@ int zt_adapter_addresses(UINT64 luid, WCHAR *ipv4, DWORD v4_capacity, WCHAR *ipv
     return 0;
 }
 
+int zt_test_loopback_luid(UINT64 *out) {
+    MIB_IF_TABLE2 *table = NULL;
+    if (!out || GetIfTable2(&table) != NO_ERROR || !table) return 0;
+    int found = 0;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const MIB_IF_ROW2 *row = &table->Table[i];
+        if (row->Type != IF_TYPE_SOFTWARE_LOOPBACK || row->OperStatus != IfOperStatusUp) continue;
+        *out = row->InterfaceLuid.Value;
+        found = 1;
+        break;
+    }
+    FreeMibTable(table);
+    return found;
+}
+
 /* This predefined registry handle is a Win32 pseudo-handle, not an aligned pointer. */
 HKEY zt_current_user_key(void) { return HKEY_CURRENT_USER; }
 
