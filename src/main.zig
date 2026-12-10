@@ -593,15 +593,19 @@ fn setHandleSampling(page: Page) void {
     app.wants_handles.store(page == .processes and columnWidth(@backingInt(Column.handles)) > 0, .release);
 }
 
-fn viewPreferences() view_prefs.Preferences {
+fn hiddenProcessColumns() Column.Hidden {
     var hidden: Column.Hidden = 0;
     for (Column.fixed_count..Column.count) |i| {
         if (columnWidth(i) == 0) hidden |= @as(Column, @fromBackingInt(@intCast(i))).bit();
     }
+    return hidden;
+}
+
+fn viewPreferences() view_prefs.Preferences {
     return .{
         .topmost = isTopmost(),
         .pause_minimized = app.pause_minimized,
-        .hidden_columns = hidden,
+        .hidden_columns = hiddenProcessColumns(),
         .speed = app.last_running_speed,
     };
 }
@@ -1876,12 +1880,17 @@ fn contextRow(index: usize) ?*const sampler.Row {
 
 const ContextAnchor = struct { index: usize, point: c.POINT };
 
-fn contextAnchor(list: c.HWND, visible: usize, lp: c.LPARAM) ?ContextAnchor {
+fn contextPoint(lp: c.LPARAM) c.POINT {
     const bits: usize = @bitCast(lp);
-    const x: c.LONG = @as(i16, @bitCast(@as(u16, @truncate(bits))));
-    const y: c.LONG = @as(i16, @bitCast(@as(u16, @truncate(bits >> 16))));
-    var anchor: c.POINT = .{ .x = x, .y = y };
-    const keyboard = x == -1 and y == -1;
+    return .{
+        .x = @as(i16, @bitCast(@as(u16, @truncate(bits)))),
+        .y = @as(i16, @bitCast(@as(u16, @truncate(bits >> 16)))),
+    };
+}
+
+fn contextAnchor(list: c.HWND, visible: usize, lp: c.LPARAM) ?ContextAnchor {
+    var anchor = contextPoint(lp);
+    const keyboard = anchor.x == -1 and anchor.y == -1;
     const index = if (keyboard)
         c.SendMessageW(list, c.LVM_GETNEXTITEM, std.math.maxInt(usize), c.LVNI_SELECTED)
     else blk: {
@@ -1901,6 +1910,27 @@ fn contextAnchor(list: c.HWND, visible: usize, lp: c.LPARAM) ?ContextAnchor {
         if (c.ClientToScreen(list, &anchor) == 0) return null;
     } else setInventorySelection(list, visible, @intCast(index));
     return .{ .index = @intCast(index), .point = anchor };
+}
+
+fn columnMenuAnchor(sender: c.HWND, point: c.POINT) ?c.POINT {
+    if (app.page != .processes or app.list == null) return null;
+    const header = headerOf(app.list) orelse return null;
+    if (sender != header and sender != app.list) return null;
+    var rect: c.RECT = undefined;
+    if (c.GetWindowRect(header, &rect) == 0 or c.IsWindowVisible(header) == 0) return null;
+    if (point.x == -1 and point.y == -1)
+        return if (sender == header) .{ .x = rect.left, .y = rect.bottom } else null;
+    return if (c.PtInRect(&rect, point) != 0) point else null;
+}
+
+fn contextColumns(point: c.POINT) void {
+    const menu = menus.createColumnMenu(hiddenProcessColumns()) orelse return;
+    defer _ = c.DestroyMenu(menu);
+    const raw = c.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON | c.TPM_NONOTIFY, point.x, point.y, 0, app.window, null);
+    if (raw <= 0 or app.page != .processes) return;
+    if (menus.command(@intCast(raw))) |choice| {
+        if (choice == .column) _ = c.SendMessageW(app.window, c.WM_COMMAND, @intCast(raw), 0);
+    }
 }
 
 fn contextProcess(lp: c.LPARAM) void {
@@ -2520,6 +2550,28 @@ fn smokeCpuTimeColumn() bool {
     return columnWidth(index) == 0 and app.sort.column == .name;
 }
 
+fn smokeColumnMenu() bool {
+    const header = headerOf(app.list) orelse return false;
+    var rect: c.RECT = undefined;
+    if (c.GetWindowRect(header, &rect) == 0) return false;
+    const top: c.POINT = .{ .x = rect.left + 1, .y = rect.top + 1 };
+    const below: c.POINT = .{ .x = rect.left + 1, .y = rect.bottom };
+    const keyboard: c.POINT = .{ .x = -1, .y = -1 };
+    if (columnMenuAnchor(header, top) == null or columnMenuAnchor(app.list, top) == null or
+        columnMenuAnchor(app.list, below) != null or columnMenuAnchor(app.list, keyboard) != null or
+        columnMenuAnchor(header, keyboard) == null) return false;
+    const mask = hiddenProcessColumns();
+    const popup = menus.createColumnMenu(mask) orelse return false;
+    defer _ = c.DestroyMenu(popup);
+    if (c.GetMenuItemCount(popup) != Column.count - Column.fixed_count) return false;
+    for (Column.fixed_count..Column.count) |i| {
+        const column: Column = @fromBackingInt(@as(u8, @intCast(i)));
+        const state = c.GetMenuState(popup, @intCast(column_command + i), c.MF_BYCOMMAND);
+        if (state == std.math.maxInt(c.UINT) or (state & c.MF_CHECKED != 0) != (mask & column.bit() == 0)) return false;
+    }
+    return true;
+}
+
 fn smokeHandlesColumn() bool {
     const index = @backingInt(Column.handles);
     if (columnWidth(index) != 0 or app.order.items.len < 2 or app.wants_handles.load(.acquire)) return false;
@@ -2828,6 +2880,9 @@ fn smokeCheck() void {
     smokeExpect(cpu_width > 0 and columnWidth(cpu_index) == 0, "View did not hide the process CPU column");
     smokePage(column_command + cpu_index, null);
     smokeExpect(columnWidth(cpu_index) > 0, "View did not restore the process CPU column");
+    const column_menu = smokeColumnMenu();
+    smokeExpect(column_menu, "Native column menu anchor or optional column states were incorrect");
+    if (column_menu) smokeLog("Native column picker geometry and checked menu items verified\r\n");
     const handles_column = smokeHandlesColumn();
     smokeExpect(handles_column and !app.wants_handles.load(.acquire), "Native Handles column did not format or sort live counts, hide, or turn sampling off");
     if (handles_column) smokeLog("Native optional Handles column verified with a positive local handle count\r\n");
@@ -3547,7 +3602,9 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 updateServices(serviceSelectionKey());
         },
         c.WM_CONTEXTMENU => {
-            if (app.page == .processes and wp == @intFromPtr(app.list)) contextProcess(lp) else if (app.page == .services and wp == @intFromPtr(app.services_list))
+            if (columnMenuAnchor(@ptrFromInt(wp), contextPoint(lp))) |point| contextColumns(point) else if (app.page == .processes and wp == @intFromPtr(app.list))
+                contextProcess(lp)
+            else if (app.page == .services and wp == @intFromPtr(app.services_list))
                 contextService(lp)
             else
                 return c.DefWindowProcW(h, msg, wp, lp);
