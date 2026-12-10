@@ -8,6 +8,7 @@ const view = @import("view.zig");
 const series = @import("history.zig");
 const launch = @import("launch.zig");
 const performance = @import("performance.zig");
+const throughput = @import("throughput.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
 const list_id = 101;
@@ -32,6 +33,7 @@ const App = struct {
     page: Page = .processes,
     history: series.History = .{},
     cpu_count: u32 = 0,
+    io: [2]throughput.Reading = .{ .{}, .{} },
     graph_painted: bool = false,
     font: c.HFONT = null,
     dpi: u32 = 96,
@@ -54,11 +56,14 @@ fn snapshot() *sampler.Snapshot {
 }
 
 fn worker() void {
+    var collector: throughput.Sampler = .{};
+    defer collector.deinit(alloc);
     while (true) {
         if (c.WaitForSingleObject(app.wake, c.INFINITE) != c.WAIT_OBJECT_0) return;
         if (app.stopping.load(.acquire)) return;
         const back = &app.snapshots[app.front ^ 1];
         const ok = if (back.collect(snapshot(), alloc)) |_| true else |_| false;
+        app.io[app.front ^ 1] = collector.collect(alloc);
         app.completed.store(true, .release);
         if (c.PostMessageW(app.window, ready, @intFromBool(ok), 0) == 0) return;
     }
@@ -108,7 +113,7 @@ fn controls() !void {
     app.processes_tab = try child(w("BUTTON"), w("Processes"), c.WS_TABSTOP, processes_id);
     app.performance_tab = try child(w("BUTTON"), w("Performance"), c.WS_TABSTOP, performance_id);
     app.system = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
-    app.graph = try child(graph_class, w("CPU and memory history"), 0, 0);
+    app.graph = try child(graph_class, w("CPU, memory, disk and network history"), 0, 0);
     app.label = try child(w("STATIC"), w("Search"), 0, 0);
     app.edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, search_id);
     _ = c.SendMessageW(app.edit, c.EM_LIMITTEXT, 255, 0);
@@ -138,7 +143,9 @@ fn switchPage(page: Page) void {
 fn updatePerformance() void {
     const uptime = c.GetTickCount64() / 1000;
     var buf: [160]u16 = undefined;
-    _ = c.SetWindowTextW(app.system, win.decimal("Logical processors  {d}     Uptime  {d}d {d}h {d}m", .{ app.cpu_count, uptime / 86400, uptime / 3600 % 24, uptime / 60 % 60 }, &buf).ptr);
+    var count_buf: [24]u8 = undefined;
+    const adapters = if (app.io[app.front].adapters) |n| std.mem.print(&count_buf, "{d}", .{n}) catch "?" else "--";
+    _ = c.SetWindowTextW(app.system, win.decimal("Logical processors  {d}     Uptime  {d}d {d}h {d}m     Active physical adapters  {s}", .{ app.cpu_count, uptime / 86400, uptime / 3600 % 24, uptime / 60 % 60, adapters }, &buf).ptr);
     _ = c.InvalidateRect(app.graph, null, 1);
 }
 
@@ -289,12 +296,19 @@ fn smokeCheck() void {
     const row = snapshot().lookup(c.GetCurrentProcessId());
     const metrics = if (row) |self| self.counters.id.born != 0 and self.cpu != null and self.memory != null else false;
     const current = snapshot().memory != null and snapshot().cpu != null;
-    if ((!metrics or !current) and app.observations < 5) return;
+    const io = app.io[app.front];
+    const net_ok = if (io.adapters) |n| n == 0 or (io.network.first != null and io.network.second != null) else false;
+    const sampled_io = io.disk.first != null and io.disk.second != null and net_ok;
+    if ((!metrics or !current or !sampled_io) and app.observations < 6) return;
 
     app.passed = true;
     smokeExpect(c.IsWindowVisible(app.window) != 0, "top-level window not visible");
     smokeExpect(metrics, "current process identity, CPU or working set missing");
     smokeExpect(current, "system CPU or memory missing");
+    smokeExpect(io.disk.first != null and io.disk.second != null, "disk read or write rate missing");
+    smokeExpect(net_ok, "network enumeration or active adapter throughput missing");
+    if (io.adapters == 0) smokeLog("Network enumeration succeeded; no active physical Ethernet or Wi-Fi adapter\r\n");
+    if (io.network.first != null and io.network.second != null) smokeLog("Live Ethernet/Wi-Fi receive and send rates sampled\r\n");
     if (row) |self| {
         var path: [32768]u16 = undefined;
         smokeExpect(sampler.pathFor(self.counters.id, &path) != null, "current process path missing");
@@ -315,13 +329,14 @@ fn smokeCheck() void {
     if (app.history.count > 0) {
         const last = app.history.at(app.history.count - 1);
         smokeExpect(last.cpu != null and last.ram != null and app.cpu_count > 0, "current CPU, RAM or logical processor data missing");
+        smokeExpect(last.disk.first != null and (io.adapters == 0 or last.network.first != null), "missing I/O samples in displayed history");
     }
     _ = c.RedrawWindow(app.graph, null, null, c.RDW_INVALIDATE | c.RDW_UPDATENOW);
     smokeExpect(app.graph_painted, "performance graph did not receive WM_PAINT");
     smokePage(processes_id, app.processes_tab);
     smokeExpect(app.page == .processes and c.IsWindowVisible(app.list) != 0 and c.IsWindowVisible(app.graph) == 0, "switch back to processes");
 
-    if (app.passed) smokeLog("PASS: live process samples, filter, list and painted performance history\r\n");
+    if (app.passed) smokeLog("PASS: live process samples, filter, list and painted CPU, memory, disk and network history\r\n");
     _ = c.PostMessageW(app.window, c.WM_CLOSE, 0, 0);
 }
 
@@ -389,6 +404,8 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 const s = snapshot();
                 app.history.push(.{
                     .cpu = s.cpu,
+                    .disk = app.io[app.front].disk,
+                    .network = app.io[app.front].network,
                     .ram = if (s.memory) |m| model.percent(m.ullTotalPhys -| m.ullAvailPhys, m.ullTotalPhys) else null,
                 });
                 if (app.page == .performance) updatePerformance();
