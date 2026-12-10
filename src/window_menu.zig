@@ -91,7 +91,7 @@ pub fn attach(window: c.HWND) !Handles {
     return .{ .refresh = popup, .view = display };
 }
 
-pub const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal, io_monitor };
+pub const ProcessCommand = enum(u32) { details = 1, copy_pid, copy_name, services, reveal, io_monitor, endpoints };
 
 pub fn createProcessMenu(has_identity: bool) ?c.HMENU {
     const menu = c.CreatePopupMenu() orelse return null;
@@ -101,7 +101,8 @@ pub fn createProcessMenu(has_identity: bool) ?c.HMENU {
         c.AppendMenuW(menu, c.MF_STRING, @backingInt(ProcessCommand.copy_name), w("Copy &name")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.services), w("Go to &services")) == 0 or
         c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.reveal), w("Open file &location")) == 0 or
-        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.io_monitor), w("Monitor process &I/O")) == 0)
+        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.io_monitor), w("Monitor process &I/O")) == 0 or
+        c.AppendMenuW(menu, detail_flags, @backingInt(ProcessCommand.endpoints), w("Show local &endpoints")) == 0)
     {
         _ = c.DestroyMenu(menu);
         return null;
