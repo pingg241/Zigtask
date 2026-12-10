@@ -132,6 +132,7 @@ const App = struct {
     device_track: device_history.Track = .{},
     device_graph_painted: bool = false,
     graph_high_contrast: bool = false,
+    accessibility: ?*anyopaque = null,
     users_tab: c.HWND = null,
     users_list: c.HWND = null,
     users_summary: c.HWND = null,
@@ -661,6 +662,34 @@ fn controls() !void {
     fonts();
     layout();
     switchPage(.processes);
+}
+
+const AccessibleLabel = struct { window: c.HWND, caption: [:0]const u16 };
+
+fn accessibleLabels() [8]AccessibleLabel {
+    return .{
+        .{ .window = app.edit, .caption = w("Filter processes by name or PID") },
+        .{ .window = app.services_filter, .caption = w("Filter Windows services") },
+        .{ .window = app.startup_filter, .caption = w("Filter startup entries, sources or commands") },
+        .{ .window = app.file_edit, .caption = w("Absolute path to a local file") },
+        .{ .window = app.list, .caption = w("Process list") },
+        .{ .window = app.services_list, .caption = w("Windows services list") },
+        .{ .window = app.startup_list, .caption = w("Startup entries list") },
+        .{ .window = app.users_list, .caption = w("Local Windows sessions list") },
+    };
+}
+
+fn nameAccessibleControls() void {
+    const annotations = c.zt_accessible_begin() orelse return;
+    app.accessibility = annotations;
+    for (accessibleLabels()) |label| _ = c.zt_accessible_name(annotations, label.window, label.caption.ptr);
+}
+
+fn clearAccessibleControls() void {
+    const annotations = app.accessibility orelse return;
+    app.accessibility = null;
+    for (accessibleLabels()) |label| c.zt_accessible_clear(annotations, label.window);
+    c.zt_accessible_end(annotations);
 }
 
 fn makeList(id: usize, comptime titles: anytype, comptime widths: anytype, comptime first_numeric: usize) !c.HWND {
@@ -2137,6 +2166,10 @@ fn smokeCheck() void {
     if ((!metrics or !current or !sampled_io) and app.observations < 6) return;
 
     app.passed = true;
+    var names_match = app.accessibility != null;
+    for (accessibleLabels()) |label| names_match = c.zt_accessible_name_matches(label.window, label.caption.ptr) != 0 and names_match;
+    smokeExpect(names_match, "native accessibility client did not read the expected control names");
+    if (names_match) smokeLog("Native MSAA client read all eight annotated control names\r\n");
     const details_dialog = smokeDetailsDialog();
     smokeExpect(details_dialog, "native read-only details did not retain or select long text");
     if (details_dialog) smokeLog("Native read-only details retained and selected 36000 UTF-16 units without clipboard access\r\n");
@@ -2839,7 +2872,10 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 if (app.smoke) smokeLog("Sample failed; waiting for another attempt\r\n");
             }
         },
-        c.WM_DESTROY => c.PostQuitMessage(0),
+        c.WM_DESTROY => {
+            clearAccessibleControls();
+            c.PostQuitMessage(0);
+        },
         else => return c.DefWindowProcW(h, msg, wp, lp),
     }
     return 0;
@@ -2951,6 +2987,7 @@ fn run() !void {
     app.dpi = c.GetDpiForWindow(app.window);
     app.window_menus = try menus.attach(app.window);
     try controls();
+    nameAccessibleControls();
     defer if (app.font != null) {
         _ = c.DeleteObject(app.font);
     };
