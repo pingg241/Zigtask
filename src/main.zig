@@ -1659,10 +1659,20 @@ fn runNewTask() void {
         _ = c.MessageBoxW(app.window, w("The file picker did not return a program."), w("Run task"), c.MB_OK);
         return;
     }) orelse return;
-    const prompt = std.mem.concatWithSentinel(alloc, u16, &.{ w("Run this program as the current user?\r\n\r\n"), path }, 0) catch return;
+    var args_buf: [1024]u16 = undefined;
+    const args = (task_launcher.arguments(app.window, &args_buf) catch {
+        _ = c.MessageBoxW(app.window, w("The arguments dialog could not open."), w("Run task"), c.MB_OK);
+        return;
+    }) orelse return;
+    const prompt = std.mem.concatWithSentinel(alloc, u16, &.{
+        w("Run this program as the current user?\r\n\r\n"),
+        path,
+        if (args.len > 0) w("\r\n\r\nArguments: ") else w(""),
+        args,
+    }, 0) catch return;
     defer alloc.free(prompt);
     if (c.MessageBoxW(app.window, prompt.ptr, w("Confirm Run task"), c.MB_YESNO | c.MB_DEFBUTTON2) != c.IDYES) return;
-    const process = task_launcher.spawn(alloc, path, false) catch {
+    const process = task_launcher.spawn(alloc, path, .{ .user = args }) catch {
         _ = c.MessageBoxW(app.window, w("Could not start that local executable."), w("Run task"), c.MB_OK | c.MB_ICONWARNING);
         return;
     };
@@ -1678,7 +1688,21 @@ fn smokeEndTask() void {
         smokeExpect(false, "smoke could not identify its own executable");
         return;
     }
-    const child_info = task_launcher.spawn(alloc, path[0..len :0], true) catch {
+    smokeExpect(c.zt_argument_template_valid(app.window) != 0, "could not create the native argument dialog controls");
+    const probe = task_launcher.spawn(alloc, path[0..len :0], .{ .user = w("--argument-probe") }) catch {
+        smokeExpect(false, "could not launch owned executable with optional argument");
+        return;
+    };
+    _ = c.CloseHandle(probe.hThread);
+    const waited = c.WaitForSingleObject(probe.hProcess, 5000);
+    var probe_exit: c.DWORD = 0;
+    const passed_probe = waited == c.WAIT_OBJECT_0 and c.GetExitCodeProcess(probe.hProcess, &probe_exit) != 0 and probe_exit == 42;
+    if (waited == c.WAIT_TIMEOUT) _ = c.TerminateProcess(probe.hProcess, 1);
+    _ = c.CloseHandle(probe.hProcess);
+    smokeExpect(passed_probe, "explicit argument tail did not reach the owned executable");
+    if (passed_probe) smokeLog("Native explicit argument tail reached owned probe executable\r\n");
+
+    const child_info = task_launcher.spawn(alloc, path[0..len :0], .disposable_fixture) catch {
         smokeExpect(false, "smoke could not start the disposable executable through the task launcher");
         return;
     };
@@ -2427,6 +2451,7 @@ pub fn wWinMain(_: std.os.windows.HINSTANCE, _: ?std.os.windows.HINSTANCE, comma
         return 0;
     }
     initApp();
+    if (mode == .argument_probe) return 42;
     app.smoke = mode == .smoke;
     app.allow_end_task = mode == .allow_end_task;
     app.allow_priority = mode == .allow_priority;

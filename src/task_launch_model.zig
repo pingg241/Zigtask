@@ -11,12 +11,22 @@ pub fn canLaunch(path: []const u16) bool {
     return true;
 }
 
-// Only fixed internal modes may append arguments; the UI passes none and
-// never asks a shell to parse a command line.
-pub fn command(allocator: std.mem.Allocator, path: []const u16, internal_flag: bool) ![:0]u16 {
+pub const Args = union(enum) { user: []const u16, disposable_fixture };
+
+/// The exact executable is passed separately to CreateProcessW. The app reads
+/// the user's optional raw Windows argument tail; no shell expands it for us.
+pub fn command(allocator: std.mem.Allocator, path: []const u16, args: Args) ![:0]u16 {
     if (!canLaunch(path)) return error.InvalidExecutablePath;
     const wide = std.unicode.utf8ToUtf16LeStringLiteral;
-    return std.mem.concatWithSentinel(allocator, u16, &.{ wide("\""), path, if (internal_flag) wide("\" --disposable-child") else wide("\"") }, 0);
+    const tail = switch (args) {
+        .user => |str| blk: {
+            if (str.len > 1023) return error.ArgumentsTooLong;
+            for (str) |ch| if (ch < 0x20 and ch != '\t') return error.InvalidArguments;
+            break :blk str;
+        },
+        .disposable_fixture => wide("--disposable-child"),
+    };
+    return std.mem.concatWithSentinel(allocator, u16, &.{ wide("\""), path, wide("\""), if (tail.len > 0) wide(" ") else wide(""), tail }, 0);
 }
 
 test "run task accepts only ordinary absolute EXE paths" {
@@ -32,10 +42,22 @@ test "run task quotes paths with spaces and only appends the test flag explicitl
     const w = std.unicode.utf8ToUtf16LeStringLiteral;
     const alloc = std.testing.allocator;
     const path = w("C:\\Program Files\\Zigtask.exe");
-    const normal = try command(alloc, path, false);
+    const normal = try command(alloc, path, .{ .user = &.{} });
     defer alloc.free(normal);
-    const test_mode = try command(alloc, path, true);
+    const test_mode = try command(alloc, path, .disposable_fixture);
     defer alloc.free(test_mode);
     try std.testing.expectEqualSlices(u16, w("\"C:\\Program Files\\Zigtask.exe\""), normal);
     try std.testing.expectEqualSlices(u16, w("\"C:\\Program Files\\Zigtask.exe\" --disposable-child"), test_mode);
+}
+
+test "optional argument tail remains data after the exactly quoted executable" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    const a = std.testing.allocator;
+    const path = w("C:\\Program Files\\Example.exe");
+    const tail = w("--title \"My file\" & %TEMP%");
+    const full = try command(a, path, .{ .user = tail });
+    defer a.free(full);
+    try std.testing.expectEqualSlices(u16, w("\"C:\\Program Files\\Example.exe\" --title \"My file\" & %TEMP%"), full);
+    try std.testing.expectError(error.InvalidArguments, command(a, path, .{ .user = &.{ 'a', 0, 'b' } }));
+    try std.testing.expectError(error.InvalidArguments, command(a, path, .{ .user = &.{ 'a', '\n', 'b' } }));
 }
