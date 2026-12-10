@@ -5,15 +5,14 @@ version=$(tr -d '\r\n' < VERSION)
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
 tag="v$version"
 notes="docs/releases/$tag.md"
-zip="Zigtask-$tag-windows-x64.zip"
+x64="Zigtask-$tag-windows-x64.zip"
+arm64="Zigtask-$tag-windows-arm64.zip"
 repo="$GITHUB_REPOSITORY"
 [[ -s "$notes" ]]
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-(
-    cd dist
-    expected=$(sha256sum "$zip")
-    [[ "$expected" == "$(tr -d '\r' < SHA256SUMS.txt)" ]]
-)
+assets=$(mktemp -d)
+trap 'rm -rf -- "$assets"' EXIT
+python3 ci/assemble-release.py "$tag" dist "$assets"
 
 main=$(gh api "repos/$repo/commits/main" --jq .sha)
 if [[ "$main" != "$GITHUB_SHA" ]]; then
@@ -31,11 +30,11 @@ if [[ -n "$tags" ]]; then
     exit 1
 fi
 
-gh release create "$tag" "dist/$zip" dist/SHA256SUMS.txt --repo "$repo" \
+gh release create "$tag" "$assets/$x64" "$assets/$arm64" "$assets/SHA256SUMS.txt" --repo "$repo" \
     --target "$GITHUB_SHA" --title "Zigtask $tag" --notes-file "$notes" --draft
 draft=$(gh release view "$tag" --repo "$repo" --json isDraft,targetCommitish,assets)
-jq -e --arg sha "$GITHUB_SHA" --arg zip "$zip" \
-    '.isDraft and .targetCommitish == $sha and ([.assets[].name] | sort) == ([$zip,"SHA256SUMS.txt"] | sort)' <<< "$draft"
+jq -e --arg sha "$GITHUB_SHA" --arg x64 "$x64" --arg arm64 "$arm64" \
+    '.isDraft and .targetCommitish == $sha and ([.assets[].name] | sort) == ([$x64,$arm64,"SHA256SUMS.txt"] | sort)' <<< "$draft"
 main=$(gh api "repos/$repo/commits/main" --jq .sha)
 [[ "$main" == "$GITHUB_SHA" ]]
 if [[ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]]; then

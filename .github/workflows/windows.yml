@@ -51,7 +51,8 @@ jobs:
 
   arm64_preview:
     if: >-
-      github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
       (github.event.pull_request.head.ref == 'dot/arm64-build' ||
        github.event.pull_request.head.ref == 'dot/next-preview' ||
        github.event.pull_request.head.ref == 'dot/process-details-extra' ||
@@ -70,7 +71,8 @@ jobs:
        github.event.pull_request.head.ref == 'dot/integrated-desktop-validation' ||
        github.event.pull_request.head.ref == 'dot/system-resource-totals' ||
        github.event.pull_request.head.ref == 'dot/verified-parent-navigation' ||
-       github.event.pull_request.head.ref == 'dot/desktop-acceptance-candidate')
+       github.event.pull_request.head.ref == 'dot/desktop-acceptance-candidate' ||
+       github.event.pull_request.head.ref == 'dot/dual-arch-release-contract'))
     runs-on: windows-11-arm
     timeout-minutes: 25
     steps:
@@ -156,9 +158,35 @@ jobs:
         shell: bash
         run: python3 -m unittest discover -s tools/benchmark
 
+  release_bundle_review:
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'dot/dual-arch-release-contract'
+    needs: [executable, arm64_preview]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-x64-${{ github.sha }}
+          path: dist/x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-arm64-${{ github.sha }}
+          path: dist/arm64
+      - name: Verify the two native artifacts and prepare the checksum set without publishing
+        shell: bash
+        run: |
+          python3 ci/assemble-release.py "v$(tr -d '\r\n' < VERSION)" dist verified
+          (cd verified && sha256sum -c SHA256SUMS.txt)
+          echo "PASS: dual Windows release assets verified; no tag or release created"
+
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [executable, suite, release_contract]
+    needs: [executable, arm64_preview, suite, release_contract]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -173,7 +201,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Zigtask-windows-x64-${{ github.sha }}
-          path: dist
+          path: dist/x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-arm64-${{ github.sha }}
+          path: dist/arm64
       - name: Publish the tested version if not already released
         env:
           GH_TOKEN: ${{ github.token }}
