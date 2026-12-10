@@ -8,13 +8,14 @@ pub const Column = enum(u8) {
     threads,
     private_commit,
     parent_pid,
+    cpu_time,
 
-    pub const titles = .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)", "Parent PID" };
-    pub const widths = [_]i32{ 220, 78, 82, 145, 84, 155, 104 };
+    pub const titles = .{ "Process name", "PID", "CPU %", "Working set (MiB)", "Threads", "Private commit (MiB)", "Parent PID", "CPU time" };
+    pub const widths = [_]i32{ 220, 78, 82, 145, 84, 155, 104, 112 };
     pub const count = @typeInfo(Column).@"enum".field_names.len;
     pub const fixed_count = 2;
     pub const Hidden = @Int(.unsigned, count - fixed_count);
-    pub const default_hidden = Column.parent_pid.bit();
+    pub const default_hidden = Column.parent_pid.bit() | Column.cpu_time.bit();
 
     pub fn bit(self: Column) Hidden {
         const shift = @backingInt(self);
@@ -27,7 +28,7 @@ pub const Sort = struct {
 
     pub fn click(self: *Sort, column: Column) void {
         self.descending = if (self.column == column) !self.descending else switch (column) {
-            .cpu, .memory, .threads, .private_commit => true,
+            .cpu, .memory, .threads, .private_commit, .cpu_time => true,
             else => false,
         };
         self.column = column;
@@ -42,6 +43,15 @@ pub const Sort = struct {
 pub fn metricLess(sort: Sort, a: anytype, b: @TypeOf(a), a_pid: u32, b_pid: u32) bool {
     if (a == null or b == null) return if (a == null and b == null) a_pid < b_pid else a != null;
     return sort.precedes(std.math.order(a.?, b.?), a_pid, b_pid);
+}
+
+pub fn cpuDuration(ticks_100ns: u64) struct { hours: u64, minutes: u8, seconds: u8 } {
+    const seconds = ticks_100ns / 10_000_000;
+    return .{
+        .hours = seconds / 3600,
+        .minutes = @intCast(seconds / 60 % 60),
+        .seconds = @intCast(seconds % 60),
+    };
 }
 
 pub fn pidMatches(pid: u32, term: []const u16) bool {
@@ -81,4 +91,13 @@ test "PID filter is exact and handles invalid and overflowing input" {
     try std.testing.expect(!pidMatches(420, w("42")));
     try std.testing.expect(!pidMatches(1, w("4294967297")));
     try std.testing.expect(!pidMatches(1, w("x")));
+}
+
+test "CPU time uses total hours without overflow or day wrapping" {
+    const day_plus = cpuDuration((25 * 3600 + 4 * 60 + 7) * 10_000_000 + 9_999_999);
+    try std.testing.expectEqual(@as(u64, 25), day_plus.hours);
+    try std.testing.expectEqual(@as(u8, 4), day_plus.minutes);
+    try std.testing.expectEqual(@as(u8, 7), day_plus.seconds);
+    try std.testing.expectEqual(@as(u64, 0), cpuDuration(9_999_999).hours);
+    try std.testing.expectEqual(@as(u64, 512409557), cpuDuration(std.math.maxInt(u64)).hours);
 }
