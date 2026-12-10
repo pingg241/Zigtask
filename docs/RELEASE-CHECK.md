@@ -1,26 +1,25 @@
 # Cumulative v0.2.0 review
 
-The cumulative integration draft is the proposed first release, not a release
-and not approval to merge. It incorporates the staged feature branches up
-through the logical-CPU batch. If v0.2.0 is already published, do not reuse it
-for a different build; select a new version and update the notes.
+The main-target integration draft is a preview for review. Neither its opening
+nor a green check approves a merge or creates a release.
 
-1. Review the exact integration head against `main` and the included
-   scope in [the notes](releases/v0.2.0.md). Keep the feature previews
-   as intermediate checks rather than treating them as the final build.
-2. Review the Windows job logs for the integration head: all independent
-   suites, release-contract tests, checksum packaging, and smoke run of the exact extracted EXE.
-   The publish job should be skipped on the PR. This does not substitute
-   for [desktop and hardware checks](PARITY.md).
-3. Only after the intended scope is approved, merge the integration once.
-   Applying the CPU/memory-only PR first can publish v0.2.0 without the
-   later changes. Do not try to replace an already published tag.
-4. Verify the new push-to-main workflow used the actual main SHA and all
-   required jobs passed. After the automated publish step, compare
-   `refs/tags/v0.2.0` with that SHA and check both released assets. The
-   released ZIP must match its checksum. No manual tag movement or silent
-   replacement of existing assets.
+1. Compare the exact integration head against `main`. Read the
+   [release notes](releases/v0.2.0.md) and
+   [desktop acceptance checklist](PREVIEW-ACCEPTANCE.md). Use the intermediate
+   feature checks as evidence, not as permission to publish.
+2. Confirm the native x64 and ARM64 checks on the intended build, independent
+   test suites, extract-and-run smoke tests and the combined checksum check.
+   A main-target draft may reuse the byte-identical ARM64 native preview as
+   review evidence. The publish job must remain skipped on pull requests.
+3. Obtain explicit approval before merging. A merge changes `main` and can
+   trigger the automatic publication workflow. Do not merge partial stacks,
+   retag a prior release or replace assets. If `v0.2.0` is already used, choose
+   a new version and update its notes rather than reusing the tag.
+4. After an approved main push, verify the workflow tested the actual
+   `main` commit on both architectures. Check the new release tag points at
+   that commit and that the released x64 ZIP, ARM64 ZIP and their shared
+   `SHA256SUMS.txt` match the verified artifacts.
 
-If Windows 10/11 hardware results or a performance claim are needed for the
-release description, collect them first under the separate benchmark and
-hardware protocols. A green hosted workflow does not produce those results.
+A green hosted workflow does not cover physical GPU or display hardware,
+Narrator, or an equal-conditions performance comparison. Keep these results
+and limitations separate from packaging.
