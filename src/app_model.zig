@@ -11,6 +11,7 @@ pub const Row = struct {
     cpu: ?u16,
     memory: ?u64,
     totals: History.Totals = .{},
+    observed_group_delta: ?u64 = null,
 };
 
 pub const Group = struct {
@@ -19,12 +20,15 @@ pub const Group = struct {
     windows: usize,
     cpu: ?u16,
     memory: ?u64,
+    observed_delta: ?u64 = null,
+    totals: History.Totals = .{},
 
     fn add(self: *Group, row: *const Row) void {
         self.processes += 1;
         self.windows +|= row.windows;
         self.cpu = if (self.cpu != null and row.cpu != null) @min(1000, self.cpu.? +| row.cpu.?) else null;
         self.memory = if (self.memory != null and row.memory != null) self.memory.? +| row.memory.? else null;
+        if (row.observed_group_delta) |delta| self.observed_delta = (self.observed_delta orelse 0) +| delta;
     }
 };
 
@@ -88,7 +92,14 @@ pub const Table = struct {
     }
 
     fn appendGroup(self: *Table, i: usize, row: *const Row) void {
-        self.groups[self.group_count] = .{ .first = @intCast(i), .windows = row.windows, .cpu = row.cpu, .memory = row.memory };
+        self.groups[self.group_count] = .{
+            .first = @intCast(i),
+            .windows = row.windows,
+            .cpu = row.cpu,
+            .memory = row.memory,
+            .observed_delta = row.observed_group_delta,
+            .totals = row.totals,
+        };
         self.group_count += 1;
     }
 
@@ -115,6 +126,57 @@ test "application windows count once per process without multiplying resources" 
     try std.testing.expectEqual(@as(?u64, 88), list.items()[0].memory);
     try std.testing.expectEqual(@as(?u16, 42), list.items()[0].cpu);
 }
+
+/// Group CPU only for the same verified process under the same exact app ID at both ends.
+pub fn observedGroupWork(previous: *const Table, row: *const Row, delta: ?u64) ?u64 {
+    const current_id = row.app_id.get();
+    if (!previous.grouped or previous.unavailable or current_id.len == 0) return null;
+    for (previous.items()) |*old| {
+        if (old.identity.same(row.identity) and std.mem.eql(u16, old.app_id.get(), current_id)) return delta;
+    }
+    return null;
+}
+
+pub const GroupHistory = struct {
+    pub const join_limit_ms = 8000;
+    entries: [Table.limit]Entry = undefined,
+    count: usize = 0,
+
+    const Entry = struct {
+        key: Text(160),
+        stamp: u64,
+        totals: History.Totals,
+    };
+
+    pub fn prune(self: *GroupHistory, now: u64) void {
+        var next: usize = 0;
+        for (self.entries[0..self.count]) |entry| {
+            if (now < entry.stamp or now - entry.stamp > History.keep_ms) continue;
+            self.entries[next] = entry;
+            next += 1;
+        }
+        self.count = next;
+    }
+
+    pub fn record(self: *GroupHistory, key: []const u16, now: u64, work: ?u64, simultaneous_memory: ?u64) History.Totals {
+        var owned: Text(160) = .{};
+        if (key.len == 0 or key.len > owned.data.len) return .{};
+        for (self.entries[0..self.count]) |*entry| {
+            if (!std.mem.eql(u16, key, entry.key.get())) continue;
+            if (now > entry.stamp) {
+                if (work) |delta| entry.totals.work = (entry.totals.work orelse 0) +| delta;
+                if (simultaneous_memory) |bytes| entry.totals.peak_memory = @max(entry.totals.peak_memory orelse 0, bytes);
+                entry.stamp = now;
+            }
+            return entry.totals;
+        }
+        if (self.count == self.entries.len) return .{};
+        owned.set(key);
+        self.entries[self.count] = .{ .key = owned, .stamp = now, .totals = .{ .peak_memory = simultaneous_memory } };
+        self.count += 1;
+        return self.entries[self.count - 1].totals;
+    }
+};
 
 pub const History = struct {
     pub const keep_ms = 300_000;
@@ -186,4 +248,33 @@ test "verified app groups merge exact identities only and preserve incomplete to
     try std.testing.expectEqual(@as(?u16, 450), table.groups[0].cpu);
     try std.testing.expectEqual(@as(?u64, null), table.groups[0].memory);
     try std.testing.expectEqual(@as(usize, 1), table.groups[1].processes);
+}
+
+test "app history counts only matching process identity and app ID between observations" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    var before: Table = .{};
+    const id: Identity = .{ .pid = 9, .born = 3 };
+    try std.testing.expect(before.add(id, w("A"), w("host.exe"), 0, null, w("Family!A")));
+    var now: Table = .{};
+    try std.testing.expect(now.add(id, w("A"), w("host.exe"), 0, null, w("Family!A")));
+    const current = &now.rows[0];
+    try std.testing.expectEqual(@as(?u64, null), observedGroupWork(&before, current, 17));
+    before.group();
+    try std.testing.expectEqual(@as(?u64, 17), observedGroupWork(&before, current, 17));
+    current.identity.born = 4;
+    try std.testing.expectEqual(@as(?u64, null), observedGroupWork(&before, current, 17));
+    current.identity.born = 3;
+    current.app_id.set(w("Family!B"));
+    try std.testing.expectEqual(@as(?u64, null), observedGroupWork(&before, current, 17));
+}
+
+test "observed app history survives new membership but doesn't duplicate work or guess a peak" {
+    const key = std.unicode.utf8ToUtf16LeStringLiteral("Family!A");
+    var h: GroupHistory = .{};
+    try std.testing.expectEqual(History.Totals{ .peak_memory = 40 }, h.record(key, 10, 9, 40));
+    try std.testing.expectEqual(History.Totals{ .work = 15, .peak_memory = 41 }, h.record(key, 11, 15, 41));
+    try std.testing.expectEqual(History.Totals{ .work = 15, .peak_memory = 41 }, h.record(key, 11, 99, 190));
+    try std.testing.expectEqual(History.Totals{ .work = 15, .peak_memory = 41 }, h.record(key, 100, null, null));
+    h.prune(History.keep_ms + 101);
+    try std.testing.expectEqual(@as(usize, 0), h.count);
 }
