@@ -12,6 +12,7 @@
 #include <pdhmsg.h>
 #include <wtsapi32.h>
 #include <winsvc.h>
+#include <dwmapi.h>
 #include <shlobj.h>
 
 /* Evaluate unsigned notification constants in the Windows headers. */
