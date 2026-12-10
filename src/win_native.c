@@ -235,6 +235,71 @@ int zt_test_readonly_details(HWND owner, const WCHAR *text, DWORD length) {
     return ok;
 }
 
+typedef struct {
+    const WCHAR *title;
+    void *context;
+    ZtLiveTextRead read;
+    BOOL timer;
+} ZtLiveText;
+
+enum { ZT_LIVE_LABEL = 1001, ZT_LIVE_TIMER = 1 };
+
+static int zt_update_live_text(HWND dialog, ZtLiveText *data) {
+    WCHAR text[192] = {0};
+    int keep = data->read(data->context, text, sizeof(text) / sizeof(text[0]));
+    return SetDlgItemTextW(dialog, ZT_LIVE_LABEL, text) && keep;
+}
+
+static INT_PTR CALLBACK zt_live_dialog(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INITDIALOG) {
+        ZtLiveText *data = (ZtLiveText *)lp;
+        SetWindowLongPtrW(dialog, DWLP_USER, (LONG_PTR)data);
+        SetWindowTextW(dialog, data->title);
+        if (zt_update_live_text(dialog, data) && data->timer &&
+            SetTimer(dialog, ZT_LIVE_TIMER, 1000, NULL) == 0)
+            SetDlgItemTextW(dialog, ZT_LIVE_LABEL, L"Windows could not start the process I/O timer.");
+        return TRUE;
+    }
+    if (msg == WM_TIMER && wp == ZT_LIVE_TIMER) {
+        ZtLiveText *data = (ZtLiveText *)GetWindowLongPtrW(dialog, DWLP_USER);
+        if (!data || !zt_update_live_text(dialog, data)) KillTimer(dialog, ZT_LIVE_TIMER);
+        return TRUE;
+    }
+    if (msg == WM_CLOSE || (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL))) {
+        KillTimer(dialog, ZT_LIVE_TIMER);
+        EndDialog(dialog, 1);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void zt_live_template(WORD *p) {
+    p = zt_dialog_header(p, 2, 272, 83, L"Process I/O");
+    zt_dialog_item(&p, SS_LEFT | SS_NOPREFIX, 8, 8, 256, 46, ZT_LIVE_LABEL, 0x0082, L"");
+    zt_dialog_item(&p, WS_TABSTOP | BS_DEFPUSHBUTTON, 208, 61, 56, 14, IDOK, 0x0080, L"Close");
+}
+
+int zt_show_live_text(HWND owner, const WCHAR *title, void *context, ZtLiveTextRead read) {
+    ZtLiveText data = {title, context, read, TRUE};
+    __declspec(align(4)) WORD tpl[512];
+    zt_live_template(tpl);
+    return DialogBoxIndirectParamW(GetModuleHandleW(NULL), (const DLGTEMPLATE *)tpl, owner,
+        zt_live_dialog, (LPARAM)&data) == 1;
+}
+
+int zt_test_live_text(HWND owner, void *context, ZtLiveTextRead read) {
+    ZtLiveText data = {L"Live text fixture", context, read, FALSE};
+    __declspec(align(4)) WORD tpl[512];
+    zt_live_template(tpl);
+    HWND dialog = CreateDialogIndirectParamW(GetModuleHandleW(NULL), (const DLGTEMPLATE *)tpl, owner,
+        zt_live_dialog, (LPARAM)&data);
+    if (!dialog) return 0;
+    int ok = GetDlgItem(dialog, IDOK) != NULL &&
+        GetWindowTextLengthW(GetDlgItem(dialog, ZT_LIVE_LABEL)) > 0;
+    DestroyWindow(dialog);
+    return ok;
+}
+
 int zt_open_startup_settings(HWND window) {
     return (INT_PTR)ShellExecuteW(window, L"open", L"ms-settings:startupapps", NULL, NULL, SW_SHOWNORMAL) > 32;
 }
