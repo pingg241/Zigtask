@@ -32,6 +32,18 @@ int zt_visit_interfaces(void *context, ZtVisitInterface visit);
 int zt_adapter_addresses(UINT64 luid, WCHAR *ipv4, DWORD v4_capacity, WCHAR *ipv6, DWORD v6_capacity);
 int zt_test_loopback_luid(UINT64 *out);
 
+typedef struct {
+    UINT64 luid;
+    UINT64 dedicated_video;
+    UINT64 dedicated_system;
+    UINT64 shared_system;
+    int software;
+    WCHAR description[128];
+} ZtGpuAdapter;
+
+/* Returns -1 on failure, otherwise the number of adapter descriptions filled. */
+int zt_gpu_adapters(ZtGpuAdapter *out, UINT capacity, int *truncated);
+
 /* Registry predefined handles are tagged values rather than aligned pointers. */
 HKEY zt_current_user_key(void);
 LSTATUS zt_open_startup_key(int current_user, int one_time, REGSAM view, HKEY *out);

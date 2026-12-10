@@ -38,12 +38,14 @@ const process_io = @import("process_io.zig");
 const task_launcher = @import("task_launcher.zig");
 const topology = @import("topology.zig");
 const disk_metadata = @import("disk_metadata.zig");
+const gpu_inventory = @import("gpu_inventory.zig");
 const affinity_dialog = @import("affinity_dialog.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
 const process_tree = @import("process_tree.zig");
 const alloc = std.heap.page_allocator;
 const ready = c.WM_APP + 1;
+const gpu_info_ready = c.WM_APP + 2;
 const list_id = 101;
 const search_id = 102;
 const detail_id = 103;
@@ -82,6 +84,7 @@ const net_pid_id = 136;
 const affinity_id = 137;
 const device_details_id = 138;
 const app_background_id = 139;
+const gpu_info_id = 140;
 const Refresh = menus.Refresh;
 const sample_timer = menus.sample_timer;
 const topmost_id = menus.topmost_id;
@@ -240,6 +243,13 @@ const App = struct {
     gpu_summary: c.HWND = null,
     gpu_memory_list: c.HWND = null,
     gpu_memory_summary: c.HWND = null,
+    gpu_info_button: c.HWND = null,
+    gpu_info_requested: bool = false,
+    gpu_info_work: bool = false,
+    gpu_info_busy: bool = false,
+    gpu_info_result_ready: bool = false,
+    gpu_info_discard: bool = false,
+    gpu_info_rows: gpu_inventory.Inventory = .{},
     wants_gpu: std.atomic.Value(bool) = .init(false),
     wants_disk_detail: std.atomic.Value(bool) = .init(false),
     gpu_rows: [2]gpu_model.Table = .{ .{}, .{} },
@@ -263,6 +273,8 @@ const App = struct {
     smoke_deadline: u64 = 0,
     smoke_dispatch_active: bool = false,
     smoke_suite_started: bool = false,
+    smoke_gpu_requested: bool = false,
+    smoke_gpu_viewer_ready: bool = false,
     passed: bool = false,
 };
 // Keep the fixed-capacity backing buffers out of the on-disk image.
@@ -425,6 +437,7 @@ fn worker() void {
             .disk => |number| .{ .disk = disk_metadata.query(number) },
             .adapter => |luid| .{ .adapter = queryAdapter(luid) },
         } else null;
+        if (app.gpu_info_work) app.gpu_info_rows.read();
         app.completed.store(true, .release);
         if (c.PostMessageW(app.window, ready, @intFromBool(ok), 0) == 0) return;
     }
@@ -436,6 +449,8 @@ fn request() void {
         app.file_work_len = 0;
         app.device_work = app.device_request;
         app.device_request = null;
+        app.gpu_info_work = app.gpu_info_requested;
+        app.gpu_info_requested = false;
         if (app.file_requested) {
             app.file_work_len = app.file_staged_len;
             @memcpy(app.file_work[0 .. app.file_work_len + 1], app.file_staged[0 .. app.file_work_len + 1]);
@@ -526,7 +541,8 @@ fn layout() void {
     const adapter_height = @min(px(150), @divTrunc(gpu_height, 2));
     const adapter_y = r.bottom - gap - adapter_height;
     move(app.gpu_list, gap, y, body_width, @max(0, adapter_y - y - px(27)));
-    move(app.gpu_memory_summary, gap, adapter_y - px(24), body_width, px(20));
+    move(app.gpu_memory_summary, gap, adapter_y - px(24), body_width - px(121), px(20));
+    move(app.gpu_info_button, width - px(122), adapter_y - px(26), px(110), px(24));
     move(app.gpu_memory_list, gap, adapter_y, body_width, adapter_height);
     move(app.topology_summary, gap, y - px(9), body_width, px(24));
     const memory_y = y + px(18);
@@ -546,7 +562,7 @@ fn layout() void {
 
 fn fonts() void {
     const replacement = c.CreateFontW(-px(15), 0, 0, 0, c.FW_NORMAL, 0, 0, 0, c.DEFAULT_CHARSET, 0, 0, c.CLEARTYPE_QUALITY, 0, w("Segoe UI")) orelse return;
-    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.device_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.app_background_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
+    for ([_]c.HWND{ app.summary, app.run_task, app.label, app.edit, app.list, app.detail, app.tree_toggle, app.end_task, app.priority, app.eco, app.affinity, app.processes_tab, app.performance_tab, app.system, app.topology_summary, app.memory_summary, app.devices_tab, app.device_list, app.device_summary, app.device_track_button, app.device_details_button, app.users_tab, app.users_list, app.users_summary, app.startup_tab, app.startup_list, app.startup_summary, app.startup_filter, app.startup_settings, app.services_tab, app.services_list, app.services_summary, app.services_filter, app.apps_tab, app.apps_list, app.apps_summary, app.app_group_button, app.app_background_button, app.net_tab, app.net_list, app.net_summary, app.net_pid_label, app.net_pid_edit, app.file_tab, app.file_list, app.file_summary, app.file_edit, app.file_inspect, app.cores_tab, app.cores_list, app.cores_summary, app.gpu_tab, app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary, app.gpu_info_button }) |h| _ = c.SendMessageW(h, c.WM_SETFONT, @intFromPtr(replacement), 1);
     if (app.font != null) _ = c.DeleteObject(app.font);
     app.font = replacement;
 }
@@ -716,6 +732,7 @@ fn controls() !void {
     app.gpu_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.gpu_list = try makeList(gpu_list_id, .{ "Adapter LUID", "Node", "Engine", "Type", "Busy %" }, .{ 174, 72, 86, 150, 95 }, 4);
     app.gpu_memory_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
+    app.gpu_info_button = try child(w("BUTTON"), w("Adapter info"), c.WS_TABSTOP, gpu_info_id);
     app.gpu_memory_list = try makeList(gpu_memory_list_id, .{ "Adapter LUID", "Node", "Dedicated MiB", "Shared MiB" }, .{ 174, 72, 160, 140 }, 2);
     app.file_summary = try child(w("STATIC"), w(""), c.SS_NOPREFIX, 0);
     app.file_edit = try child(w("EDIT"), w(""), c.WS_BORDER | c.ES_AUTOHSCROLL | c.WS_TABSTOP, file_edit_id);
@@ -820,6 +837,7 @@ fn switchPage(page: Page) void {
         app.device_details = null;
     }
     if (page != .processes and app.session_scope != null) clearSessionScope();
+    if (page != .gpu_engines and app.gpu_info_busy) app.gpu_info_discard = true;
     app.page = page;
     app.wants_performance.store(page == .performance, .release);
     app.wants_users.store(page == .users, .release);
@@ -855,7 +873,7 @@ fn switchPage(page: Page) void {
         _ = c.ShowWindow(h, if (page == .file_usage) c.SW_SHOWNA else c.SW_HIDE);
     for ([_]c.HWND{ app.cores_list, app.cores_summary }) |h|
         _ = c.ShowWindow(h, if (page == .cores) c.SW_SHOWNA else c.SW_HIDE);
-    for ([_]c.HWND{ app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary }) |h|
+    for ([_]c.HWND{ app.gpu_list, app.gpu_summary, app.gpu_memory_list, app.gpu_memory_summary, app.gpu_info_button }) |h|
         _ = c.ShowWindow(h, if (page == .gpu_engines) c.SW_SHOWNA else c.SW_HIDE);
     switch (page) {
         .gpu_engines => {
@@ -1006,6 +1024,35 @@ fn trackSelectedDevice() void {
         _ = c.ShowWindow(app.device_graph, c.SW_SHOWNA);
     }
     updateDevices();
+}
+
+fn requestGpuInfo() void {
+    if (app.page != .gpu_engines or app.gpu_info_busy) return;
+    app.gpu_info_busy = true;
+    app.gpu_info_discard = false;
+    app.gpu_info_requested = true;
+    _ = c.EnableWindow(app.gpu_info_button, 0);
+    request();
+}
+
+fn finishGpuInfo() void {
+    if (!app.gpu_info_busy or !app.gpu_info_result_ready) return;
+    app.gpu_info_result_ready = false;
+    // Copy the worker result before re-enabling the button: window messages
+    // may reenter the UI, and a subsequent query must not overwrite this report.
+    const report = if (app.page == .gpu_engines and !app.gpu_info_discard)
+        app.gpu_info_rows.text(alloc) catch null
+    else
+        null;
+    app.gpu_info_busy = false;
+    _ = c.EnableWindow(app.gpu_info_button, 1);
+    if (report) |text| {
+        defer alloc.free(text);
+        if (app.smoke) {
+            app.smoke_gpu_viewer_ready = app.page == .gpu_engines and std.mem.startsWith(u16, text, w("Windows DXGI adapter capacities"));
+            request();
+        } else if (app.page == .gpu_engines) showReadOnlyDetails(w("GPU adapter info"), text);
+    }
 }
 
 fn updateGpuEngines() void {
@@ -2818,6 +2865,41 @@ fn smokeAdapterDetails(table: *const devices.Table) void {
     } else smokeLog("Windows loopback interface was not available to the address fixture\r\n");
 }
 
+fn smokeGpuInventory() void {
+    var fixture: gpu_inventory.Inventory = .{ .count = 1 };
+    fixture.rows[0] = .{
+        .luid = 0x89abcdef01234567,
+        .dedicated_video = 0,
+        .dedicated_system = 1048576,
+        .shared_system = 2 * 1048576,
+        .software = 1,
+        .description = @splat(0),
+    };
+    @memcpy(fixture.rows[0].description[0..2], w("图卡")[0..2]);
+    const text = fixture.text(alloc) catch {
+        smokeExpect(false, "GPU adapter fixture could not format");
+        return;
+    };
+    defer alloc.free(text);
+    const format_ok = std.mem.indexOf(u16, text, w("图卡")) != null and
+        std.mem.indexOf(u16, text, w("LUID 89abcdef01234567")) != null and
+        std.mem.indexOf(u16, text, w("Software adapter")) != null and
+        std.mem.indexOf(u16, text, w("Dedicated video: 0 MiB")) != null and
+        std.mem.indexOf(u16, text, w("Dedicated system: 1 MiB")) != null and
+        std.mem.indexOf(u16, text, w("Shared system maximum: 2 MiB")) != null;
+    smokeExpect(format_ok and c.IsWindowVisible(app.gpu_info_button) != 0, "GPU adapter formatted description/control was inconsistent");
+    if (format_ok) smokeLog("Native GPU adapter capacity formatting and Unicode label verified\r\n");
+    smokeExpect(app.smoke_gpu_viewer_ready and c.IsWindowEnabled(app.gpu_info_button) != 0, "GPU adapter button did not complete its worker report");
+    if (app.smoke_gpu_viewer_ready) smokeLog("Native GPU adapter button completed its background inventory report\r\n");
+    const actual = &app.gpu_info_rows;
+    if (actual.count) |count| {
+        const non_software = for (actual.items()) |adapter| {
+            if (adapter.software == 0) break true;
+        } else false;
+        if (count == 0) smokeLog("Native DXGI enumerated no adapters on this Windows runner\r\n") else if (non_software) smokeLog("Native DXGI read a non-software adapter description (physical hardware not inferred)\r\n") else smokeLog("Native DXGI read a software adapter description\r\n");
+    } else smokeLog("Native DXGI adapter inventory unavailable on this runner\r\n");
+}
+
 fn smokeProcessPidQuery() void {
     const own_pid = c.GetCurrentProcessId();
     var pid_query: [24]u16 = undefined;
@@ -2852,6 +2934,14 @@ fn smokeCheck() void {
     const sampled_io = io.disk.first != null and io.disk.second != null and net_ok and have_disk;
     const within_warmup_budget = c.GetTickCount64() < app.smoke_deadline;
     if ((!metrics or !current or !sampled_io) and within_warmup_budget) return;
+
+    if (!app.smoke_gpu_requested) {
+        smokePage(gpu_id, app.gpu_tab);
+        smokePage(gpu_info_id, app.gpu_info_button);
+        app.smoke_gpu_requested = true;
+        return;
+    }
+    if (!app.smoke_gpu_viewer_ready and within_warmup_budget) return;
 
     if (!app.smoke_background_wait) {
         smokePage(apps_id, app.apps_tab);
@@ -3331,6 +3421,7 @@ fn smokeCheck() void {
     smokeExpect(app.page == .file_usage and c.IsWindowVisible(app.file_list) != 0, "switch to file usage");
     smokeFileUsage();
     smokePage(gpu_id, app.gpu_tab);
+    smokeGpuInventory();
     const live_engines = &app.gpu_rows[app.front];
     smokeExpect(app.page == .gpu_engines and c.IsWindowVisible(app.gpu_list) != 0 and
         c.SendMessageW(app.gpu_list, c.LVM_GETITEMCOUNT, 0, 0) == live_engines.count, "GPU engine view or row count missing");
@@ -3619,6 +3710,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
             if (id == file_id and wp >> 16 == c.BN_CLICKED) switchPage(.file_usage);
             if (id == cores_id and wp >> 16 == c.BN_CLICKED) switchPage(.cores);
             if (id == gpu_id and wp >> 16 == c.BN_CLICKED) switchPage(.gpu_engines);
+            if (id == gpu_info_id and wp >> 16 == c.BN_CLICKED) requestGpuInfo();
             if (id == file_inspect_id and wp >> 16 == c.BN_CLICKED) inspectSelectedFile();
             if (id == file_edit_id and wp >> 16 == c.EN_CHANGE and app.file_list != null) {
                 app.file_generation +%= 1;
@@ -3639,8 +3731,10 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 return c.DefWindowProcW(h, msg, wp, lp);
         },
         c.WM_NOTIFY => notify(lp),
+        gpu_info_ready => finishGpuInfo(),
         ready => {
             if (!app.completed.swap(false, .acquire)) return 0;
+            const gpu_info_complete = app.gpu_info_work and app.gpu_info_busy;
             app.busy = false;
             if (app.device_work) |key| {
                 if (app.device_pending) |pending| {
@@ -3707,7 +3801,14 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 _ = c.SetWindowTextW(app.summary, w("Process sampling failed. Retrying..."));
                 if (app.smoke) smokeLog("Sample failed; waiting for another attempt\r\n");
             }
-            if (app.device_request != null) request();
+            if (gpu_info_complete) {
+                app.gpu_info_result_ready = c.PostMessageW(app.window, gpu_info_ready, 0, 0) != 0;
+                if (!app.gpu_info_result_ready) {
+                    app.gpu_info_busy = false;
+                    _ = c.EnableWindow(app.gpu_info_button, 1);
+                }
+            }
+            if (app.device_request != null or app.gpu_info_requested) request();
         },
         c.WM_DESTROY => {
             clearAccessibleControls();

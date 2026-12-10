@@ -5,6 +5,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <ipifcons.h>
+#include <dxgi.h>
 #include <initguid.h>
 #include <oleacc.h>
 
@@ -60,6 +61,55 @@ int zt_test_loopback_luid(UINT64 *out) {
     }
     FreeMibTable(table);
     return found;
+}
+
+/* Read DXGI descriptions without loading DXGI on the default app path or creating a D3D device. */
+int zt_gpu_adapters(ZtGpuAdapter *out, UINT capacity, int *truncated) {
+    if (!out || capacity == 0 || capacity > 64 || !truncated) return -1;
+    *truncated = 0;
+    HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dxgi) return -1;
+    typedef HRESULT (WINAPI *CreateFactory)(REFIID, void **);
+    CreateFactory create = (CreateFactory)GetProcAddress(dxgi, "CreateDXGIFactory1");
+    /* IID_IDXGIFactory1, keeping dxgi/uuid out of the static import list. */
+    static const IID factory_id = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+    IDXGIFactory1 *factory = NULL;
+    int count = -1;
+    if (create && SUCCEEDED(create(&factory_id, (void **)&factory)) && factory) {
+        count = 0;
+        for (UINT i = 0; i <= capacity; ++i) {
+            IDXGIAdapter1 *adapter = NULL;
+            HRESULT result = IDXGIFactory1_EnumAdapters1(factory, i, &adapter);
+            if (result == DXGI_ERROR_NOT_FOUND) break;
+            if (FAILED(result) || !adapter) {
+                count = -1;
+                break;
+            }
+            if (i == capacity) {
+                *truncated = 1;
+                IDXGIAdapter1_Release(adapter);
+                break;
+            }
+            DXGI_ADAPTER_DESC1 description = {0};
+            result = IDXGIAdapter1_GetDesc1(adapter, &description);
+            IDXGIAdapter1_Release(adapter);
+            if (FAILED(result)) {
+                count = -1;
+                break;
+            }
+            ZtGpuAdapter *row = &out[count++];
+            row->luid = ((UINT64)(UINT32)description.AdapterLuid.HighPart << 32) | description.AdapterLuid.LowPart;
+            row->dedicated_video = description.DedicatedVideoMemory;
+            row->dedicated_system = description.DedicatedSystemMemory;
+            row->shared_system = description.SharedSystemMemory;
+            row->software = (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            for (UINT j = 0; j < 128; ++j) row->description[j] = description.Description[j];
+            row->description[127] = 0;
+        }
+        IDXGIFactory1_Release(factory);
+    }
+    FreeLibrary(dxgi);
+    return count;
 }
 
 /* This predefined registry handle is a Win32 pseudo-handle, not an aligned pointer. */
