@@ -19,6 +19,12 @@ pub fn collect(table: *model.Table) void {
     table.queried += 1;
     if (!folder(table, &shared_folder, .shared_folder)) table.unavailable += 1;
     table.queried += 1;
+    if (!registry(table, true, 0, .current_user_once)) table.unavailable += 1;
+    table.queried += 1;
+    if (!registry(table, false, c.KEY_WOW64_64KEY, .machine_once)) table.unavailable += 1;
+    table.queried += 1;
+    if (!registry(table, false, c.KEY_WOW64_32KEY, .machine_once_32)) table.unavailable += 1;
+    table.queried += 1;
     table.sort();
 }
 
@@ -28,7 +34,7 @@ fn missing(code: c_long) bool {
 
 fn registry(table: *model.Table, current_user: bool, view: u32, source: model.Source) bool {
     var key: c.HKEY = null;
-    const result = c.zt_open_startup_run(@intFromBool(current_user), view, &key);
+    const result = c.zt_open_startup_key(@intFromBool(current_user), @intFromBool(source.isOneTime()), view, &key);
     if (result != c.ERROR_SUCCESS) return missing(result);
     defer _ = c.RegCloseKey(key);
     var name: [1024]u16 = undefined;

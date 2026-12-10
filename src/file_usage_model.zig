@@ -48,6 +48,27 @@ pub fn localAbsolutePath(path: []const u16) bool {
     return true;
 }
 
+pub fn ordinaryImageSpelling(path: []const u16) bool {
+    if (!localAbsolutePath(path)) return false;
+    var parts = std.mem.splitScalar(u16, path[3..], '\\');
+    while (parts.next()) |component| {
+        if (component.len == 0) return false;
+        const last = component[component.len - 1];
+        // Win32 normalizes these suffixes, including dot and dot-dot names.
+        if (last == '.' or last == ' ') return false;
+    }
+    return true;
+}
+
+test "reveal paths reject normalized components and nonlocal names" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    try std.testing.expect(ordinaryImageSpelling(w("C:\\Program Files\\Zigtask.exe")));
+    try std.testing.expect(!ordinaryImageSpelling(w("C:\\..\\Zigtask.exe")));
+    try std.testing.expect(!ordinaryImageSpelling(w("C:\\folder .\\Zigtask.exe")));
+    try std.testing.expect(!ordinaryImageSpelling(w("C:\\folder\\\\Zigtask.exe")));
+    try std.testing.expect(!ordinaryImageSpelling(w("\\\\server\\share\\file.exe")));
+}
+
 test "file usage only accepts ordinary absolute drive paths" {
     const w = std.unicode.utf8ToUtf16LeStringLiteral;
     try std.testing.expect(localAbsolutePath(w("C:\\folder\\annual budget.pdf")));

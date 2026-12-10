@@ -7,6 +7,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <appmodel.h>
 #include <commctrl.h>
 #include <tlhelp32.h>
 #include <psapi.h>
@@ -18,6 +19,7 @@
 #include <restartmanager.h>
 #include <dwmapi.h>
 #include <shlobj.h>
+#include <shellapi.h>
 
 /* Evaluate unsigned notification constants in the Windows headers. */
 enum { ZT_DISPLAY = LVN_GETDISPINFOW, ZT_COLUMN = LVN_COLUMNCLICK, ZT_DOUBLECLICK = NM_DBLCLK };
@@ -27,7 +29,13 @@ typedef int (*ZtVisitInterface)(void *context, UINT64 luid, const WCHAR *alias, 
 int zt_visit_interfaces(void *context, ZtVisitInterface visit);
 
 /* Registry predefined handles are tagged values rather than aligned pointers. */
-LSTATUS zt_open_startup_run(int current_user, REGSAM view, HKEY *out);
+LSTATUS zt_open_startup_key(int current_user, int one_time, REGSAM view, HKEY *out);
 
 /* Keep the common dialog SDK struct on the C side. */
 int zt_choose_executable(HWND owner, WCHAR *out, DWORD capacity);
+int zt_choose_arguments(HWND owner, WCHAR *out, DWORD capacity);
+int zt_argument_template_valid(HWND owner);
+
+/* HWND_TOPMOST/NOTOPMOST are Win32 insertion tokens, not pointers. */
+int zt_set_topmost(HWND window, int enabled);
+int zt_open_startup_settings(HWND window);

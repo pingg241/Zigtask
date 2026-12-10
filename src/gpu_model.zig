@@ -78,6 +78,50 @@ pub fn engineInstance(name: []const u16) ?Instance {
 
 pub const Row = struct { key: Engine, class: Class, usage: u16 };
 
+pub const MemoryKind = enum { dedicated, shared };
+pub const AdapterMemory = struct {
+    key: Adapter,
+    dedicated: ?u64 = null,
+    shared: ?u64 = null,
+};
+
+pub const AdapterTable = struct {
+    pub const limit = 64;
+    rows: [limit]AdapterMemory = undefined,
+    count: usize = 0,
+    truncated: bool = false,
+
+    pub fn set(self: *AdapterTable, key: Adapter, comptime kind: MemoryKind, amount: ?u64) void {
+        for (self.rows[0..self.count]) |*row| {
+            if (std.meta.eql(row.key, key)) {
+                @field(row, @tagName(kind)) = amount;
+                return;
+            }
+        }
+        if (self.count == limit) {
+            self.truncated = true;
+            return;
+        }
+        const row = &self.rows[self.count];
+        row.* = .{ .key = key };
+        @field(row, @tagName(kind)) = amount;
+        self.count += 1;
+    }
+
+    pub fn sort(self: *AdapterTable) void {
+        std.sort.pdq(AdapterMemory, self.rows[0..self.count], {}, struct {
+            fn less(_: void, a: AdapterMemory, b: AdapterMemory) bool {
+                if (a.key.luid != b.key.luid) return a.key.luid < b.key.luid;
+                return a.key.physical < b.key.physical;
+            }
+        }.less);
+    }
+
+    pub fn items(self: *const AdapterTable) []const AdapterMemory {
+        return self.rows[0..self.count];
+    }
+};
+
 fn more(_: void, a: Row, b: Row) bool {
     if (a.usage != b.usage) return a.usage > b.usage;
     if (a.key.adapter.luid != b.key.adapter.luid) return a.key.adapter.luid < b.key.adapter.luid;
@@ -87,6 +131,7 @@ fn more(_: void, a: Row, b: Row) bool {
 
 pub const Table = struct {
     pub const limit = 128;
+    memory: AdapterTable = .{},
     rows: [limit]Row = undefined,
     count: usize = 0,
     truncated: bool = false,
@@ -199,4 +244,16 @@ test "engine table keeps the busiest deterministically, separates adapters and h
     try std.testing.expectEqual(Row{ .key = key, .class = .mixed, .usage = 1000 }, table.items()[0]);
     try std.testing.expectEqual(@as(u32, 0), table.items()[1].key.ordinal);
     try std.testing.expectEqual(@as(u32, Table.limit - 2), table.items()[Table.limit - 1].key.ordinal);
+}
+
+test "adapter memory joins exact physical nodes and distinguishes missing from zero" {
+    var table: AdapterTable = .{};
+    const a: Adapter = .{ .luid = 0x100000001, .physical = 0 };
+    const b: Adapter = .{ .luid = 0x100000001, .physical = 1 };
+    table.set(b, .shared, 73);
+    table.set(a, .dedicated, 0);
+    table.set(b, .dedicated, 12);
+    table.sort();
+    try std.testing.expectEqual(AdapterMemory{ .key = a, .dedicated = 0 }, table.items()[0]);
+    try std.testing.expectEqual(AdapterMemory{ .key = b, .dedicated = 12, .shared = 73 }, table.items()[1]);
 }
