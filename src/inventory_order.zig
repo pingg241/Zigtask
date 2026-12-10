@@ -3,10 +3,13 @@ const services = @import("service_model.zig");
 const startup = @import("startup_model.zig");
 const sessions = @import("session_model.zig");
 const text = @import("inventory_text.zig");
+const apps = @import("app_model.zig");
 
 pub const ServiceColumn = enum(u8) { key, display, state, pid };
 pub const StartupColumn = enum(u8) { name, source, command };
 pub const UserColumn = enum(u8) { user, domain, station, state, id, sampled, cpu, working_set, private_commit };
+pub const AppColumn = enum(u8) { title, name, pid_or_count, windows, cpu, working_set, history_work, peak_memory };
+pub const AppSort = Sort(AppColumn);
 pub const UserSort = Sort(UserColumn);
 pub const ServiceSort = Sort(ServiceColumn);
 pub const StartupSort = Sort(StartupColumn);
@@ -126,6 +129,79 @@ pub fn userIndexes(rows: []const sessions.Row, indexes: []u16, sort: UserSort, c
         }
     };
     std.sort.pdq(u16, indexes, Context{ .rows = rows, .sort = sort, .cmp = comparator, .cpu_available = cpu_available }, Context.less);
+}
+
+pub fn appIndexes(table: *const apps.Table, indexes: []u16, grouped: bool, history_current: bool, sort: AppSort, comparator: TextOrder) void {
+    const Ctx = struct {
+        table: *const apps.Table,
+        grouped: bool,
+        history_current: bool,
+        sort: AppSort,
+        cmp: TextOrder,
+
+        const Key = union(enum) { text: []const u16, metric: ?u64 };
+
+        fn key(self: @This(), index: u16) Key {
+            const group = if (self.grouped) &self.table.groups[index] else null;
+            const row = &self.table.items()[if (group) |g| g.first else index];
+            const totals = if (group) |g| g.totals else row.totals;
+            return switch (self.sort.column) {
+                .title => .{ .text = row.title.get() },
+                .name => .{ .text = if (group != null and row.app_id.get().len != 0) row.app_id.get() else row.process.get() },
+                .pid_or_count => .{ .metric = if (group) |g| g.processes else row.identity.pid },
+                .windows => .{ .metric = if (group) |g| g.windows else row.windows },
+                .cpu => .{ .metric = if (if (group) |g| g.cpu else row.cpu) |value| value else null },
+                .working_set => .{ .metric = if (group) |g| g.memory else row.memory },
+                .history_work => .{ .metric = if (self.history_current) totals.work else null },
+                .peak_memory => .{ .metric = if (self.history_current) totals.peak_memory else null },
+            };
+        }
+
+        fn less(self: @This(), i: u16, j: u16) bool {
+            const a, const b = .{ self.key(i), self.key(j) };
+            const ordering = switch (a) {
+                .text => |v| blk: {
+                    const other = b.text;
+                    if (v.len == 0 or other.len == 0) return if (v.len == 0 and other.len == 0) i < j else v.len > 0;
+                    break :blk self.cmp(v, other);
+                },
+                .metric => |v| blk: {
+                    if (orderOptional(v, b.metric, i, j)) |result| return result;
+                    break :blk std.math.order(v.?, b.metric.?);
+                },
+            };
+            return orderKnown(ordering, self.sort.descending, i, j);
+        }
+    };
+    std.sort.pdq(u16, indexes, Ctx{
+        .table = table,
+        .grouped = grouped,
+        .history_current = history_current,
+        .sort = sort,
+        .cmp = comparator,
+    }, Ctx.less);
+}
+
+test "application sorting uses visible group metrics and missing values stay last" {
+    const w = std.unicode.utf8ToUtf16LeStringLiteral;
+    var table: apps.Table = .{};
+    try std.testing.expect(table.add(.{ .pid = 50, .born = 2 }, w("B"), w("host.exe"), null, 12, w("Family!B")));
+    try std.testing.expect(table.add(.{ .pid = 60, .born = 2 }, w("A"), w("host.exe"), 42, 12, w("Family!A")));
+    try std.testing.expect(table.add(.{ .pid = 77, .born = 2 }, w("A2"), w("host.exe"), 10, 14, w("Family!A")));
+    try std.testing.expect(table.add(.{ .pid = 82, .born = 2 }, w("C"), w("standalone.exe"), 44, 15, &.{}));
+    table.group();
+    var indexes = [_]u16{ 0, 1, 2, 3 };
+    appIndexes(&table, &indexes, false, true, .{ .column = .cpu, .descending = true }, ordinalFixture);
+    try std.testing.expectEqualSlices(u16, &.{ 3, 1, 2, 0 }, &indexes);
+    var groups = [_]u16{ 0, 1, 2 };
+    appIndexes(&table, &groups, true, true, .{ .column = .cpu, .descending = true }, ordinalFixture);
+    try std.testing.expectEqualSlices(u16, &.{ 1, 2, 0 }, &groups);
+    table.groups[0].totals.work = 100;
+    table.groups[2].totals.work = 200;
+    appIndexes(&table, &groups, true, true, .{ .column = .history_work }, ordinalFixture);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 2, 1 }, &groups);
+    appIndexes(&table, &groups, true, false, .{ .column = .history_work }, ordinalFixture);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 2 }, &groups);
 }
 
 fn ordinalFixture(a: []const u16, b: []const u16) std.math.Order {

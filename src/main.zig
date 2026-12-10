@@ -342,6 +342,9 @@ const App = struct {
     smoke_background_wait: bool = false,
     smoke_background_result: ?bool = null,
     app_rows: [2]app_model.Table = .{ .{}, .{} },
+    app_indices: [app_model.Table.limit]u16 = undefined,
+    app_visible: usize = 0,
+    app_sort: ?inventory_order.AppSort = null,
     services_filter: c.HWND = null,
     service_index: [service_model.Table.limit]u16 = undefined,
     service_visible: usize = 0,
@@ -1050,6 +1053,7 @@ fn makeList(id: usize, comptime titles: anytype, comptime widths: anytype, compt
 }
 
 fn switchPage(page: Page) void {
+    const entering_apps = app.page != .applications and page == .applications;
     const close_gpu_focus = app.page == .gpu_engines and page != .gpu_engines and app.gpu_focus != null;
     const stop_tracking = app.page == .devices and page != .devices;
     if (stop_tracking) {
@@ -1147,7 +1151,7 @@ fn switchPage(page: Page) void {
         },
         .applications => {
             _ = c.SetFocus(app.apps_list);
-            updateApps();
+            if (entering_apps) updateAppsKeeping(null) else updateApps();
             request();
         },
         .endpoints => {
@@ -1563,11 +1567,58 @@ fn clearAppHistory() void {
     request();
 }
 
+const AppSelection = union(enum) {
+    process: model.Identity,
+    id: session_model.Text(160),
+
+    fn same(a: AppSelection, b: AppSelection) bool {
+        return switch (a) {
+            .process => |id| b == .process and id.same(b.process),
+            .id => |id| b == .id and std.mem.eql(u16, id.get(), b.id.get()),
+        };
+    }
+};
+
+fn appKey(table: *const app_model.Table, source: usize, grouped: bool) AppSelection {
+    if (grouped) {
+        const first = &table.rows[table.groups[source].first];
+        if (first.app_id.get().len != 0) return .{ .id = first.app_id };
+        return .{ .process = first.identity };
+    }
+    return .{ .process = table.rows[source].identity };
+}
+
+fn selectedApplicationKey() ?AppSelection {
+    const visible = inventorySelection(app.apps_list, app.app_visible) orelse return null;
+    const table = &app.app_rows[app.front];
+    const grouped = app.group_apps.load(.acquire);
+    const source = app.app_indices[visible];
+    if (grouped) {
+        if (!table.grouped or source >= table.group_count) return null;
+    } else if (source >= table.count) return null;
+    return appKey(table, source, grouped);
+}
+
 fn updateApps() void {
+    updateAppsKeeping(selectedApplicationKey());
+}
+
+fn updateAppsKeeping(keep: ?AppSelection) void {
     const rows = &app.app_rows[app.front];
     const grouped = app.group_apps.load(.acquire);
     const count = if (grouped) (if (rows.grouped) rows.group_count else 0) else rows.count;
+    app.app_visible = count;
+    const indices = app.app_indices[0..count];
+    for (indices, 0..) |*source, i| source.* = @intCast(i);
+    if (app.app_sort) |sort| inventory_order.appIndexes(rows, indices, grouped, appHistoryCurrent(), sort, ordinalOrder);
+    const current = if (keep) |key| blk: {
+        for (indices, 0..) |source, i| {
+            if (key.same(appKey(rows, source, grouped))) break :blk i;
+        }
+        break :blk null;
+    } else null;
     updateReadOnlyList(app.apps_list, count);
+    setInventorySelection(app.apps_list, count, current);
     var buf: [128]u16 = undefined;
     const title = if (!rows.queried or (grouped and !rows.grouped)) w("Reading visible desktop windows...") else if (rows.unavailable)
         w("Desktop window enumeration unavailable.")
@@ -1596,7 +1647,7 @@ fn refreshAppGrouping() void {
         var col: c.LVCOLUMNW = .{ .mask = c.LVCF_TEXT, .pszText = @constCast(title) };
         _ = c.SendMessageW(app.apps_list, c.LVM_SETCOLUMNW, i, @intCast(@intFromPtr(&col)));
     }
-    updateApps();
+    updateAppsKeeping(null);
     request();
 }
 
@@ -1629,7 +1680,9 @@ fn appCell(row: *const app_model.Row, column: i32, text: []u16) []const u16 {
     };
 }
 
-fn applicationCell(i: usize, column: i32, buf: []u16) ?[]const u16 {
+fn applicationCell(visible: usize, column: i32, buf: []u16) ?[]const u16 {
+    if (visible >= app.app_visible) return null;
+    const i = app.app_indices[visible];
     const table = &app.app_rows[app.front];
     const history = column == 6 or column == 7;
     if (app.group_apps.load(.acquire)) {
@@ -2825,8 +2878,9 @@ fn goToVerifiedProcess(id: model.Identity) bool {
     return id.same(picked.counters.id);
 }
 
-fn activateApplication(index: usize) void {
-    if (app.page != .applications) return;
+fn activateApplication(visible: usize) void {
+    if (app.page != .applications or visible >= app.app_visible) return;
+    const index = app.app_indices[visible];
     const table = &app.app_rows[app.front];
     const grouped = app.group_apps.load(.acquire);
     if (table.processAt(index, grouped)) |identity| {
@@ -3189,6 +3243,30 @@ fn clientBounds(h: c.HWND) ?c.RECT {
     if (c.GetWindowRect(h, &r) == 0) return null;
     _ = c.MapWindowPoints(null, app.window, @ptrCast(&r), 2);
     return r;
+}
+
+fn smokeApplicationSort(index: usize, own: model.Identity) void {
+    setInventorySelection(app.apps_list, app.app_visible, index);
+    const column = @backingInt(inventory_order.AppColumn.pid_or_count);
+    var ordered = true;
+    for ([_]bool{ false, true }) |descending| {
+        smokeHeaderClick(app.apps_list, apps_list_id, column);
+        ordered = ordered and smokeArrow(app.apps_list, column, descending);
+        if (selectedApplicationKey()) |key| {
+            ordered = ordered and key == .process and own.same(key.process);
+        } else ordered = false;
+        const rows = &app.app_rows[app.front];
+        const indices = app.app_indices[0..app.app_visible];
+        if (indices.len > 1) for (indices[0 .. indices.len - 1], indices[1..]) |i, j| {
+            const a, const b = .{ rows.rows[i].identity.pid, rows.rows[j].identity.pid };
+            if (if (descending) a < b else a > b) ordered = false;
+        };
+    }
+    app.app_sort = null;
+    updateApps();
+    sortMarker(app.apps_list, null, false);
+    smokeExpect(ordered, "application sorting reordered incorrectly or failed to preserve selected identity");
+    if (ordered) smokeLog("Native application PID sort kept verified selection and changed direction\r\n");
 }
 
 fn smokeApplicationNavigation(index: usize, own: model.Identity) void {
@@ -4917,6 +4995,7 @@ fn smokeCheck() void {
     smokeExpect(c.SendMessageW(app.apps_list, c.LVM_GETITEMCOUNT, 0, 0) == application_rows.count, "ordinary process window groups not restored");
     for (application_rows.items(), 0..) |*entry, i| {
         if (entry.identity.pid != c.GetCurrentProcessId()) continue;
+        smokeApplicationSort(i, entry.identity);
         smokeApplicationNavigation(i, entry.identity);
         smokeAppHistoryClear(i);
         break;
@@ -5070,6 +5149,15 @@ fn sortServicesColumn(column: i32) void {
     if (inventorySelection(app.services_list, app.service_visible)) |i| _ = c.SendMessageW(app.services_list, c.LVM_ENSUREVISIBLE, i, 0);
 }
 
+fn sortApplicationColumn(column: i32) void {
+    if (app.page != .applications or column < 0 or column >= @typeInfo(inventory_order.AppColumn).@"enum".field_names.len) return;
+    const sort = inventory_order.AppSort.click(app.app_sort, @fromBackingInt(@intCast(column)));
+    app.app_sort = sort;
+    updateApps();
+    sortMarker(app.apps_list, @intCast(column), sort.descending);
+    if (inventorySelection(app.apps_list, app.app_visible)) |i| _ = c.SendMessageW(app.apps_list, c.LVM_ENSUREVISIBLE, i, 0);
+}
+
 fn sortStartupColumn(column: i32) void {
     if (column < 0 or column >= @typeInfo(inventory_order.StartupColumn).@"enum".field_names.len) return;
     const keep = if (inventorySelection(app.startup_list, app.startup_visible)) |i| app.startup_index[i] else null;
@@ -5154,10 +5242,11 @@ fn notify(lp: c.LPARAM) void {
         },
         c.ZT_COLUMN => {
             const info: *const c.NMLISTVIEW = @ptrFromInt(@intFromPtr(header));
+            if (application) return sortApplicationColumn(info.iSubItem);
             if (startup_entry) return sortStartupColumn(info.iSubItem);
             if (service) return sortServicesColumn(info.iSubItem);
             if (users) return sortUsersColumn(info.iSubItem);
-            if (device or application or net or file or core or gpu or gpu_memory or treeEnabled()) return;
+            if (device or net or file or core or gpu or gpu_memory or treeEnabled()) return;
             if (info.iSubItem >= 0 and info.iSubItem < Column.count) {
                 const i: usize = @intCast(info.iSubItem);
                 if (columnWidth(i) == 0) return;
@@ -5326,6 +5415,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 const was_live = if (scope) |target| serviceTargetLive(target.id) else false;
                 const keep_service = if (changed_services or scope != null) serviceSelectionKey() else null;
                 const keep_user = if (app.page == .users) userSelectionIdentity() else null;
+                const keep_application = if (app.page == .applications) selectedApplicationKey() else null;
                 app.front ^= 1;
                 app.tree_layout_valid = false;
                 const session_changed = observeSessionScope();
@@ -5356,7 +5446,7 @@ fn proc(h: c.HWND, msg: c.UINT, wp: c.WPARAM, lp: c.LPARAM) callconv(.winapi) c.
                 if (app.page == .startup and app.startup_revisions[app.front] != app.startup_revisions[app.front ^ 1]) updateStartup();
                 const scope_changed = if (scope) |target| was_live != serviceTargetLive(target.id) else false;
                 if (changed_services or scope_changed) updateServices(keep_service);
-                if (app.page == .applications) updateApps();
+                if (app.page == .applications) updateAppsKeeping(keep_application);
                 if (app.file_generation == app.file_revisions[app.front]) app.file_pending = false;
                 if (app.page == .endpoints) updateEndpoints();
                 if (app.page == .file_usage) updateFileUsage();
