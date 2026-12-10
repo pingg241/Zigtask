@@ -40,6 +40,39 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
+  arm64_preview:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'dot/arm64-build'
+    runs-on: windows-11-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zigtask-compiler-arm64.zip
+          key: windows-arm64-zig-${{ hashFiles('ci/zig.ps1') }}
+      - name: Install pinned native ARM64 compiler
+        run: ./ci/zig.ps1 -Architecture arm64
+      - name: Build on Windows 11 ARM64
+        run: |
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64') {
+            throw 'An ARM64 Windows runner is required'
+          }
+          zig build -Doptimize=ReleaseSmall -Dwindows-arch=aarch64
+      - name: Package the ARM64 executable
+        run: ./ci/package.ps1 -Architecture arm64
+      - name: Run the portable ARM64 executable
+        if: ${{ !cancelled() }}
+        run: ./ci/smoke.ps1 dist/smoke/Zigtask.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zigtask-windows-arm64-${{ github.sha }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
   suite:
     runs-on: windows-2022
     timeout-minutes: 20
