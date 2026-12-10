@@ -37,6 +37,7 @@ const file_version = @import("file_version.zig");
 const process_io = @import("process_io.zig");
 const task_launcher = @import("task_launcher.zig");
 const topology = @import("topology.zig");
+const affinity_dialog = @import("affinity_dialog.zig");
 const core_model = @import("core_model.zig");
 const core_sampler = @import("cores.zig");
 const process_tree = @import("process_tree.zig");
@@ -2087,6 +2088,10 @@ fn smokeEndTask() void {
     smokeExpect(passed_probe, "explicit argument tail did not reach the owned executable");
     if (passed_probe) smokeLog("Native explicit argument tail reached owned probe executable\r\n");
 
+    const affinity_control = affinity_dialog.smoke(app.window);
+    smokeExpect(affinity_control, "affinity picker failed to preselect, clear or reject empty selection");
+    if (affinity_control) smokeLog("Native affinity picker preserved sparse CPU IDs and refused an empty selection\r\n");
+
     const child_info = task_launcher.spawn(alloc, path[0..len :0], .disposable_fixture) catch {
         smokeExpect(false, "smoke could not start the disposable executable through the task launcher");
         return;
@@ -2234,31 +2239,13 @@ fn confirmAffinity() void {
         _ = c.MessageBoxW(app.window, w("Affinity requires a verified process on a single processor group."), w("Processor affinity"), c.MB_OK);
         return;
     };
-    const menu = c.CreatePopupMenu() orelse return;
-    defer _ = c.DestroyMenu(menu);
-    if (c.AppendMenuW(menu, c.MF_STRING, 1, w("All currently active CPUs")) == 0) return;
-    var caption_buf: [32]u16 = undefined;
-    var remaining = masks.active;
-    while (remaining != 0) {
-        const i = @ctz(remaining);
-        const mask = @as(usize, 1) << @intCast(i);
-        const text = win.decimal("Only CPU {d}", .{i}, &caption_buf);
-        if (c.AppendMenuW(menu, c.MF_STRING, @as(usize, i) + 2, text) == 0) return;
-        remaining &= ~mask;
-    }
-    var rect: c.RECT = undefined;
-    if (c.GetWindowRect(app.affinity, &rect) == 0) return;
-    const choice = c.TrackPopupMenuEx(menu, c.TPM_RETURNCMD | c.TPM_NONOTIFY, rect.left, rect.bottom, app.window, null);
-    const mask = if (choice == 1) masks.active else if (choice >= 2 and choice < 2 + @bitSizeOf(usize))
-        @as(usize, 1) << @intCast(choice - 2)
-    else
+    const mask = (affinity_dialog.choose(app.window, masks) catch {
+        _ = c.MessageBoxW(app.window, w("Could not open the processor picker."), w("Processor affinity"), c.MB_OK);
         return;
+    }) orelse return;
     if (mask == masks.current) return;
     var text: [144]u16 = undefined;
-    const detail = if (choice == 1)
-        win.decimal("\r\nPID {d}\r\nAllow all {d} active logical CPUs?", .{ id.pid, @popCount(mask) }, &text)
-    else
-        win.decimal("\r\nPID {d}\r\nLimit this process to logical CPU {d}?", .{ id.pid, @ctz(mask) }, &text);
+    const detail = win.decimal("\r\nPID {d}\r\nUse the selected {d} logical CPU(s)?", .{ id.pid, @popCount(mask) }, &text);
     const prompt = std.mem.concatWithSentinel(alloc, u16, &.{ std.mem.sliceTo(&caption, 0), detail }, 0) catch return;
     defer alloc.free(prompt);
     if (c.MessageBoxW(app.window, prompt.ptr, w("Confirm processor affinity"), c.MB_YESNO | c.MB_DEFBUTTON2) != c.IDYES) return;

@@ -142,6 +142,17 @@ static void zt_argument_template(WORD *p) {
     zt_dialog_item(&p, WS_TABSTOP | BS_PUSHBUTTON, 174, 56, 54, 14, IDCANCEL, 0x0080, L"Cancel");
 }
 
+void zt_fill_affinity_template(WORD *p) {
+    p = zt_dialog_header(p, 6, 230, 159, L"Processor affinity");
+    zt_dialog_item(&p, SS_LEFT, 8, 8, 214, 15, (WORD)-1, 0x0082, L"Choose CPUs (Space toggles a row):");
+    zt_dialog_item(&p, WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_MULTIPLESEL | LBS_NOTIFY |
+        LBS_NOINTEGRALHEIGHT, 8, 26, 214, 97, 1003, 0x0083, L"");
+    zt_dialog_item(&p, WS_TABSTOP, 8, 127, 46, 16, 1004, 0x0080, L"Select &all");
+    zt_dialog_item(&p, WS_TABSTOP, 58, 127, 46, 16, 1005, 0x0080, L"Clear all");
+    zt_dialog_item(&p, WS_TABSTOP | BS_DEFPUSHBUTTON, 124, 127, 46, 16, IDOK, 0x0080, L"Continue");
+    zt_dialog_item(&p, WS_TABSTOP, 176, 127, 46, 16, IDCANCEL, 0x0080, L"Cancel");
+}
+
 int zt_choose_arguments(HWND owner, WCHAR *out, DWORD capacity) {
     if (!out || capacity < 2 || capacity > 1024) return -1;
     out[0] = 0;

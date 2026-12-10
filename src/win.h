@@ -37,6 +37,7 @@ LSTATUS zt_open_startup_key(int current_user, int one_time, REGSAM view, HKEY *o
 int zt_choose_executable(HWND owner, WCHAR *out, DWORD capacity);
 int zt_choose_arguments(HWND owner, WCHAR *out, DWORD capacity);
 int zt_argument_template_valid(HWND owner);
+void zt_fill_affinity_template(WORD *out);
 int zt_show_readonly_details(HWND owner, const WCHAR *title, const WCHAR *text);
 int zt_test_readonly_details(HWND owner, const WCHAR *text, DWORD length);
 typedef int (*ZtLiveTextRead)(void *context, WCHAR *text, DWORD capacity);
