@@ -154,12 +154,43 @@ fn readCounters(row: *Row, snapshot_start: u64, session: ?SessionLookup) void {
     }
 }
 
+pub const Architecture = struct {
+    machine: u16,
+    translated: bool,
+};
+
 pub const Details = struct {
     image: ?[:0]const u16,
     handles: ?u32,
     priority_class: ?u32,
     io: ?c.IO_COUNTERS,
+    architecture: ?Architecture,
+    elevated: ?bool,
 };
+
+fn queryArchitecture(h: c.HANDLE) ?Architecture {
+    // Older Windows builds need not provide IsWow64Process2.
+    const kernel = c.GetModuleHandleW(win.wide("kernel32.dll")) orelse return null;
+    const export_ptr = c.GetProcAddress(kernel, "IsWow64Process2") orelse return null;
+    const api: *const fn (c.HANDLE, *u16, *u16) callconv(.winapi) c.BOOL = @ptrCast(export_ptr);
+    var process_machine: u16 = 0;
+    var native_machine: u16 = 0;
+    if (api(h, &process_machine, &native_machine) == 0) return null;
+    const translated = process_machine != c.IMAGE_FILE_MACHINE_UNKNOWN;
+    const machine = if (translated) process_machine else native_machine;
+    return if (machine != c.IMAGE_FILE_MACHINE_UNKNOWN) .{ .machine = machine, .translated = translated } else null;
+}
+
+fn queryElevation(h: c.HANDLE) ?bool {
+    var token: c.HANDLE = null;
+    if (c.OpenProcessToken(h, c.TOKEN_QUERY, &token) == 0 or token == null) return null;
+    defer _ = c.CloseHandle(token);
+    var info: c.TOKEN_ELEVATION = undefined;
+    var bytes: u32 = 0;
+    if (c.GetTokenInformation(token, c.TokenElevation, &info, @sizeOf(c.TOKEN_ELEVATION), &bytes) == 0 or
+        bytes != @sizeOf(c.TOKEN_ELEVATION)) return null;
+    return info.TokenIsElevated != 0;
+}
 
 // All live detail queries use the same revalidated, limited-access handle.
 pub fn detailsFor(id: model.Identity, buf: []u16) ?Details {
@@ -182,6 +213,8 @@ pub fn detailsFor(id: model.Identity, buf: []u16) ?Details {
         .handles = count,
         .priority_class = if (priority == 0) null else priority,
         .io = if (c.GetProcessIoCounters(h, &io) != 0) io else null,
+        .architecture = queryArchitecture(h),
+        .elevated = queryElevation(h),
     };
 }
 
