@@ -75,6 +75,8 @@ def compare(manifest, root, *, diagnostic=False):
     previous_end = None
     first_window = None
     window_probe_used = None
+    elevation_checked = None
+    elevation = None
     have_window = None
     for trial in trials:
         order = trial["order"]
@@ -106,6 +108,14 @@ def compare(manifest, root, *, diagnostic=False):
             fingerprints = tuple(sorted(h.lower() for h in helpers))
             if helpers_by_app.setdefault(name, fingerprints) != fingerprints:
                 raise ValueError(f"{name}: selected helper executable set changed")
+            elevated = md.get("token_elevated")
+            if elevation_checked is None:
+                elevation_checked = elevated is not None
+                elevation = elevated
+            if elevation_checked != (elevated is not None):
+                raise ValueError("cannot mix verified and unverified token elevation")
+            if elevated is not None and (type(elevated) is not bool or elevated != elevation):
+                raise ValueError("verified token elevation differs")
             evidence = md.get("window_evidence")
             if window_probe_used is None:
                 window_probe_used = evidence is not None
@@ -191,6 +201,7 @@ def compare(manifest, root, *, diagnostic=False):
         "scenario": scenario,
         "diagnostic_only": diagnostic,
         "run_chronology_verified": have_window,
+        "token_elevated": elevation,
         "window_evidence": (
             dict(mode="foreground-at-samples", client_width=first_window[0],
                  client_height=first_window[1], dpi=first_window[2])

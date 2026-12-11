@@ -32,12 +32,18 @@ try {
     }
     Write-Host 'PASS: native foreground observer loaded and refused an unidentified root; no focus changed'
     $prefix = Join-Path $root 'self'
-    ./tools/benchmark/Measure-ProcessCost.ps1 -TargetPid $PID -OutputPrefix $prefix -Label 'Hosted collector self-test' -WarmupSeconds 0 -DurationSeconds 2 -IntervalMs 500 -RecordImageSha
+    $own = Get-Process -Id $PID
+    try { $ownSha = (Get-FileHash -LiteralPath $own.MainModule.FileName -Algorithm SHA256).Hash } finally { $own.Dispose() }
+    ./tools/benchmark/Measure-ProcessCost.ps1 -TargetPid $PID -OutputPrefix $prefix -Label 'Hosted collector self-test' -WarmupSeconds 0 -DurationSeconds 2 -IntervalMs 500 -RecordImageSha -ExpectedImageSha $ownSha -RequireSameElevation
     $samples = @(Import-Csv -LiteralPath "$prefix.csv")
     $meta = Get-Content -LiteralPath "$prefix.meta.json" -Raw | ConvertFrom-Json
     if ($samples.Count -lt 2 -or $samples.Count -ne $meta.samples -or $meta.logical_processors -le 0 -or $meta.image_sha256 -notmatch '^[0-9a-f]{64}$') {
         throw 'Benchmark collector returned no usable process samples'
     }
+    if ($meta.token_elevated -isnot [bool] -or $meta.image_sha256 -ine $ownSha) {
+        throw 'Required image or elevation evidence is missing.'
+    }
+    Write-Host 'PASS: hosted benchmark collector checked the own image and token elevation'
     $last = -1
     foreach ($point in $samples) {
         $stamp = [double]::Parse($point.elapsed_ms, [Globalization.CultureInfo]::InvariantCulture)
