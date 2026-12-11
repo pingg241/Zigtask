@@ -1,5 +1,5 @@
 const std = @import("std");
-pub const c = @cImport(@cInclude("win.h"));
+pub const c = @import("win_api");
 pub const wide = std.unicode.utf8ToUtf16LeStringLiteral;
 
 pub fn ticks(time: c.FILETIME) u64 {
@@ -8,7 +8,7 @@ pub fn ticks(time: c.FILETIME) u64 {
 
 pub fn decimal(comptime format: []const u8, args: anytype, out: []u16) [:0]const u16 {
     var buf: [256]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, format, args) catch return wide("?");
+    const s = std.mem.print(&buf, format, args) catch return wide("?");
     if (out.len <= s.len) return wide("?");
     for (s, 0..) |ch, i| out[i] = ch;
     out[s.len] = 0;
