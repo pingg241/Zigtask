@@ -75,7 +75,8 @@ jobs:
        github.event.pull_request.head.ref == 'dot/dual-arch-release-contract' ||
        github.event.pull_request.head.ref == 'dot/verified-desktop-trial' ||
        github.event.pull_request.head.ref == 'dot/application-workflow-trial' ||
-       github.event.pull_request.head.ref == 'dot/closed-app-history-trial'))
+       github.event.pull_request.head.ref == 'dot/closed-app-history-trial' ||
+       github.event.pull_request.head.ref == 'dot/zigtask-0.2-integration-review'))
     runs-on: windows-11-arm
     timeout-minutes: 25
     steps:
@@ -167,7 +168,8 @@ jobs:
       (github.event.pull_request.head.ref == 'dot/dual-arch-release-contract' ||
        github.event.pull_request.head.ref == 'dot/verified-desktop-trial' ||
        github.event.pull_request.head.ref == 'dot/application-workflow-trial' ||
-       github.event.pull_request.head.ref == 'dot/closed-app-history-trial')
+       github.event.pull_request.head.ref == 'dot/closed-app-history-trial' ||
+       github.event.pull_request.head.ref == 'dot/zigtask-0.2-integration-review')
     needs: [executable, arm64_preview]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -247,6 +249,34 @@ jobs:
         with:
           name: service-memory-pilot-${{ github.sha }}
           path: service-memory-pilot/
+          if-no-files-found: error
+
+  ui_preview:
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'dot/zigtask-0.2-integration-review')
+    needs: executable
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Zigtask-windows-x64-${{ github.sha }}
+          path: preview/package
+      - name: Capture only the released app window
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath preview/package -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected one Windows x64 preview ZIP.' }
+          Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath preview/extracted
+          ./ci/capture-ui.ps1 -Executable preview/extracted/Zigtask.exe -Png preview/Zigtask-v0.2.0.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Zigtask-ui-preview-${{ github.sha }}
+          path: preview/Zigtask-v0.2.0.png
           if-no-files-found: error
 
   publish:
